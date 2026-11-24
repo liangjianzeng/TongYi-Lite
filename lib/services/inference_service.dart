@@ -404,19 +404,6 @@ class InferenceService {
     }
   }
 
-  // ------------------------------------------------------------------
-  // [npu-line M2 Phase C] 混合调度（NPU prefill + GPU decode，hyb_jni.cpp）
-  //
-  // 两步契约（native 返回结构化 JSON {ok, code, stage, message, ...}，
-  // code ∈ HYB_*；见 android/app/src/main/cpp/hyb_kv_bridge.h）：
-  //   1. startHybridPrefill     — 拉起 chain_run5/QNN 收 84 片 KV；
-  //   2. bridgeAndResumeDecode  — native 桥转（官方 state 容器）→
-  //                               llama_state_seq_load_file → 续 decode。
-  // Phase C-1：chain helper / state load 未接线 → code=HYB_ERR_NOT_ENABLED。
-  // **调用方（lib/agent/llm/hybrid_bridge.dart）在任何非 ok 结果上自动
-  // 回退纯 GPU decode 现路径**——本层只转发，不做回退决策。
-  // ------------------------------------------------------------------
-
   static Map<String, dynamic> _asOutcomeMap(dynamic r) {
     if (r is Map) return Map<String, dynamic>.from(r);
     if (r is String) {
