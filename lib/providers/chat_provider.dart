@@ -40,7 +40,6 @@ import '../agent/tools/guard.dart'
 import '../models/model_catalog.dart' show ModelCatalog;
 import '../agent/llm/adapter.dart'
     show LlmAdapter, ProviderKind, GenerateOptions;
-import '../agent/llm/hybrid_bridge.dart' show HybridBridge;
 import '../agent/llm/local_adapter.dart' show LocalEngineAdapter;
 import '../agent/llm/openai_adapter.dart' show OpenAiAdapter;
 import '../agent/protocol/native_tool_protocol.dart' show NativeToolProtocol;
@@ -1013,58 +1012,7 @@ class ChatNotifier extends StateNotifier<bool> {
             debugPrint('[ChatNotifier] 本地路线携带语音: $audioPath');
             manager.appendInferenceLog('请求 | 携带语音消息 🎤');
           }
-          // [npu-line M2 C-3] 混合预分支（设备窗口定罪判例：UI 普通聊天直调
-          // completionWithMessages、不经 LlmAdapter，NPU 混合开关在此路径没有
-          // 入口 = 设置页开关对普通聊天永远无效）。成功 → 全文走单值流进下方
-          // 既有流骨架（一次性渲染；token 级流式 ack 协议留后续排期）；任何
-          // 失败/止损 → null → 现路径逐字节不变（默认 OFF 短路 = 零回归红线）。
-          Stream<String>? hybStream;
-          final hybSettings = _ref.read(settingsProvider);
-          if (hybSettings.hybridPrefillEnabled &&
-              localImages.isEmpty &&
-              audioPath == null) {
-            // [npu-line M3-shell] shell 域路由：App 进程域 QNN 判死（§7.6bis
-            // deviceCreate 0x36b1）→ 推荐经 App 内置 adb 通道在 shell 域跑链。
-            // 密钥缺失（外置目录无 adbkey.pem）→ 不硬试 App 域死路，直接回退
-            // GPU（开关语义 = 开发者路径，静默降级与失败回退同一红线）。
-            final viaShell = hybSettings.hybridViaShell;
-            final adbKey = viaShell ? await HybridBridge.loadDeveloperKey() : null;
-            if (viaShell && adbKey == null) {
-              debugPrint('[ChatNotifier][Hybrid] shell 域密钥缺失'
-                  '（外置目录 adbkey.pem）→ 回退纯 GPU');
-            } else {
-              debugPrint('[ChatNotifier][Hybrid] 尝试 NPU prefill + GPU decode'
-                  '（域=${viaShell ? "shell/adb" : "app"}）...');
-            }
-            final hybTurn = (!viaShell)
-                ? await HybridBridge.runTurn(
-                    _inference,
-                    messagesJson: messagesJson,
-                    maxTokens: 1024,
-                    temperature: 0.7,
-                  )
-                : (adbKey == null
-                    ? null
-                    : await HybridBridge.runTurnShell(
-                        _inference,
-                        messagesJson: messagesJson,
-                        maxTokens: 1024,
-                        temperature: 0.7,
-                        key: adbKey,
-                      ));
-            if (hybTurn != null) {
-              debugPrint('[ChatNotifier][Hybrid] 成功 len=${hybTurn.text.length} '
-                  'n_real=${hybTurn.nReal} n_gen=${hybTurn.nGen} '
-                  'load_ms=${hybTurn.loadMs}');
-              manager.appendInferenceLog(
-                  '请求 | NPU+GPU 混合 ✓ len=${hybTurn.text.length}');
-              hybStream = Stream.value(hybTurn.text);
-            } else {
-              debugPrint('[ChatNotifier][Hybrid] 不可用 → 回退纯 GPU decode 现路径');
-            }
-          }
-          stream = hybStream ??
-              _inference.completionWithMessages(
+          stream = _inference.completionWithMessages(
                 prompt: prompt,
                 messagesJson: messagesJson,
                 imagePath: vision.isNotEmpty ? vision.first : imagePath,
@@ -1791,11 +1739,6 @@ class ChatNotifier extends StateNotifier<bool> {
             maxThinkingChars: settings.agentThinkingMaxChars,
             // 强制不思考后要知道该恢复成什么（用户的全局思考开关）。
             thinkingEnabled: settings.enableThinking,
-            // [npu-line M2 Phase C] NPU prefill + GPU decode 混合调度
-            // （默认 OFF = 现路径逐字节不变；ON 且任何一步失败自动回退）。
-            hybridPrefillEnabled: settings.hybridPrefillEnabled,
-            // [npu-line M3-shell] shell 域派发（§7.6bis App 域判死绕行）。
-            hybridViaShell: settings.hybridViaShell,
           );
 
     // [NewAgent] 新 seam 活跃标记（验证 Phase 3 代码路径；验证后可删）

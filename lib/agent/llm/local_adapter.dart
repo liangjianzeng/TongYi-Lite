@@ -16,24 +16,12 @@ import '../../providers/agent_stream_processor.dart';
 import '../../services/inference_service.dart';
 import 'adapter.dart';
 import 'base_engine_adapter.dart';
-import 'hybrid_bridge.dart';
 import '../capability.dart';
 import '../observability/quiet_fail.dart';
 import '../protocol/tool_protocol.dart';
 
 class LocalEngineAdapter extends BaseEngineAdapter {
   final InferenceService _inference;
-
-  /// [npu-line M2 Phase C] NPU prefill + GPU decode 混合路径开关
-  /// （设置→推理引擎→NPU 混合调度，**默认 OFF**）。
-  /// OFF 时 [generate] 的混合分支短路——现路径逐字节不变（零回归红线）。
-  final bool _hybridPrefillEnabled;
-
-  /// [npu-line M3-shell] 混合 prefill 走 shell 域（App 内置 adb 通道自连本机
-  /// adbd 派发 chain_run5；§7.6bis App 域 QNN 判死的绕行）。仅在
-  /// [_hybridPrefillEnabled]=ON 时有意义；ON 时 [_attemptHybridDecode] 调
-  /// [HybridBridge.runTurnShell]，密钥缺失/任何失败仍回退纯 GPU（零回归）。
-  final bool _hybridViaShell;
 
   /// 思考失控守卫阈值（设置可调；默认 [kMaxThinkingChars]）。
   final int _maxThinkingChars;
@@ -57,13 +45,9 @@ class LocalEngineAdapter extends BaseEngineAdapter {
     int maxThinkingChars = kMaxThinkingChars,
     bool thinkingEnabled = false,
     this.stallTimeout = const Duration(seconds: 120),
-    bool hybridPrefillEnabled = false,
-    bool hybridViaShell = false,
   })  : _inference = inference,
         _maxThinkingChars = maxThinkingChars,
         _thinkingEnabled = thinkingEnabled,
-        _hybridPrefillEnabled = hybridPrefillEnabled,
-        _hybridViaShell = hybridViaShell,
         super(protocol: protocol, capabilities: capabilities);
 
   /// 取消：中止「归属本次取消」的 Dart 侧流（基类令牌条件），存在归属
@@ -113,17 +97,10 @@ class LocalEngineAdapter extends BaseEngineAdapter {
     // 后按 timeout 失败归档——用户手停语义与挂死语义分开）。
     var _lastActivity = DateTime.now();
     var _stalled = false;
-    // [npu-line M2 D2] 本回合混合尝试进行中（闭包局部，非实例字段——
-    // 共享 adapter 下子代理/父回合并发时实例标志会互相误静默看门狗）。
-    var _hybridActiveLocal = false;
     final _stallWatch = Timer.periodic(const Duration(seconds: 5), (_) {
       // 流已终态（onStreamSettled 置位）→ 不许再碰引擎：共享引擎上
       // stopGeneration 打到的是别人的生成。
       if (_streamFinished) return;
-      // [npu-line M2 D2] 混合尝试期本看门狗让位：prefill/decode 自带
-      // 150s/300s 硬超时（hybrid_bridge），双层判死只会让 120s 无增量
-      // 误杀长混合回合、把半截贪心文本当完整回复提交（审读 D2）。
-      if (_hybridActiveLocal) return;
       final idle = DateTime.now().difference(_lastActivity);
       if (idle >= stallTimeout) {
         _stalled = true;
@@ -133,32 +110,6 @@ class LocalEngineAdapter extends BaseEngineAdapter {
       }
     });
     try {
-      // [npu-line M2 Phase C] NPU prefill + GPU decode 混合路径
-      // （设置→推理引擎→NPU 混合调度，默认 OFF；OFF 时本分支短路，
-      // 下面现路径逐字节不变——零回归红线）。
-      // 任何一步失败（链未接线 / KV 缺片 / 桥转失败 / load 未启用 /
-      // 通道异常 / 超时）→ null → 自动回退纯 GPU decode 现路径。
-      // 混合链只覆盖主靶文本 prefill：视觉/音频输入不走。
-      if (_hybridPrefillEnabled && _hybridEligible(options)) {
-        // [npu-line M2 D1] 注册取消令牌：混合期（prefill ≤150s + decode
-        // ≤300s，无 Dart token 流）cancel() 经 cancelOwnedGenerations()==true
-        // 触达 native stopGeneration（decode 循环逐迭代查 should_stop 秒停）。
-        // 此前混合期 _activeTokens 为空 → 停止按钮对 Dart/native 双双失效。
-        _hybridActiveLocal = true;
-        final hybridToken = beginGeneration(cancel: cancel);
-        LlmResult? hybrid;
-        try {
-          hybrid = await _attemptHybridDecode(
-              options, messagesJson, onToken, onThinking, cancel);
-        } finally {
-          endGeneration(hybridToken);
-          _hybridActiveLocal = false;
-        }
-        if (hybrid != null) return hybrid;
-        debugPrint('[AgentLlm][Hybrid] 混合链不可用 → 自动回退纯 GPU decode（现路径）');
-        // 回退后重锚看门狗：混合尝试消耗的秒数不应计入流增量判死。
-        _lastActivity = DateTime.now();
-      }
 
       final sourceStream = _inference.completionWithMessages(
         prompt: '',
@@ -292,90 +243,6 @@ class LocalEngineAdapter extends BaseEngineAdapter {
         message: '本地引擎调用失败: $e',
       );
     }
-  }
-
-  // ------------------------------------------------------------------
-  // [npu-line M2 Phase C] 混合路径（NPU prefill + KV 桥 + GPU decode）
-  // 编排面在 hybrid_bridge.dart；回退决策全部收在本类（默认 OFF，任何
-  // 失败回退现路径，现行为零回归）。
-  // ------------------------------------------------------------------
-
-  /// 混合链只覆盖文本 prefill（主靶 MiniCPM5-2B）：带图/音输入不走。
-  bool _hybridEligible(GenerateOptions options) {
-    if (options.imagePath != null) return false;
-    final imgs = options.imagePaths;
-    if (imgs != null && imgs.isNotEmpty) return false;
-    if (options.audioPath != null) return false;
-    return true;
-  }
-
-  /// 混合回合尝试：prefill → 桥转 → state load → GPU 续 decode。成功返回
-  /// [LlmResult]；任何一步不 ok 返回 null，调用方回退现路径。cancel 命中抛
-  /// [AgentCancelledException]（与现路径取消语义一致）。
-  Future<LlmResult?> _attemptHybridDecode(
-    GenerateOptions options,
-    String messagesJson,
-    StreamController<String>? onToken,
-    StreamController<String>? onThinking,
-    Completer<void>? cancel,
-  ) async {
-    if (cancel?.isCompleted ?? false) throw const AgentCancelledException();
-
-    // [npu-line M2 C-3] 编排出坞到 HybridBridge.runTurn（唯一真源，普通聊天
-    // 共用防协议漂移）；本层保留 agent 语义外裹：cancel 逐段检查转
-    // AgentCancelledException（runTurn 只回 null）、processor 解析、
-    // [npu-line M2 D3/D4] usage 取回包真值（native g_last_stats 只由 GPU 路径
-    // 写，混合回合读它 = 上一 GPU 回合的陈旧计数）+ 采样诚实化。
-    // [npu-line M3-shell] shell 域路由（与普通聊天 chat_provider 同一开关源）：
-    // ON 且密钥就绪 → runTurnShell；密钥缺失 → 不硬试 App 域死路，null 回退 GPU。
-    final adbKey = _hybridViaShell ? await HybridBridge.loadDeveloperKey() : null;
-    if (_hybridViaShell && adbKey == null) {
-      debugPrint('[AgentLlm][Hybrid] shell 域密钥缺失（adbkey.pem）→ 回退纯 GPU');
-      return null;
-    }
-    final turn = _hybridViaShell
-        ? await HybridBridge.runTurnShell(
-            _inference,
-            messagesJson: messagesJson,
-            maxTokens: options.maxTokens ?? 512,
-            temperature: options.temperature,
-            key: adbKey!,
-            cancelled: () => cancel?.isCompleted ?? false,
-          )
-        : await HybridBridge.runTurn(
-            _inference,
-            messagesJson: messagesJson,
-            maxTokens: options.maxTokens ?? 512,
-            temperature: options.temperature,
-            cancelled: () => cancel?.isCompleted ?? false,
-          );
-    if (turn == null) {
-      if (cancel?.isCompleted ?? false) throw const AgentCancelledException();
-      return null;
-    }
-
-    final rawBuffer = StringBuffer(turn.text);
-    final processor = AgentStreamProcessor();
-    processor.add(turn.text);
-    if (onToken != null) onToken.add(processor.visibleText);
-    if (onThinking != null) onThinking.add(processor.thinkingText);
-    final parsed = await parseAndReturn(rawBuffer, processor);
-    final usage = <String, dynamic>{
-      'prompt_tokens': turn.nReal,
-      'engine': 'npu_prefill+gpu_decode',
-      'sampling': 'greedy',
-    };
-    if (turn.nGen != null) usage['completion_tokens'] = turn.nGen;
-    if (turn.loadMs != null) usage['load_ms'] = turn.loadMs;
-    if (options.temperature > 0) {
-      debugPrint('[AgentLlm][Hybrid] 混合回合强制贪心（temperature='
-          '${options.temperature} 未生效；真采样在 C-3 排期）');
-    }
-    return LlmResult(
-      text: parsed.text,
-      toolCalls: parsed.toolCalls,
-      usage: usage,
-    );
   }
 
   /// C4：本地 usage 回传——生成刚结束，原生 stats 即本次的真实计数。

@@ -6,6 +6,21 @@
 
 ---
 
+## [Unreleased]
+
+### Removed
+
+- **NPU 线（三 U 混合架构实验线）收线归档**：App 域 QNN/HTP `deviceCreate` 判死（SELinux 0x36b1，
+  targetSdk 34→27 逃生门已试并回滚）、NPU prefill 带宽墙（4K 140.7s / 8K 604s TTFT）、NPU decode
+  结构死（0.009 t/s @64K）与功耗/token 未测——项目预注册 gate 未过 ⇒ 降档观察档，GPU 为主。
+  摘干净：`hybrid_bridge.dart`、`hyb_jni.cpp`/`hyb_feeds.*`/`hyb_kv_bridge.*`/`tongyilite_engine.h`、
+  `NpuAssets.kt`、`assets/npu_libs/`、QNN 五 jniLibs（APK −16.5MB）、设置开关
+  `hybridPrefillEnabled`/`hybridViaShell`（旧 settings.json 键静默忽略）与「NPU 混合调度」设置卡
+  全部删除；`npu-line/` 冻结脚本与私有 docs 实录保留（判卷、relight 配方、`qnn_gqa_patch.py` 归档
+  在 `E:\_archive\TongYi-Lite-NPU线_2026-11-24\`）。
+
+---
+
 ## [0.3.9] — 2026-11-09（versionCode 32）
 
 ### 🖥️ 智能体对话区重构（UI 三期：C 快赢 / A 治本 / B 交互）
