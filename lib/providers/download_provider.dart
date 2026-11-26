@@ -32,25 +32,17 @@ class DownloadNotifier extends StateNotifier<Map<String, DownloadTask>> {
       }
       if (existing != null && existing.state == DownloadState.completed) continue;
 
-      // 视觉模型（text+mmproj 两文件形态）：磁盘扫描只证明了主 .gguf 存在，
-      // 投影器 mmproj 必须也在主存储目录完整存在才能算「已缓存」，否则模型
-      // 加载会因缺投影器失败。这里对 mmproj 模型改用 isFullyCached 复核。
-      if (model.mmproj != null) {
-        final onDisk = await storage.isFullyCached(model);
-        if (!onDisk) {
-          // 主 gguf 已下但缺 mmproj：不标记 completed，界面仍显示下载按钮，
-          // 点击可只补下投影器（download() 会跳过已完整的 gguf）。
-          updated[model.id] = DownloadTask(modelId: model.id);
-          continue;
-        }
+      final onDisk = await storage.isFullyCached(model);
+      if (onDisk) {
+        updated[model.id] = DownloadTask(
+          modelId: model.id,
+          state: DownloadState.completed,
+          totalBytes: model.sizeBytes,
+          downloadedBytes: model.sizeBytes,
+        );
+      } else {
+        updated[model.id] = DownloadTask(modelId: model.id);
       }
-
-      updated[model.id] = DownloadTask(
-        modelId: model.id,
-        state: DownloadState.completed,
-        totalBytes: model.sizeBytes,
-        downloadedBytes: model.sizeBytes,
-      );
     }
 
     state = updated;
@@ -61,9 +53,8 @@ class DownloadNotifier extends StateNotifier<Map<String, DownloadTask>> {
   /// that was never tracked (e.g. dropped after a process kill, or placed
   /// externally) gets marked `completed` too, and a deleted file loses its mark.
   ///
-  /// Uses [ModelStorageService.isFullyCached] (multi-directory full-cache check:
-  /// file exists AND size matches AND no stray .tmp), so it is safe to call on
-  /// every screen entry — the UI self-heals without needing a full disk scan.
+  /// Uses [ModelStorageService.isFullyCached] to verify required artifacts and
+  /// clean stale partials, so it is safe to call on every screen entry.
   Future<void> refreshCacheStatus(List<ModelConfig> models) async {
     final storage = ModelStorageService();
     final updated = Map<String, DownloadTask>.from(state);

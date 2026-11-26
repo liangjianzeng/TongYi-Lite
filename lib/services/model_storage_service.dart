@@ -1,6 +1,6 @@
 // ============================================================
 // Model Storage Service — 持久化模型文件存储管理
-// 
+//
 // 设计目标：
 // 1. 使用公共外部目录（/sdcard/TongYiLite/models）实现永久存储
 //    - 重装 APK 后数据保留
@@ -147,7 +147,7 @@ class ModelStorageService {
   Future<Directory> _getFallbackDir() async {
     // Flutter 的 app_flutter/models 路径
     final dir = Directory('/data/data/$_packageName/app_flutter/models');
-    
+
     // 尝试创建目录
     try {
       if (!await dir.exists()) {
@@ -248,8 +248,7 @@ class ModelStorageService {
 
   /// 在**单个**目录内按清单删除模型产物，返回真正删掉的路径。
   /// 单个文件删不掉（权限/占用）只跳过它，不影响其余文件。
-  static Future<List<String>> deleteArtifactsIn(
-      Directory dir, String modelId) async {
+  static Future<List<String>> deleteArtifactsIn(Directory dir, String modelId) async {
     final removed = <String>[];
     for (final name in modelArtifactFileNames(modelId)) {
       final path = p.join(dir.path, name);
@@ -326,8 +325,8 @@ class ModelStorageService {
   ///  ② 下载中途暂停/失败若残留 `.gguf` 或 `.gguf.tmp`，会被误判为可加载，
   ///   用户点击「加载」后因为模型文件不全而直接失败。
   ///
-  /// 因此要求：`.gguf` 存在、实文件大小 ≥ catalog 预期大小的 99%（catalog 未给
-  /// 大小时退化为仅存在性判断）、且不存在未完成的 `.gguf.tmp` 部分文件。
+  /// 因此要求：`.gguf` 存在且非空（catalog 未给大小时退化为仅存在性判断）。
+  /// 完整主文件旁的 `.tmp` 是过期残留，确认主文件完整后会清理，不据此否认缓存。
   ///
   /// text+mmproj 两文件形态（[ModelConfig.mmproj] 非空）还需 mmproj 文件完整存在，
   /// 否则视觉模型无法加载（缺投影器）。
@@ -363,7 +362,7 @@ class ModelStorageService {
   /// 用户反馈的 bug。完整主文件 + 残留 .tmp 时，.tmp 只是过期残留，删掉即可。
   Future<bool> _isFullyCachedIn(Directory dir, ModelConfig model) async {
     try {
-      // 完成判定：文件存在、非空、无残留 .tmp 即完整（不再按 catalog 估算大小卡百分比）。
+      // 完整主文件优先，过期 .tmp 在下面清理。
       if (!await _isCompleteFile(File(p.join(dir.path, '${model.id}.gguf')))) {
         return false;
       }
@@ -379,8 +378,7 @@ class ModelStorageService {
       // dspark 投机草稿头：必须完整存在，否则投机加速无法启用。
       final ds = model.dspark;
       if (ds != null) {
-        if (!await _isCompleteFile(
-            File(p.join(dir.path, '${model.id}.dspark.gguf')))) {
+        if (!await _isCompleteFile(File(p.join(dir.path, '${model.id}.dspark.gguf')))) {
           return false;
         }
         await _cleanStaleTmp(dir, model.id, '.dspark.gguf');
@@ -391,8 +389,7 @@ class ModelStorageService {
       final sm = model.splitMoe;
       if (sm != null && !sm.inplaceFullGguf) {
         final expertsDir = Directory(p.join(dir.path, '${model.id}.experts'));
-        if (!await _isCompleteFile(
-            File(p.join(expertsDir.path, 'manifest.json')))) {
+        if (!await _isCompleteFile(File(p.join(expertsDir.path, 'manifest.json')))) {
           return false;
         }
         if (!await expertsDir.exists()) return false;
@@ -424,14 +421,11 @@ class ModelStorageService {
     }
   }
 
-  /// 完成判定：文件存在、非空、无残留 `.tmp` 即完整。
-  /// 不再按 catalog 估算大小卡百分比——下载中断残留 `.tmp` 会被识别为不完整。
+  /// 完成判定：文件存在且非空。残留 .tmp 由调用方在确认主文件完整后清理。
   Future<bool> _isCompleteFile(File file) async {
     try {
       if (!await file.exists()) return false;
       if (await file.length() == 0) return false;
-      final tmp = File('${file.path}.tmp');
-      if (await tmp.exists()) return false;
       return true;
     } catch (_) {
       return false;
@@ -495,13 +489,11 @@ class ModelStorageService {
     try {
       final dir = await getModelsRootDir();
       if (!await dir.exists()) return 0;
-      
+
       int total = 0;
       await for (final entity in dir.list(recursive: true)) {
         if (entity is File &&
-            (entity.path.endsWith('.gguf') ||
-                entity.path.endsWith('.mmproj') ||
-                entity.path.endsWith('.bin'))) {
+            (entity.path.endsWith('.gguf') || entity.path.endsWith('.mmproj') || entity.path.endsWith('.bin'))) {
           total += await entity.length();
         }
       }
@@ -548,7 +540,7 @@ class ModelStorageService {
   /// 系统广目录（Download/DCIM）应传 false，避免扫全盘。
   Future<void> _scanDirectory(Directory dir, Set<String> cachedIds, {bool recursive = true}) async {
     if (!await dir.exists()) return;
-    
+
     try {
       await for (final entity in dir.list(recursive: recursive)) {
         if (entity is File && entity.path.endsWith('.gguf')) {

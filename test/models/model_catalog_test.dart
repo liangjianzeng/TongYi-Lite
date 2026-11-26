@@ -9,9 +9,9 @@ void main() {
   test('目录可加载且含新增智能体模型', () async {
     final models = await ModelCatalog.load();
 
-    // 目录随发版增删模型（当前 38 个：23 个存量 + Ornith 6 档 + Nanbeige 9 档，
+    // 目录随发版增删模型（当前 39 个：24 个存量 + Ornith 6 档 + Nanbeige 9 档，
     // 含本机预置的 Clover 实验条目）；数量变动时同步本断言防误删。
-    expect(models.length, 38);
+    expect(models.length, 39);
 
     // Spark-X2.6-4B（2026-10-30 替换 X2.5）：架构与 X2.5 逐字相同，官方 GGUF
     // general.architecture = spark2_5，本仓 llama.cpp（b11267 ≥ 官方门槛 b10828）
@@ -50,7 +50,8 @@ void main() {
     expect(lfm3vl.sha256Hash, isNotNull);
     // mmproj 非空 → 走「text + mmproj 两文件」加载路径，总字节含投影器。
     expect(lfm3vl.mmproj, isNotNull);
-    expect(lfm3vl.mmproj!.bestMirrorUrl, contains('mmproj-LFM3-VL-2B-F16.gguf'));
+    expect(
+        lfm3vl.mmproj!.bestMirrorUrl, contains('mmproj-LFM3-VL-2B-F16.gguf'));
     expect(lfm3vl.mmproj!.sizeMB, greaterThan(340));
     expect(lfm3vl.totalBytes, greaterThan(lfm3vl.sizeBytes));
 
@@ -60,13 +61,32 @@ void main() {
     expect(bonsai27b.sizeMB, greaterThan(3500));
     // dspark 投机草稿头配置解析。
     expect(bonsai27b.dspark, isNotNull);
-    expect(bonsai27b.dspark!.bestMirrorUrl, contains('Bonsai-27B-dspark-Q4_1.gguf'));
+    expect(bonsai27b.dspark!.bestMirrorUrl,
+        contains('Bonsai-27B-dspark-Q4_1.gguf'));
     expect(bonsai27b.dspark!.sizeMB, greaterThan(1600));
 
     final bonsai8b = models.firstWhere((m) => m.id == 'bonsai-8b-q1_0');
     expect(bonsai8b.name, contains('Bonsai-8B'));
     expect(bonsai8b.bestMirrorUrl, contains('Bonsai-8B-Q1_0.gguf'));
     expect(bonsai8b.sizeMB, greaterThan(1100));
+
+    final bonsai25 =
+        models.firstWhere((m) => m.id == 'bonsai-2.5-27b-ternary-ptq1_0');
+    expect(bonsai25.name, contains('Bonsai 2.5 27B'));
+    expect(bonsai25.type, ModelType.text);
+    expect(
+        bonsai25.bestMirrorUrl, contains('Ternary-Bonsai-2.5-27B-PTQ1_0.gguf'));
+    expect(bonsai25.mirrors.map((m) => m.source).toList(),
+        containsAll(<String>['modelscope', 'hf-mirror', 'huggingface']));
+    expect(bonsai25.sizeMB, greaterThan(5500));
+    expect(bonsai25.recommended, isFalse);
+    expect(bonsai25.minRamMB, 16384);
+    expect(bonsai25.sha256Hash,
+        '929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe');
+    expect(bonsai25.mtp, isFalse);
+    expect(bonsai25.mmproj, isNull);
+    expect(bonsai25.dspark, isNull);
+    expect(bonsai25.tags, containsAll(<String>['实验性', 'OpenCL', '需≥16GB内存']));
 
     // 扩展字段被安全忽略（现有代码不消费，不抛错）。
     expect(spark.mtp, isFalse);
@@ -94,7 +114,8 @@ void main() {
     }
     // quantRank 升序 = IQ2_XS < IQ2_S < IQ3_XXS < IQ3_XS < IQ3_S < IQ3_M，
     // 且档位体积随 rank 单调递增（默认最小档 = rank 0 = IQ2_XS）。
-    final ornithSorted = [...ornith]..sort((a, b) => a.quantRank.compareTo(b.quantRank));
+    final ornithSorted = [...ornith]
+      ..sort((a, b) => a.quantRank.compareTo(b.quantRank));
     expect(ornithSorted.map((m) => m.quantLabel).toList(),
         ['IQ2_XS', 'IQ2_S', 'IQ3_XXS', 'IQ3_XS', 'IQ3_S', 'IQ3_M']);
     expect(ornithSorted.first.sizeBytes, lessThan(ornithSorted.last.sizeBytes));
@@ -103,9 +124,19 @@ void main() {
     // nanbeige 架构（引擎 fork llama-arch.cpp 已内置 LLM_ARCH_NANBEIGE）。
     final nb = models.where((m) => m.familyId == 'nanbeige4.2-3b').toList();
     expect(nb.length, 9);
-    final nbSorted = [...nb]..sort((a, b) => a.quantRank.compareTo(b.quantRank));
-    expect(nbSorted.map((m) => m.quantLabel).toList(),
-        ['Q2_K', 'IQ2_M', 'IQ3_XXS', 'IQ3_XS', 'IQ3_M', 'IQ4_XS', 'Q4_0', 'Q4_K_M', 'Q4_K_L']);
+    final nbSorted = [...nb]
+      ..sort((a, b) => a.quantRank.compareTo(b.quantRank));
+    expect(nbSorted.map((m) => m.quantLabel).toList(), [
+      'Q2_K',
+      'IQ2_M',
+      'IQ3_XXS',
+      'IQ3_XS',
+      'IQ3_M',
+      'IQ4_XS',
+      'Q4_0',
+      'Q4_K_M',
+      'Q4_K_L'
+    ]);
     expect(nb.every((m) => m.mtp == false), isTrue);
     for (final m in nb) {
       expect(m.sha256Hash, isNotNull, reason: m.id);
