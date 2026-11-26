@@ -117,14 +117,6 @@ android {
 
     // JNI libs from llama.cpp pre-build
     sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
-
-    // Assets kept STORED (uncompressed) so any future .so/.bin/.raw asset
-    // unpacks as byte-exact copies (md5-checkable against staging sources).
-    androidResources {
-        noCompress += "so"
-        noCompress += "bin"
-        noCompress += "raw"
-    }
 }
 
 // Chaquopy锛歱ython_exec 宸ュ叿杩愯鏃躲€傞鏈熶笉瑁呯涓夋柟搴擄紙鏍囧噯搴撹冻澶燂級锛?

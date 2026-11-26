@@ -52,8 +52,7 @@ class DownloadService {
   /// 关闭时，会自动断点续传重试，不必用户手动点「重试」。
   static const int _maxAttempts = 8;
 
-  List<DownloadTask> get activeTasks =>
-      _activeDownloads.values.map((d) => d.task).toList();
+  List<DownloadTask> get activeTasks => _activeDownloads.values.map((d) => d.task).toList();
 
   Future<void> download(
     ModelConfig model, {
@@ -78,12 +77,13 @@ class DownloadService {
     // 累计显示，避免阶段切换时进度「重头」（此前每阶段把 downloadedBytes
     // 重置为 0）。
     final totalAll = model.totalBytes;
-    final task = existingTask ?? DownloadTask(
-      modelId: model.id,
-      state: DownloadState.downloading,
-      totalBytes: totalAll > 0 ? totalAll : model.sizeBytes,
-      startTime: DateTime.now(),
-    );
+    final task = existingTask ??
+        DownloadTask(
+          modelId: model.id,
+          state: DownloadState.downloading,
+          totalBytes: totalAll > 0 ? totalAll : model.sizeBytes,
+          startTime: DateTime.now(),
+        );
 
     _activeDownloads[model.id] = _ActiveDownload(task: task);
     onProgress(task);
@@ -93,26 +93,48 @@ class DownloadService {
 
     try {
       // ---- 主模型 gguf ----
-      // 若主 gguf 已在磁盘且完整（存在、大小达标、无残留 .tmp），则跳过下载，
-      // 直接进入 mmproj 阶段。这样「已下主模型、缺投影器」的视觉模型点「下载」
-      // 时只补下 mmproj，不会把多 GB 的主 gguf 再拉一遍。
+      // 主 gguf 已在磁盘且可信时跳过下载，只补缺失的附加文件。
       final ggufTarget = _DownloadTarget(
-        mirrors: model.mirrors, sizeBytes: model.sizeBytes, suffix: '.gguf',
+        mirrors: model.mirrors,
+        sizeBytes: model.sizeBytes,
+        suffix: '.gguf',
         sha256Hash: model.sha256Hash,
       );
       final ggufTemp = File(p.join(dir.path, model.id + ggufTarget.suffix + '.tmp'));
       final ggufFinal = File(p.join(dir.path, model.id + ggufTarget.suffix));
-      // 完成判定：存在、无残留 .tmp、非空，且（catalog 配了 sha256 时）哈希相符。
-      // catalog 估算大小不可靠（常与实际不符），配了哈希就以哈希为准——损坏的
-      // 「缓存完成」文件会被删除重下，而不是永远加载出乱码。
-      final ggufComplete = !(await ggufTemp.exists()) &&
-          await _trustedOrClean(ggufFinal, model.sha256Hash, '主 gguf');
+      // 完整正式文件优先，残留 .tmp 不得触发重复下载。
       task.stage = '主模型';
+      var ggufComplete = false;
+      if (await ggufFinal.exists() && (await ggufFinal.length()) > 0) {
+        final done = await ggufFinal.length();
+        task.downloadedBytes = done;
+        task.totalBytes = done;
+        task.state = DownloadState.verifying;
+        task.stage = model.sha256Hash == null ? '完整性校验' : 'SHA-256 校验';
+        onProgress(task);
+        ggufComplete = await _trustedOrClean(ggufFinal, model.sha256Hash, '主 gguf');
+      }
       if (ggufComplete) {
+        task.stage = null;
+        task.state = DownloadState.completed;
+        task.endTime = DateTime.now();
+        onProgress(task);
         debugPrint('[DownloadService] ${model.id} 主 gguf 已完整，跳过主模型下载');
       } else {
+        task.state = DownloadState.downloading;
+        task.stage = '主模型';
+        task.downloadedBytes = 0;
+        task.totalBytes = totalAll > 0 ? totalAll : model.sizeBytes;
+        task.errorMessage = null;
+        onProgress(task);
         await _runDownloadLoop(
-          model, task, ggufTarget, ggufTemp, ggufFinal, onProgress, progressInterval,
+          model,
+          task,
+          ggufTarget,
+          ggufTemp,
+          ggufFinal,
+          onProgress,
+          progressInterval,
           baseBytes: 0,
         );
       }
@@ -128,13 +150,14 @@ class DownloadService {
         task.state = DownloadState.downloading;
         onProgress(task);
         final mmprojTarget = _DownloadTarget(
-          mirrors: mm.mirrors, sizeBytes: mm.sizeBytes, suffix: '.mmproj',
+          mirrors: mm.mirrors,
+          sizeBytes: mm.sizeBytes,
+          suffix: '.mmproj',
         );
         final mmprojTemp = File(p.join(dir.path, model.id + mmprojTarget.suffix + '.tmp'));
         final mmprojFinal = File(p.join(dir.path, model.id + mmprojTarget.suffix));
         // 与主 gguf 同样的「已完整则跳过」（mmproj 无 sha256 字段，按存在判定）。
-        final mmprojComplete = !(await mmprojTemp.exists()) &&
-            await _trustedOrClean(mmprojFinal, null, 'mmproj');
+        final mmprojComplete = await _trustedOrClean(mmprojFinal, null, 'mmproj');
         if (mmprojComplete) {
           final done = await mmprojFinal.length();
           debugPrint('[DownloadService] ${model.id} mmproj 已完整，跳过投影器下载');
@@ -144,7 +167,13 @@ class DownloadService {
           onProgress(task);
         } else {
           await _runDownloadLoop(
-            model, task, mmprojTarget, mmprojTemp, mmprojFinal, onProgress, progressInterval,
+            model,
+            task,
+            mmprojTarget,
+            mmprojTemp,
+            mmprojFinal,
+            onProgress,
+            progressInterval,
             baseBytes: mmBase,
           );
         }
@@ -165,12 +194,13 @@ class DownloadService {
         task.state = DownloadState.downloading;
         onProgress(task);
         final dsparkTarget = _DownloadTarget(
-          mirrors: ds.mirrors, sizeBytes: ds.sizeBytes, suffix: '.dspark.gguf',
+          mirrors: ds.mirrors,
+          sizeBytes: ds.sizeBytes,
+          suffix: '.dspark.gguf',
         );
         final dsparkTemp = File(p.join(dir.path, model.id + dsparkTarget.suffix + '.tmp'));
         final dsparkFinal = File(p.join(dir.path, model.id + dsparkTarget.suffix));
-        final dsparkComplete = !(await dsparkTemp.exists()) &&
-            await _trustedOrClean(dsparkFinal, null, 'dspark 草稿头');
+        final dsparkComplete = await _trustedOrClean(dsparkFinal, null, 'dspark 草稿头');
         if (dsparkComplete) {
           final done = await dsparkFinal.length();
           debugPrint('[DownloadService] ${model.id} dspark 已完整，跳过草稿头下载');
@@ -180,7 +210,13 @@ class DownloadService {
           onProgress(task);
         } else {
           await _runDownloadLoop(
-            model, task, dsparkTarget, dsparkTemp, dsparkFinal, onProgress, progressInterval,
+            model,
+            task,
+            dsparkTarget,
+            dsparkTemp,
+            dsparkFinal,
+            onProgress,
+            progressInterval,
             baseBytes: dsBase,
           );
         }
@@ -204,8 +240,7 @@ class DownloadService {
         onProgress(task);
         final manifestFinal = File(p.join(expertsDir.path, 'manifest.json'));
         final manifestTemp = File('${manifestFinal.path}.tmp');
-        final manifestComplete = !(await manifestTemp.exists()) &&
-            await _trustedOrClean(manifestFinal, null, '专家清单');
+        final manifestComplete = await _trustedOrClean(manifestFinal, null, '专家清单');
         if (manifestComplete) {
           debugPrint('[DownloadService] ${model.id} manifest 已完整，跳过');
           smBase += await manifestFinal.length();
@@ -242,9 +277,9 @@ class DownloadService {
           final binTemp = File('${binFinal.path}.tmp');
           // 分片完整性：存在、非空、大小与 manifest 精确字节数一致
           //（layerBinSizeBytes 是精确值而非估算，可做强校验）。
-          final binComplete = !(await binTemp.exists()) &&
-              await _isExactSize(binFinal, sm.layerBinSizeBytes);
+          final binComplete = await _isExactSize(binFinal, sm.layerBinSizeBytes);
           if (binComplete) {
+            await _removeStaleTemp(binTemp);
             smBase += await binFinal.length();
             task.downloadedBytes = smBase;
             onProgress(task);
@@ -287,16 +322,9 @@ class DownloadService {
     }
   }
 
-  Future<void> _runDownloadLoop(
-    ModelConfig model,
-    DownloadTask task,
-    _DownloadTarget target,
-    File tempFile,
-    File finalFile,
-    void Function(DownloadTask) onProgress,
-    Duration progressInterval,
-    {int baseBytes = 0}
-  ) async {
+  Future<void> _runDownloadLoop(ModelConfig model, DownloadTask task, _DownloadTarget target, File tempFile,
+      File finalFile, void Function(DownloadTask) onProgress, Duration progressInterval,
+      {int baseBytes = 0}) async {
     // ---- 自动重试循环：连接中断时保留已下载的 .tmp 并断点续传 ----
     for (int attempt = 1; attempt <= _maxAttempts; attempt++) {
       final cancelToken = CancelToken();
@@ -348,10 +376,14 @@ class DownloadService {
         // Step 2: 已有残留且达到估算大小？哈希（配置了的话）相符才提升为最终文件。
         // 哈希不符 = 损坏/旧版本残留，删除整段重下——此前这里直接 rename，
         // 造成「尺寸达标但内容损坏」的文件被当已下载（catalog 尺寸常与实际不符）。
-        if (hasPartial && target.sizeBytes > 0 &&
-            (await tempFile.length()) >= target.sizeBytes) {
+        if (hasPartial && target.sizeBytes > 0 && (await tempFile.length()) >= target.sizeBytes) {
           bool hashOk = true;
           if (target.sha256Hash != null) {
+            task.state = DownloadState.verifying;
+            task.stage = 'SHA-256 校验';
+            task.downloadedBytes = baseBytes + await tempFile.length();
+            task.totalBytes = task.downloadedBytes;
+            onProgress(task);
             hashOk = await _hashMatches(tempFile, target.sha256Hash);
           }
           if (hashOk) {
@@ -359,13 +391,16 @@ class DownloadService {
             final done = await tempFile.length();
             task.downloadedBytes = baseBytes + done;
             await tempFile.rename(finalFile.path);
+            task.stage = null;
             task.state = DownloadState.completed;
             task.endTime = DateTime.now();
             onProgress(task);
             return;
           }
           debugPrint('[DownloadService] Step 2: .tmp sha256 不符，丢弃后整段重下');
-          try { await tempFile.delete(); } catch (_) {}
+          try {
+            await tempFile.delete();
+          } catch (_) {}
           downloadedSoFar = 0;
           supportsRange = false;
           task.downloadedBytes = baseBytes;
@@ -373,6 +408,10 @@ class DownloadService {
         }
 
         // Step 3: 下载主体。支持 Range 且有残留则断点续传，否则整段下载。
+        if (task.state != DownloadState.paused) {
+          task.state = DownloadState.downloading;
+          onProgress(task);
+        }
         if (supportsRange && downloadedSoFar > 0) {
           await _downloadRange(
             urlInfo.url,
@@ -422,8 +461,7 @@ class DownloadService {
               received += chunk.length;
               task.downloadedBytes = baseBytes + received;
               final now = DateTime.now();
-              if (lastProgress == null ||
-                  now.difference(lastProgress) >= progressInterval) {
+              if (lastProgress == null || now.difference(lastProgress) >= progressInterval) {
                 lastProgress = now;
                 onProgress(task);
               }
@@ -455,9 +493,17 @@ class DownloadService {
 
         // Step 4.5: 配置了 sha256 的条目强制校验（CDN 静默截断/串内容不能把
         // 损坏文件提升为最终文件——那正是推理乱码/空输出的来源）。
-        if (target.sha256Hash != null &&
-            !await _hashMatches(tempFile, target.sha256Hash)) {
-          try { await tempFile.delete(); } catch (_) {}
+        if (target.sha256Hash != null) {
+          task.state = DownloadState.verifying;
+          task.stage = 'SHA-256 校验';
+          task.downloadedBytes = baseBytes + actualSize;
+          task.totalBytes = task.downloadedBytes;
+          onProgress(task);
+        }
+        if (target.sha256Hash != null && !await _hashMatches(tempFile, target.sha256Hash)) {
+          try {
+            await tempFile.delete();
+          } catch (_) {}
           throw DownloadException('文件校验失败（sha256 不符，下载损坏），已丢弃，自动重新下载');
         }
 
@@ -466,6 +512,7 @@ class DownloadService {
         // 完成态以实文件大小为准（累计到 baseBytes），进度恒为 100%。
         task.downloadedBytes = baseBytes + actualSize;
         task.totalBytes = actualSize > task.totalBytes ? actualSize : task.totalBytes;
+        task.stage = null;
         task.state = DownloadState.completed;
         task.endTime = DateTime.now();
         _lastProgressTime.remove(model.id);
@@ -531,17 +578,33 @@ class DownloadService {
   /// 哈希不符时删除损坏文件并返回 false（调用方随即重新下载）。
   Future<bool> _trustedOrClean(File f, String? sha, String label) async {
     if (!await f.exists() || (await f.length()) == 0) return false;
-    if (sha == null) return true;
+    if (sha == null) {
+      await _removeStaleTemp(File('${f.path}.tmp'));
+      return true;
+    }
     debugPrint('[DownloadService] $label: 校验 sha256（可能需要十几秒）…');
-    if (await _hashMatches(f, sha)) return true;
+    if (await _hashMatches(f, sha)) {
+      await _removeStaleTemp(File('${f.path}.tmp'));
+      return true;
+    }
     debugPrint('[DownloadService] $label: sha256 不符，已删除损坏文件，将重新下载');
-    try { await f.delete(); } catch (_) {}
+    try {
+      await f.delete();
+    } catch (_) {}
     return false;
   }
 
+  Future<void> _removeStaleTemp(File tempFile) async {
+    try {
+      if (await tempFile.exists()) {
+        await tempFile.delete();
+        debugPrint('[DownloadService] 已清理完整文件的残留: ${p.basename(tempFile.path)}');
+      }
+    } catch (_) {}
+  }
+
   /// 分片/清单下载是否因用户暂停或取消而终止（true → 不继续后续分片）。
-  bool _isTerminalPause(DownloadTask task) =>
-      task.state == DownloadState.paused || task.state == DownloadState.idle;
+  bool _isTerminalPause(DownloadTask task) => task.state == DownloadState.paused || task.state == DownloadState.idle;
 
   /// 精确大小完整性判定：存在且（配置了预期大小时）字节数完全一致。
   /// split-moe 分片大小来自 manifest 的 exact_byte_length（精确值），
@@ -560,13 +623,12 @@ class DownloadService {
 
   /// 把专家分片相对路径拼到各镜像 base URL 上
   ///（splitMoe 的 expertsBaseMirrors 是目录级 base，非单文件 URL）。
-  List<MirrorEntry> _joinBaseMirrors(List<MirrorEntry> bases, String rel) =>
-      bases
-          .map((m) => MirrorEntry(
-                m.url.endsWith('/') ? '${m.url}$rel' : '${m.url}/$rel',
-                m.source,
-              ))
-          .toList();
+  List<MirrorEntry> _joinBaseMirrors(List<MirrorEntry> bases, String rel) => bases
+      .map((m) => MirrorEntry(
+            m.url.endsWith('/') ? '${m.url}$rel' : '${m.url}/$rel',
+            m.source,
+          ))
+      .toList();
 
   /// 标记任务失败并（可选）清理残留 .tmp。
   Future<void> _fail(DownloadTask task, String message, String modelId, {bool deletePartial = true}) async {
@@ -617,8 +679,7 @@ class DownloadService {
     // 服务器 Content-Length：206 时是「剩余字节」，整文件应为 start + 该值。
     final headerTotalStr = response.headers.value('content-length');
     final headerTotal = int.tryParse(headerTotalStr ?? '');
-    final expectedTotal =
-        (isPartial && headerTotal != null) ? (start + headerTotal) : headerTotal;
+    final expectedTotal = (isPartial && headerTotal != null) ? (start + headerTotal) : headerTotal;
     final raf = file.openSync(mode: isPartial ? FileMode.append : FileMode.write);
     try {
       int received = isPartial ? start : 0;
@@ -688,7 +749,9 @@ class DownloadService {
   Future<List<String>> cancel(String modelId) async {
     final active = _activeDownloads[modelId];
     if (active != null) {
-      try { active.cancelToken?.cancel('Cancelled by user'); } catch (_) {}
+      try {
+        active.cancelToken?.cancel('Cancelled by user');
+      } catch (_) {}
       active.task.state = DownloadState.idle;
       _activeDownloads.remove(modelId);
     }
@@ -751,7 +814,9 @@ class DownloadService {
         info = _UrlInfo(url: mirror.url, supportsRange: false);
       }
       // 排空极小的响应体，释放连接。
-      try { await response.data?.stream.drain<void>(); } catch (_) {}
+      try {
+        await response.data?.stream.drain<void>();
+      } catch (_) {}
       if (info != null) {
         debugPrint('[DownloadService] Mirror ${mirror.source} OK '
             '(status ${response.statusCode}, Range: ${info.supportsRange})');
