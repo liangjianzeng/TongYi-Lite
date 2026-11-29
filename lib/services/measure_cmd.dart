@@ -45,10 +45,13 @@ const String kMeasureDir = '/storage/emulated/0/TongYiLite';
 
 /// 宿主机写入的命令文件：
 /// `{"modelId":"<catalog id>","prompt":"<文本>","tag":"<标识>","timeoutMs":600000,
-///   "backend":"auto|opencl|cpu|gpu"}`
+///   "backend":"auto|opencl|cpu|gpu","nonce":"<随机串>"}`
 /// [backend] 可选（G1 回归闸 2026-11-29）：本次加载的后端覆盖，只影响本条命令
 /// 的加载，不读写用户设置。`gpu` 是 `auto` 的别名（产品默认 GPU 路）；给定
 /// backend 时先卸载当前模型再加载（loadModel 同模型短路会绕过后端切换）。
+/// [nonce] 可选（同日抗重放闸）：App 原样回填 ack；宿主机只认 nonce 匹配的 ack——
+/// sdcardfs 对 adb push 与 App 读是两个缓存视图，残留同名 tag 文件会被 App
+/// 回放（2026-11-29 K40 判例），nonce 是唯一可靠的「这 ack 属于我这条命令」判据。
 const String kMeasureCmdPath = '$kMeasureDir/measure_cmd.json';
 
 /// App 写回的回执文件（字段见 [_writeAck]）。
@@ -148,6 +151,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     _inFlight = true;
     final tCmdSeen = _nowMs();
     final tag = (cmd['tag'] ?? '').toString();
+    final nonce = (cmd['nonce'] ?? '').toString();
     final modelId = (cmd['modelId'] ?? '').toString();
     final prompt = (cmd['prompt'] ?? '').toString();
     final timeoutMs = cmd['timeoutMs'] is num
@@ -163,9 +167,13 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
       'cpu' => 'cpu',
       _ => 'invalid',
     };
-    debugPrint('[measure] cmd tag=$tag model=$modelId '
+    debugPrint('[measure] cmd tag=$tag nonce=$nonce model=$modelId '
         'promptChars=${prompt.length} timeoutMs=$timeoutMs '
         'backend=${backendOverride ?? '(settings)'}');
+    // 命令读到手立即删文件（消费一次即失效）：不删的话，残留命令在本进程任何
+    // 重启/下一轮都会被重放；也断掉「宿主机 push 新命令但 App 读到 sdcardfs
+    // 陈旧缓存」时旧命令被二次消费的路（2026-11-29 K40 判例）。
+    await _deleteCmd();
     // 先清掉上一轮回执：宿主机只轮询「ack 出现」即可确认是本条命令的结果。
     await _deleteAck();
 
@@ -236,8 +244,9 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         tSendReturn: tSendReturn,
         error: error,
         backend: backendOverride,
+        nonce: nonce,
       );
-      // 命令处理完即删：不删的话 2 秒后又会把同一条命令重放一遍。
+      // 兜底再删一次（读到手时已删，正常路径这里是 no-op）。
       await _deleteCmd();
       _inFlight = false;
     }
@@ -320,6 +329,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     int? tSendReturn,
     String? error,
     String? backend,
+    String nonce = '',
   }) async {
     try {
       final dir = Directory(kMeasureDir);
@@ -335,6 +345,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         'tSendReturn': tSendReturn,
         'error': error,
         'backend': backend,
+        'nonce': nonce,
       }));
       await tmp.rename(kMeasureAckPath);
       // 一行 ASCII，便于 `adb logcat | grep '[measure] ack'` 直接判读。
@@ -342,7 +353,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
       final sendMs = (tLoadDone == null || tSendReturn == null)
           ? -1
           : tSendReturn - tLoadDone;
-      debugPrint('[measure] ack tag=$tag ok=$ok load_ms=$loadMs '
+      debugPrint('[measure] ack tag=$tag nonce=$nonce ok=$ok load_ms=$loadMs '
           'send_ms=$sendMs error=${error ?? 'none'}');
     } catch (e) {
       debugPrint('[measure] 失败: 回执写入失败 $e');
