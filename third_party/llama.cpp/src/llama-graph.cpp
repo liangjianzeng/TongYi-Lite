@@ -4301,6 +4301,25 @@ ggml_tensor * llm_graph_context::build_rs(
         const llm_graph_get_rows_fn & get_state_rows) const {
     const auto * kv_state = inp->mctx;
 
+    // [C1 2026-11-29] decode 单序列 view 快路：把宿主已知的 gather 行号直接烘成
+    // view，整层消掉 GET_ROWS 节点。740/K40 普查判例（R-274 + 本日 c_topA）：
+    // ~100 次/步 × 0.34ms ≈ 35ms/步全是 per-kernel 开销（行字节本身 ~KB 级）。
+    // 数值等同：view 读的行字节与 gather 拷贝的逐字节相同（同一 s_copy(0) 行号、
+    // 同一行距）；安全前提：cgraph 每次 alloc_graph 都重建（offset 每步重烘，
+    // sched 复用的只是 split 计划）。n_rs==1 且无自定义 getter 才启用——多序列 /
+    // slot 运行时（const_idx 认证形）一律走原路，零扰动。env 门控默认关，
+    // corr_4b 18/18 + A/B + 贪心逐字一致过后再议默认。
+    static const bool rs_view = [] {
+        const char * e = getenv("LLAMA_RS_CONST_VIEW");
+        return e && e[0] == '1';
+    }();
+    if (rs_view && !get_state_rows && n_seqs == 1 &&
+            kv_state->get_n_rs() == 1 && !inp->const_idx) {
+        const int32_t row = kv_state->s_copy(0);
+        ggml_tensor * states_v = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+        return ggml_view_1d(ctx0, states_v, state_size, row * states_v->nb[1]);
+    }
+
     // a custom getter reads the states of the ubatch straight from the cache, so the gather skips the first
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : inp->s_copy;
