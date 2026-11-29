@@ -25,6 +25,15 @@ BANK=${BANK:-32}
 OUT=$B/g2_im_out
 mkdir -p "$OUT"
 
+# 单实例锁：同锁存在（进程仍活）即拒绝第二实例——本日判例：pkill 自杀式清场
+# 半途而废时两个实例共享 calib/chain 日志互踩（12:43-12:49 现场）。
+LOCK=/tmp/g2_im_chain.lock
+if [ -e "$LOCK" ] && kill -0 "$(cat "$LOCK")" 2>/dev/null; then
+  echo "另一实例在跑（pid $(cat "$LOCK")），拒绝重复启动"; exit 3
+fi
+echo $$ > "$LOCK"
+trap 'rm -f "$LOCK"' EXIT
+
 step() { echo; echo "=== [$(date '+%F %T')] $1 ==="; }
 
 # ---- 1) host CPU 构建 llama-imatrix（独立 build 目录，零碰 tern_probe/build）----
