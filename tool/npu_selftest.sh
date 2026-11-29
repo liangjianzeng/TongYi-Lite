@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# ⚠ 收线状态（2026-11-29 注）：APK 面对象已随 NPU 线收线摘除（main efeca223）。
+# 本脚本仅作 npu-line 冻结期复跑存档。原默认资产目录 E:/MyLLM_exp 已于 2026-11-24
+# 磁盘收删除（111.9GB）——复跑前先用 SERVE_DIR/RB_DIR 环境变量指向
+# E:/_archive/TongYi-Lite-NPU线_2026-11-24/ 的对应目录（内容齐缺见该归档 MANIFEST.md），
+# 设备侧 /data/local/tmp/npu_m1 资产仍存续时设备腿可直接跑。
 # [npu-line] MiniCPM5-2B QNN/HTP 整模型一键自测（740 验收 2026-11-09：logits cos 0.9999、top-6 全一致）。
 #
 # 干的事：设备资产核对 → 44 层 + norm 串链（chain_run2）→ norm 输出显式 transpose

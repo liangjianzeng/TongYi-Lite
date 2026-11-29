@@ -44,7 +44,11 @@ import '../providers/index.dart'
 const String kMeasureDir = '/storage/emulated/0/TongYiLite';
 
 /// 宿主机写入的命令文件：
-/// `{"modelId":"<catalog id>","prompt":"<文本>","tag":"<标识>","timeoutMs":600000}`
+/// `{"modelId":"<catalog id>","prompt":"<文本>","tag":"<标识>","timeoutMs":600000,
+///   "backend":"auto|opencl|cpu|gpu"}`
+/// [backend] 可选（G1 回归闸 2026-11-29）：本次加载的后端覆盖，只影响本条命令
+/// 的加载，不读写用户设置。`gpu` 是 `auto` 的别名（产品默认 GPU 路）；给定
+/// backend 时先卸载当前模型再加载（loadModel 同模型短路会绕过后端切换）。
 const String kMeasureCmdPath = '$kMeasureDir/measure_cmd.json';
 
 /// App 写回的回执文件（字段见 [_writeAck]）。
@@ -149,8 +153,19 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     final timeoutMs = cmd['timeoutMs'] is num
         ? (cmd['timeoutMs'] as num).toInt()
         : int.tryParse('${cmd['timeoutMs']}') ?? _kDefaultTimeoutMs;
+    // backend 覆盖（G1 回归闸）：'gpu' 是 'auto' 的别名；空串/缺字段 = 跟随用户设置。
+    final backendRaw = (cmd['backend'] ?? '').toString().trim().toLowerCase();
+    final String? backendOverride = switch (backendRaw) {
+      '' => null,
+      'gpu' || 'auto' => 'auto',
+      'opencl' => 'opencl',
+      'vulkan' => 'vulkan',
+      'cpu' => 'cpu',
+      _ => 'invalid',
+    };
     debugPrint('[measure] cmd tag=$tag model=$modelId '
-        'promptChars=${prompt.length} timeoutMs=$timeoutMs');
+        'promptChars=${prompt.length} timeoutMs=$timeoutMs '
+        'backend=${backendOverride ?? '(settings)'}');
     // 先清掉上一轮回执：宿主机只轮询「ack 出现」即可确认是本条命令的结果。
     await _deleteAck();
 
@@ -165,9 +180,14 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         error = 'missing_model_id';
       } else if (prompt.trim().isEmpty) {
         error = 'missing_prompt';
+      } else if (backendOverride == 'invalid') {
+        error = 'bad_backend';
       } else {
-        // 1) 加载模型（同模型已加载时 loadModel 内部直接返回 true）。
-        final loaded = await _loadModel(modelId, deadline);
+        // 1) 加载模型（同模型已加载时 loadModel 内部直接返回 true；
+        //    带 backend 覆盖时先卸载强制走新后端——副作用：清除 lastLoadedModelId，
+        //    测量机可接受，见脚本头注释）。
+        final loaded =
+            await _loadModel(modelId, deadline, backendOverride: backendOverride);
         if (loaded == null) {
           error = 'load_timeout';
         } else if (!loaded) {
@@ -215,6 +235,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         tLoadDone: tLoadDone,
         tSendReturn: tSendReturn,
         error: error,
+        backend: backendOverride,
       );
       // 命令处理完即删：不删的话 2 秒后又会把同一条命令重放一遍。
       await _deleteCmd();
@@ -240,18 +261,26 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
   /// false —— 那是「别人正在加载」而不是本条命令失败，先等它复位再发起；
   /// 等待同样受整条链路的 deadline 约束。超时的加载无法从外部取消，它会
   /// 自己跑完，判读以 ack 的 error=load_timeout 为准。
-  Future<bool?> _loadModel(String modelId, int deadline) async {
+  ///
+  /// [backendOverride] 非空时先卸载当前模型再加载（loadModel 同模型短路会
+  /// 绕过后端切换），后端只影响本次加载、不读写用户设置。
+  Future<bool?> _loadModel(String modelId, int deadline,
+      {String? backendOverride}) async {
     if (!mounted) return null;
     final manager = ref.read(modelManagerProvider.notifier);
     while (manager.isBusy) {
       if (_nowMs() >= deadline || !mounted) return null;
       await Future<void>.delayed(_kBusyRetryInterval);
     }
+    if (backendOverride != null && ref.read(modelManagerProvider).isLoaded) {
+      debugPrint('[measure] backend=$backendOverride → 卸载当前模型强制重载');
+      await manager.unloadModel();
+    }
     final remain = deadline - _nowMs();
     if (remain <= 0 || !mounted) return null;
     try {
       return await manager
-          .loadModel(modelId)
+          .loadModel(modelId, gpuBackendOverride: backendOverride)
           .timeout(Duration(milliseconds: remain));
     } on TimeoutException {
       return null;
@@ -290,6 +319,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     int? tLoadDone,
     int? tSendReturn,
     String? error,
+    String? backend,
   }) async {
     try {
       final dir = Directory(kMeasureDir);
@@ -304,6 +334,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         'tLoadDone': tLoadDone,
         'tSendReturn': tSendReturn,
         'error': error,
+        'backend': backend,
       }));
       await tmp.rename(kMeasureAckPath);
       // 一行 ASCII，便于 `adb logcat | grep '[measure] ack'` 直接判读。
