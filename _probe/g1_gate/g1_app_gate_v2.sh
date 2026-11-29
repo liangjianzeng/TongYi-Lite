@@ -54,31 +54,27 @@ grep -m1 "BUILD [0-9]" "$LOCAL_TMP/boot.log" | sed 's/^/  [banner] /' || echo " 
 echo "  [vkflags] applied 条数: $(grep -c 'vk flag applied' "$LOCAL_TMP/boot.log")"
 
 run_leg() { # run_leg <backend> <tag> <round>
-  local backend=$1 tag=$2 rnd=$3 ack back try acktag
-  printf '{"modelId":"%s","prompt":"%s","tag":"%s","timeoutMs":%s,"backend":"%s"}' \
-    "$MODEL" "$PROMPT" "$tag" "$TIMEOUT_MS" "$backend" > "$LOCAL_TMP/cmd.json"
+  local backend=$1 tag=$2 rnd=$3 ack acktag acknonce
+  local nonce="n$(date +%s)$RANDOM"
+  printf '{"modelId":"%s","prompt":"%s","tag":"%s","timeoutMs":%s,"backend":"%s","nonce":"%s"}' \
+    "$MODEL" "$PROMPT" "$tag" "$TIMEOUT_MS" "$backend" "$nonce" > "$LOCAL_TMP/cmd.json"
   $ADB shell "rm -f $ACK_REMOTE $CMD_REMOTE" >/dev/null 2>&1
-  # push + 回读校验（判例 2026-11-29 K40：push 后 App 立即读可能经 sdcardfs
-  # 陈旧缓存拿到上一腿内容 → App 回放旧命令；回读对 tag 是唯一可靠的落地判据）。
-  back=""
-  for try in 1 2 3; do
-    $ADB push "$LOCAL_TMP/cmd.json" "$CMD_REMOTE" >/dev/null || fail "push 命令文件失败"
-    sleep 1
-    back=$($ADB shell "cat $CMD_REMOTE" 2>/dev/null)
-    printf '%s' "$back" | grep -q "\"tag\":\"$tag\"" && break
-    echo "    WARN: 回读不匹配（第 $try 次，疑似 sdcardfs 陈旧缓存/残留重放），清后重推"
-    $ADB shell "rm -f $CMD_REMOTE" >/dev/null 2>&1
-    sleep 2
-  done
-  printf '%s' "$back" | grep -q "\"tag\":\"$tag\"" || fail "命令文件回读三次不匹配，放弃"
-  echo "--- leg $tag (backend=$backend round=$rnd) 等待 ack（上限 $((TIMEOUT_MS/1000+30))s）..."
+  # nonce 抗重放（判例 2026-11-29 K40：App 读到手即删命令文件 + ack 回填 nonce；
+  # sdcardfs 对 adb push 与 App 读是两个缓存视图，宿主回读看到新内容 ≠ App 读到
+  # 新内容——App 若消费到陈旧命令，其 ack nonce 不匹配 → 本脚本忽略并删 ack 重等）。
+  $ADB push "$LOCAL_TMP/cmd.json" "$CMD_REMOTE" >/dev/null || fail "push 命令文件失败"
+  echo "--- leg $tag (backend=$backend nonce=$nonce round=$rnd) 等待 ack（上限 $((TIMEOUT_MS/1000+30))s）..."
   local waited=0
   while [ $waited -le $((TIMEOUT_MS/1000 + 30)) ]; do
     $ADB shell "test -f $ACK_REMOTE" >/dev/null 2>&1 || { sleep 5; waited=$((waited+5)); continue; }
     $ADB pull "$ACK_REMOTE" "$LOCAL_TMP/ack.json" >/dev/null 2>&1 || { sleep 5; waited=$((waited+5)); continue; }
-    # ack 必须是本腿的（防上一腿/残留 ack 张冠李戴）
-    acktag=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('tag',''))" "$LOCAL_TMP/ack.json" 2>/dev/null)
-    [ "$acktag" = "$tag" ] || { sleep 5; waited=$((waited+5)); continue; }
+    # ack 必须是本腿的（nonce 唯一匹配，防陈旧/他腿 ack 张冠李戴）
+    acknonce=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('nonce',''))" "$LOCAL_TMP/ack.json" 2>/dev/null)
+    if [ "$acknonce" != "$nonce" ]; then
+      echo "    （收到 nonce 不匹配的陈旧 ack，忽略并清掉：$acknonce）"
+      $ADB shell "rm -f $ACK_REMOTE" >/dev/null 2>&1
+      sleep 3; waited=$((waited+8)); continue
+    fi
     ack=$(python3 - "$LOCAL_TMP/ack.json" <<'PYEOF'
 import json,sys
 d=json.load(open(sys.argv[1]))
