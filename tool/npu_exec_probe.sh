@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# ⚠ 收线状态（2026-11-29 注）：NPU 三 U 混合线已按预注册 gate 判死并摘包（main efeca223：hyb_jni/hybrid_bridge/NpuAssets/QNN jniLibs 全删，APK −16.5MB）。本脚本面向的 APK 面对象已不存在，仅作 npu-line 冻结期的取证/复跑存档保留；复燃须先过 relight 三条件 + dec3 l3 断裂先解（见私有 docs DORMANT_REGISTER.md）。
 # [npu-line M2 C-3] filesDir 可执行性实测（SELinux/W^X 判例采集）。
 #
 # 背景：NpuAssets.extract 把 assets/npu_libs 解包到

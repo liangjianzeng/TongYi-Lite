@@ -211,7 +211,9 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
 
   /// Load a model into memory. If another model is currently loaded it will
   /// be unloaded first automatically (single-model constraint).
-  Future<bool> loadModel(String modelId) async {
+  /// [gpuBackendOverride] 非空时本次加载用它替代设置里的 gpuBackend
+  /// （G1 回归闸的测量通道专用；其它调用方一律不传，行为不变）。
+  Future<bool> loadModel(String modelId, {String? gpuBackendOverride}) async {
     if (_isBusy) return false;
 
     // Check if the same model is already loaded → no-op success.
@@ -521,7 +523,7 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         path,
         enableGpu: gpu.enableGpu,
         gpuLayers: gpu.gpuLayers,
-        gpuBackend: gpu.gpuBackend,
+        gpuBackend: gpuBackendOverride ?? gpu.gpuBackend,
         nCtx: gpu.contextSize,
         enableMtp: mtp,
         mmprojPath: mmprojPath, // null = 单文件自包含 VL；两文件形态由原生 mtmd_init 加载
