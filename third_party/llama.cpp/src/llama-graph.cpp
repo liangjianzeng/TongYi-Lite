@@ -560,6 +560,11 @@ static void set_input_s_slot_rev(ggml_tensor * s_slot_rev) {
 void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
     GGML_UNUSED(ubatch);
 
+    // [C1] const_view_mode：s_copy 张量不存在（未创建未注册），永不填写
+    if (const_view_mode) {
+        return;
+    }
+
     const int64_t n_rs = mctx->get_n_rs();
 
     if (s_copy && !const_idx) {
@@ -587,6 +592,11 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
+    // [C1] const_view_mode 输入未注册，本函数不会触达；防御性拒绝复用
+    //（图每步重建，烘焙 offset 每步重算）
+    if (const_view_mode) {
+        return false;
+    }
     const auto * mctx = static_cast<const llama_memory_recurrent_context *>(params.mctx);
 
     this->mctx = mctx;
@@ -4255,12 +4265,30 @@ ggml_tensor * llm_graph_context::build_rs(
 static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
            ggml_context * ctx0,
      const llama_ubatch & ubatch,
-    const llama_memory_recurrent_context * mctx_cur) {
+    const llama_memory_recurrent_context * mctx_cur,
+           bool const_view_ok = true) {
 
     auto inp = std::make_unique<llm_graph_input_rs>(mctx_cur);
 
     const int64_t n_rs   = mctx_cur->get_n_rs();
     const int64_t n_seqs = ubatch.n_seqs;
+
+    // [C1 2026-11-29] view 快路的 input 生命周期处理：命中门控时不创建 s_copy
+    // 输入张量——张量若无消费者则 ggml-alloc 不分配 buffer，而 set_input 的
+    // host-buffer 断言会撞死（2026-11-29 740 corr 判例：ggml_backend_buffer_is_host
+    // NULL abort）。const_view_mode=true ⇒ 不注册 add_input（set_input/can_reuse
+    // 永不触达），build_rs 侧按 mode 烘 view。契约：带自定义 get_state_rows 的
+    // 入口不得启用本模式（build_rs_inp 的 getter 变体传 const_view_ok=false）。
+    static const bool rs_view = [] {
+        const char * e = getenv("LLAMA_RS_CONST_VIEW");
+        return e && e[0] == '1';
+    }();
+    if (rs_view && const_view_ok && !rs_const_idx_enabled() && n_seqs == 1 && n_rs == 1) {
+        inp->const_view_mode = true;
+        inp->head = mctx_cur->get_head();
+        inp->rs_z = mctx_cur->get_rs_z();
+        return inp;
+    }
 
     ggml_tensor * s_copy_c = rs_const_idx_enabled() ? mctx_cur->get_s_copy_c() : nullptr;
 
@@ -4290,7 +4318,11 @@ llm_graph_input_rs * llm_graph_context::build_rs_inp() const {
 
     auto inp = build_rs_inp_impl(ctx0, ubatch, mctx_cur);
 
-    return (llm_graph_input_rs *) res->add_input(std::move(inp));
+    // [C1] const_view_mode 时不注册输入：set_input/can_reuse 永不触达
+    if (!inp->const_view_mode) {
+        return (llm_graph_input_rs *) res->add_input(std::move(inp));
+    }
+    return inp.release();
 }
 
 ggml_tensor * llm_graph_context::build_rs(
@@ -4313,8 +4345,7 @@ ggml_tensor * llm_graph_context::build_rs(
         const char * e = getenv("LLAMA_RS_CONST_VIEW");
         return e && e[0] == '1';
     }();
-    if (rs_view && !get_state_rows && n_seqs == 1 &&
-            kv_state->get_n_rs() == 1 && !inp->const_idx) {
+    if (inp->const_view_mode && !get_state_rows && n_seqs == 1) {
         const int32_t row = kv_state->s_copy(0);
         ggml_tensor * states_v = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         return ggml_view_1d(ctx0, states_v, state_size, row * states_v->nb[1]);
@@ -4373,7 +4404,7 @@ ggml_tensor * llm_graph_context::build_rwkv_token_shift_store(
 llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
-    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
+    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr(), false);
     auto inp_attn = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
@@ -4384,7 +4415,7 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
 llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
-    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr());
+    auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, mctx_cur->get_recr(), false);
     auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
