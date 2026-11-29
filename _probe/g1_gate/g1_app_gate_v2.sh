@@ -45,7 +45,10 @@ $ADB shell dumpsys deviceidle whitelist +com.dgxspark.tongyilite >/dev/null 2>&1
 
 # 诊断行（取证第一步：装机包 banner + vk flags applied 清单——M-R1 教训的固定动作）
 $ADB logcat -c 2>/dev/null
-$ADB shell am force-stop com.dgxspark.tongyilite >/dev/null 2>&1    # 清掉上次残留的半死服务
+# 强杀判例（2026-11-29 K40/MIUI）：am force-stop 杀不死活进程（实测存活），
+# debug 包用 am crash（shell 域可触发、进程必死）；release 包上此闸自动退化为普通强停。
+$ADB shell am force-stop com.dgxspark.tongyilite >/dev/null 2>&1
+$ADB shell am crash com.dgxspark.tongyilite >/dev/null 2>&1
 sleep 1
 $ADB shell monkey -p com.dgxspark.tongyilite -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || fail "App 启动失败"
 sleep 6
@@ -95,8 +98,10 @@ PYEOF
   printf '{"line":"G1","leg":"%s","round":%s,"ok":"TIMEOUT","error":"ack_timeout","ts":"%s"}\n' \
     "$tag" "$rnd" "$(date +%FT%T)" >> "$OUT"
   echo "    TIMEOUT：${waited}s 内未见 ack（App isolate 被爬行生成阻塞时 ack 无法中途触发——判例 2026-11-29 K40）"
-  # 超时腿收尾：强停 App 杀掉可能仍在爬行的原生生成，否则下一腿的 cmd 永远轮不到
+  # 超时腿收尾：am crash 强杀（force-stop 在 K40/MIUI 实测杀不死，判例见脚本头），
+  # 否则爬行生成继续阻塞 isolate，下一腿的 cmd 永远轮不到
   $ADB shell "am force-stop com.dgxspark.tongyilite" >/dev/null 2>&1
+  $ADB shell "am crash com.dgxspark.tongyilite" >/dev/null 2>&1
   $ADB shell "rm -f $CMD_REMOTE $ACK_REMOTE" >/dev/null 2>&1
   sleep 2
   $ADB shell monkey -p com.dgxspark.tongyilite -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
