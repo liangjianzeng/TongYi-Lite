@@ -82,6 +82,9 @@ echo "  manifest 重建完成"
 
 # ---- 4) 三臂 fresh ×3 prompt（orig / noise / q2_K_im）----
 step "4/5 三臂判卷腿（minicpm_e2e，ngl=0 纯 CPU）"
+# 判卷腿用 mix trunk + manifest（fork slot 运行时合同，判例 2026-11-29：喂标准件
+# 秒拒 wrong number of tensors expected 733 got 613——manifest 模式的模型张量账
+# 只认 trunk 613，专家走 manifest bins 不走文件）。标准件只喂上游 llama-imatrix。
 cmake --build "$B/build" --target minicpm_e2e -j8 >> "$B/g2_im_requant.log" 2>&1 \
   || { echo "✗ minicpm_e2e 构建失败"; exit 1; }
 P0="请用两三句话解释一下什么是MoE混合专家模型，以及它为什么能在大模型里省算力。"
@@ -92,7 +95,7 @@ run_leg() { # run_leg <tag> <experts_dir> [env...]
   echo "--- leg $tag（$(date '+%T')）"
   env "$@" GGML_E2E_PROMPT="$PROMPT" \
     E2E_LOGITDUMP=1 E2E_LOGITDUMP_PATH="$OUT/logits_$tag.bin" \
-    "$B/build/minicpm_e2e" "$GGUF" "$dir/manifest.json" 0 "$N_PRED" "$BANK" \
+    "$B/build/minicpm_e2e" "$GGUF_MIX" "$dir/manifest.json" 0 "$N_PRED" "$BANK" \
     > "$OUT/stdout_$tag.log" 2> "$OUT/stderr_$tag.log"
   echo "    rc=$? $(grep -o 'tok_s=[0-9.]*' "$OUT/stdout_$tag.log" | tail -1)"
 }
