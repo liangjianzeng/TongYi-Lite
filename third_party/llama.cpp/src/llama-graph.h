@@ -369,6 +369,12 @@ public:
     // the desired mode flips.
     bool const_idx = false;
 
+    // [C1 2026-11-29] LLAMA_RS_CONST_VIEW decode 单序列 view 快路：s_copy 张量
+    // 不创建、输入不注册（add_input 跳过），set_input/can_reuse 永不触达；
+    // build_rs 按 mode 烘宿主已知行号的 view。契约：hybrid/getter 入口传
+    // const_view_ok=false（其 set_input 合同要求张量在位）。
+    bool const_view_mode = false;
+
     const llama_memory_recurrent_context * mctx;
 
     // used in view offsets, need to match for valid graph reuse
