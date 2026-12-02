@@ -531,6 +531,14 @@ class ChatNotifier extends StateNotifier<bool> {
 
   bool _rateLimitEngaged = false;
 
+  /// **本轮**用户消息里的图片路径（智能体回合开始时刷新）。
+  ///
+  /// 存在的理由：模型看得见画面，却拿不到本机路径 —— 而 img2img/编辑工作流要的
+  /// 正是能上传给 ComfyUI 的路径。没有这根线，"把图里的人改一下"只能被当成纯
+  /// 文生图（2026-12-02 用户实测）。工具侧只在工作流显式绑了 image 槽时才用它，
+  /// 所以这里**照实记录**即可，不必替工具做判断。
+  List<String> _turnImagePaths = const [];
+
   ChatNotifier(this._ref, this._inference, this._storage) : super(false) {
     // 媒体调度器的配置来源**必须在构造时就接线**，不能只挂在 _buildAgentRegistry
     // 里：那条函数只有智能体模式才会跑，于是普通聊天模式下 settingsLoader 恒为
@@ -1528,6 +1536,12 @@ class ChatNotifier extends StateNotifier<bool> {
     required InferenceSettings settings,
     required _ActiveTurn turn,
   }) async {
+    // 本轮入参图：先落到字段，媒体工具在 execute 时按工作流的绑定决定用不用。
+    final turnImgs = <String>[
+      ...?imagePaths,
+      if (imagePath != null && !(imagePaths?.contains(imagePath) ?? false)) imagePath,
+    ];
+    _turnImagePaths = turnImgs;
     // ---- 附件注入（WP-A）：≤5 个，解析→工作区→prompt 指引 ----
     var effectivePrompt = prompt;
     List<PreparedAttachment> prepared = const [];
@@ -3534,6 +3548,7 @@ class ChatNotifier extends StateNotifier<bool> {
       dispatcher: mediaDispatcher,
       catalog: () => settings.mediaWorkflows,
       isEnabled: (kind) async => _mediaEnabledFor(settings, kind),
+      turnImages: () => _turnImagePaths,
       onGenerated: conversationId == null
           ? null
           : (result, prompt, kind) => unawaited(_saveMediaCard(

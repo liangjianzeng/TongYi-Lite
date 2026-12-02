@@ -31,10 +31,20 @@ class PluginInputIcon extends StatelessWidget {
   /// 传 >0 时右上角挂个数字徽标（与附件按钮同一个 `Badge` 形态）。
   final int? badgeCount;
 
-  /// 与宿主输入区一致的三个数（测试直接引这几个常量比对，不抄字面量）。
+  /// 与宿主输入区一致的四个数（测试直接引这几个常量比对，不抄字面量）。
+  ///
+  /// `kGap` 是 2026-12-02 补的：那一排里过去只有附件「+」后面跟了一个手写的
+  /// `SizedBox(width: 2)`，其余键**零间距**贴在一起，加上环/快捷带/麦克风/发送各自
+  /// 抄了 30×30、34×34（只有这里定的是 36×36），图标字号也分 22 与 19 两档 ——
+  /// 用户实测："图标大小和间隔不一，统一下，紧凑些"。**间距也是宿主的规矩**，
+  /// 所以和尺寸一起收在这里，别在页面里再写第二个字面量。
   static const double kIconSize = 22;
   static const double kBoxSize = 36;
+  static const double kGap = 2;
   static const VisualDensity kDensity = VisualDensity.compact;
+
+  /// 输入区图标之间的**唯一**间距写法（等宽、等值，一排下来视觉才是一条直线）。
+  static const Widget gap = SizedBox(width: kGap);
 
   @override
   Widget build(BuildContext context) {

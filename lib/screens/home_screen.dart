@@ -2606,16 +2606,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     padding: EdgeInsets.zero,
                     onPressed: _showAttachSheet,
                   ),
-                  const SizedBox(width: 2),
+                  PluginInputIcon.gap,
                   // KV 占用环 + 快捷图标带（环右侧；图标集在「更多 →
                   // 快捷设置」里配置，默认全关——2026-10-25 用户定案）。
+                  // 一律用 PluginInputIcon.gap：以前只有「+」后面跟了一个手写
+                  // SizedBox(width: 2)，其余零间距贴死，看起来就是"间距不一"。
                   _buildContextUsageRing(),
+                  PluginInputIcon.gap,
                   _buildQuickActions(),
                   _buildImageKey(),
+                  PluginInputIcon.gap,
                   _buildMusicKey(),
+                  PluginInputIcon.gap,
                   _buildVideoKey(),
                   const Spacer(),
-                  if (!isGenerating) _buildMicKey(),
+                  if (!isGenerating) ...[_buildMicKey(), PluginInputIcon.gap],
                   _buildSendKey(isGenerating),
                 ],
               ),
@@ -2792,12 +2797,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       for (final (id, icon, label) in _quickActionCatalog)
         if (enabled.contains(id))
           IconButton(
-            // 紧凑：负密度 + 30dp 触点（默认 40/48 太占一行，2026-10-25 用户定案）。
-            visualDensity: const VisualDensity(horizontal: -4, vertical: -2),
-            constraints:
-                const BoxConstraints(minWidth: 30, minHeight: 30),
+            // 紧凑是刻意的（默认 40/48 太占一行，2026-10-25 定案），但**紧凑不等于
+            // 各抄一套**：这里曾是 VisualDensity(-4,-2) + 30dp + iconSize 19，与同排
+            // compact/36/22 的键摆一起就是"大小和间隔不一"（2026-12-02 用户实测）。
+            // 四个数全部取自 PluginInputIcon 单真源，要更紧改那一处即可。
+            visualDensity: PluginInputIcon.kDensity,
+            constraints: const BoxConstraints(
+                minWidth: PluginInputIcon.kBoxSize,
+                minHeight: PluginInputIcon.kBoxSize),
             padding: EdgeInsets.zero,
-            iconSize: 19,
+            iconSize: PluginInputIcon.kIconSize,
             tooltip: '$label（${stateOf(id) ? '开' : '关'}）',
             icon: Icon(
               icon,
@@ -2842,15 +2851,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       child: InkWell(
         customBorder: const CircleBorder(),
         onTap: _showContextUsageSheet,
+        // 外壳走 kBoxSize：以前是 30×30，和旁边 36×36 的键摆一排，触点一小截
+        // 且基线不齐（2026-12-02 用户："图标大小和间隔不一"）。环本体按 kIconSize
+        // 收，保证视觉大小不变 —— 统一的是**触点与基线**，不是把环画大。
         child: SizedBox(
-          width: 30,
-          height: 30,
+          width: PluginInputIcon.kBoxSize,
+          height: PluginInputIcon.kBoxSize,
           child: Stack(
             alignment: Alignment.center,
             children: [
               SizedBox(
-                width: 22,
-                height: 22,
+                width: PluginInputIcon.kIconSize,
+                height: PluginInputIcon.kIconSize,
                 child: CircularProgressIndicator(
                   value: display.clamp(0.0, 1.0),
                   strokeWidth: 2.4,
@@ -3243,11 +3255,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       child: Semantics(
         label: '按住说话，松手即发送（上滑取消）',
         child: SizedBox(
-          width: 34,
-          height: 34,
+          width: PluginInputIcon.kBoxSize,
+          height: PluginInputIcon.kBoxSize,
           child: Icon(
             Icons.mic,
-            size: 22,
+            size: PluginInputIcon.kIconSize,
             color: Theme.of(context).colorScheme.primary,
           ),
         ),
@@ -3264,14 +3276,16 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   }) {
     final key = Material(
       color: color,
-      borderRadius: BorderRadius.circular(17),
+      // 半圆角 = 盒子半宽：以前盒子 34、圆角写死 17，盒子一改就成"方角圆钮"。
+      borderRadius: BorderRadius.circular(PluginInputIcon.kBoxSize / 2),
       child: InkWell(
-        borderRadius: BorderRadius.circular(17),
+        borderRadius: BorderRadius.circular(PluginInputIcon.kBoxSize / 2),
         onTap: onTap,
         child: SizedBox(
-          width: 34,
-          height: 34,
-          child: Icon(icon, size: 19, color: Colors.white),
+          width: PluginInputIcon.kBoxSize,
+          height: PluginInputIcon.kBoxSize,
+          // 图标以前是 19 —— 一排里就它小一圈，这就是"大小不一"最扎眼的那处。
+          child: Icon(icon, size: PluginInputIcon.kIconSize, color: Colors.white),
         ),
       ),
     );

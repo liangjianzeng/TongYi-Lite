@@ -22,6 +22,14 @@ typedef MediaGeneratedCallback = void Function(
 /// 可用工作流清单（动态拼进 description，让模型知道"有哪些配方可选"）。
 typedef MediaWorkflowCatalog = List<MediaWorkflow> Function();
 
+/// **本轮用户附的图片路径**（本地绝对路径）。
+///
+/// 为什么要宿主给：模型看得见画面（visionCapable 那条链），却**拿不到本机路径** ——
+/// 而 img2img/编辑工作流要的是能上传给 ComfyUI 的路径。过去只有视频工具有
+/// `input_image` 参数，图工具连这个口子都没开，于是"把图里的人改一下"必然被
+/// 当成纯文生图（2026-12-02 用户实测：模型回"纯文生图，不吃入参图"）。
+typedef MediaTurnImages = List<String> Function();
+
 /// 创建三个媒体工具。
 ///
 /// [dispatcher] 注入便于单测替身；[catalog] 缺省时 description 不列工作流名
@@ -31,6 +39,7 @@ List<ToolDefinition> createMediaTools({
   MediaGeneratedCallback? onGenerated,
   MediaWorkflowCatalog? catalog,
   Future<bool> Function(MediaKind kind)? isEnabled,
+  MediaTurnImages? turnImages,
 }) {
   return [
     _mediaTool(
@@ -40,13 +49,18 @@ List<ToolDefinition> createMediaTools({
       onGenerated: onGenerated,
       catalog: catalog,
       isEnabled: isEnabled,
+      turnImages: turnImages,
       extraProps: {
         'size': {
           'type': 'string',
           'description': '尺寸档位，如 1024x1024 / 832x1216（竖版海报）。留空用工作流默认',
         },
       },
-      usage: '产出图片文件。提示词写"画什么"（主体、风格、光线、构图），中文英文皆可。',
+      usage: '产出图片文件。提示词写"画什么"（主体、风格、光线、构图），中文英文皆可。\n'
+          '用户附了图要**改图**（换风格/重绘/改气质）时，选名字含"图生图/编辑/img2img"的工作流：'
+          '本轮附件会**自动**作为入参图灌进去，不必你手写路径。'
+          '注意本机权重只能做"照着原图重绘"，**做不到**"按指令只改表情/只换角度"——'
+          '那种要编辑专用权重，别向用户承诺。',
     ),
     _mediaTool(
       kind: MediaKind.music,
@@ -96,6 +110,7 @@ ToolDefinition _mediaTool({
   required Future<bool> Function(MediaKind kind)? isEnabled,
   required Map<String, dynamic> extraProps,
   required String usage,
+  MediaTurnImages? turnImages,
 }) {
   final label = mediaKindLabel(kind);
 
@@ -126,6 +141,20 @@ ToolDefinition _mediaTool({
       'description': '时长秒数（可选，仅乐/视频有意义）',
     },
     'count': {'type': 'integer', 'description': '产出条数（可选，默认 1）'},
+    if (kind == MediaKind.image)
+      'denoise': {
+        'type': 'number',
+        'description': '改动幅度 0-1（可选，仅图生图/编辑类工作流有效）。'
+            '0.3~0.5＝小改（保构图与配色），0.6~0.8＝明显重绘。'
+            '纯文生图工作流填了无效（那边没有入参图可改）。',
+      },
+    if (kind == MediaKind.image)
+      'input_image': {
+        'type': 'string',
+        'description': '入参图的本地路径（可选）。用户附图要改图时**留空即可**：'
+            '选图生图/编辑类工作流后本轮附件会自动灌进去；'
+            '只有用户明确指了别的文件才填绝对路径。',
+      },
     ...extraProps,
   };
 
@@ -218,7 +247,23 @@ ToolDefinition _mediaTool({
         count: _asInt(args['count']),
         inputImagePaths: () {
           final p = _norm(args['input_image']);
-          return p == null ? const <String>[] : [p];
+          if (p != null) return [p]; // 模型明确指了文件，以它为准
+          // 模型没填 → 本轮附件顶上，但**只在选中的工作流真能吃图时**。
+          // 判据用 argBindings 而不是工作流名字里有没有"图生图"：名字是人起的，
+          // 会改、会写错；绑定才是机器可验的事实（同 kComfyuiImageSlot 的抛错口径）。
+          // 没绑 image 槽就硬塞，只会让后端把请求打回（那正是我们要的报错），
+          // 而不是悄悄出一张跟原图无关的新图。
+          if (kind != MediaKind.image || turnImages == null) return const <String>[];
+          final wf = res.workflow;
+          // 只认 argBindings：显式声明过的工作流才允许被自动灌图。
+          // （fillComfyuiWorkflow 的 fallbackBindings 是它的**入参**、不是配方字段，
+          //  指望自动探测来放行等于把判据交给运行时猜——自动探测能填出图，
+          //  也可能是别的同名输入，这条链的判据必须钉在配方上。）
+          final binds = wf != null &&
+              (wf.argBindings.containsKey('image') ||
+                  wf.argBindings.containsKey('images'));
+          if (!binds) return const <String>[];
+          return turnImages().where((e) => e.isNotEmpty).toList();
         }(),
       );
 

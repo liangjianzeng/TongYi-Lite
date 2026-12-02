@@ -469,4 +469,92 @@ void main() {
       expect(r.content.contains('实际生效参数'), isFalse);
     });
   });
+
+  // ---- 改图（img2img）那条链（2026-12-02 用户）：用户上传一张图说"把她改成…"。
+  // 当时实况是**只有视频工具**声明了 `input_image`，图工具的执行器虽然认这个键，
+  // schema 里没有 ⇒ 模型无从传图 ⇒ 必然退化成纯文生图。三条路径都得钉：
+  // 模型不传、模型传错、模型压根不知道有这能力。
+  group('改图入参：模型不填也能把本轮附件送进去', () {
+    MediaWorkflow wfWithImageBinding() => MediaWorkflow(
+          id: 'wf_image_edit',
+          name: '图生图改图',
+          backendId: 'comfyui_default',
+          kind: MediaKind.image,
+          argBindings: const {
+            'prompt': [
+              ['4', 'text']
+            ],
+            'image': [
+              ['10', 'image']
+            ],
+          },
+        );
+
+    test('图工具的参数面必须有 input_image（模型才看得见这能力）', () {
+      final props = _tool(createMediaTools(dispatcher: _FakeDispatcher()),
+              'generate_image')
+          .parameters['properties'] as Map<String, dynamic>;
+      expect(props.containsKey('input_image'), isTrue,
+          reason: '执行器认 input_image 却不声明 = 模型永远不知道能传图，'
+              '这正是"图编辑总被当成纯文生图"的根因');
+      final mp = _tool(createMediaTools(dispatcher: _FakeDispatcher()),
+              'generate_music')
+          .parameters['properties'] as Map<String, dynamic>;
+      expect(mp.containsKey('input_image'), isFalse,
+          reason: '音乐没有"入参图"这回事，别给模型假选项');
+    });
+
+    test('模型明确指定文件时以它为准，本轮附件不得覆盖', () async {
+      final d = _FakeDispatcher(
+          backend: _backend(),
+          workflow: wfWithImageBinding(),
+          runResult: _result(MediaKind.image));
+      final t = _tool(
+          createMediaTools(dispatcher: d, turnImages: () => const ['/x/turn.png']),
+          'generate_image');
+      await t.execute({'prompt': '改图', 'input_image': '/x/model.png'});
+      expect(d.lastArgs?.inputImagePaths, ['/x/model.png'],
+          reason: '用户点名某个文件时，附件不能抢它的位');
+    });
+
+    test('工作流显式绑了 image 槽 → 本轮附件自动灌进去（模型不必知道路径）', () async {
+      final d = _FakeDispatcher(
+          backend: _backend(),
+          workflow: wfWithImageBinding(),
+          runResult: _result(MediaKind.image));
+      final t = _tool(
+          createMediaTools(
+              dispatcher: d, turnImages: () => const ['/x/a.png', '/x/b.png']),
+          'generate_image');
+      await t.execute({'prompt': '把她改成笑'});
+      expect(d.lastArgs?.inputImagePaths, ['/x/a.png', '/x/b.png'],
+          reason: '模型看得见画面却拿不到本机路径，这条线必须由宿主接上');
+    });
+
+    test('纯文生图工作流（没绑 image 槽）绝不自动灌图', () async {
+      final d = _FakeDispatcher(
+          backend: _backend(),
+          workflow: _wf(MediaKind.image),
+          runResult: _result(MediaKind.image));
+      final t = _tool(
+          createMediaTools(
+              dispatcher: d, turnImages: () => const ['/x/a.png']),
+          'generate_image');
+      await t.execute({'prompt': '画只猫'});
+      expect(d.lastArgs?.inputImagePaths, isEmpty,
+          reason: '判据用 argBindings 而不是工作流名字：名字会改会写错，'
+              '绑定才是机器可验的事实。没绑还硬塞只会让后端报错或悄悄出新图');
+    });
+
+    test('没接 turnImages 时行为回到从前（不炸、不猜）', () async {
+      final d = _FakeDispatcher(
+          backend: _backend(),
+          workflow: wfWithImageBinding(),
+          runResult: _result(MediaKind.image));
+      final t = _tool(createMediaTools(dispatcher: d), 'generate_image');
+      final r = await t.execute({'prompt': '改图'});
+      expect(d.lastArgs?.inputImagePaths, isEmpty);
+      expect(r.isError, isFalse, reason: '宿主没给附件源，工具不该因此失败');
+    });
+  });
 }

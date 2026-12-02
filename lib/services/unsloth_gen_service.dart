@@ -1117,6 +1117,22 @@ class UnslothGenService {
     int? rawWidth,
     int? rawHeight,
   }) async {
+    // **改了再发**：绑了 image 槽的工作流就是"编辑这张图"，没有入参图时绝不能
+    // 照发纯文生图 —— 那正是 ComfyUI 侧早就堵掉的坑（用户说"把她改成笑"，回来
+    // 一张和原图无关的新图，且没有任何提示）。两侧口径必须对称：一侧抛错，
+    // 另一侧也不能装没事（2026-12-02 对齐）。
+    final wantsImage =
+        workflow.argBindings.containsKey('image') ||
+            workflow.argBindings.containsKey('images');
+    if (wantsImage && inputImagePaths.isEmpty) {
+      throw MediaGenException(
+        MediaGenErrorKind.workflow,
+        '工作流「${workflow.name}」需要入参图（绑了 image 槽），但这次没有图。'
+        '下一步：在输入框附上要改的那张图再说一遍；'
+        '若是想纯文生图，就换不带"图生图/编辑"的默认出图工作流。',
+      );
+    }
+
     final endpoint = _endpointFor(MediaKind.image, presets, defaults);
     final url = _abs(base, endpoint, kUnslothImagesEndpoint);
     final budget = backend.jobTimeouts.containsKey(MediaKind.image)
