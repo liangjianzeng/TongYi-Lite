@@ -6,9 +6,18 @@ part of '../settings_screen.dart';
 // 三层解耦在这里全部可见（这是**故意**的，不是没做完）：
 //   ① 后端对象：一台机器/一个服务 = 一条记录，可配多个（ComfyUI 为主接入）；
 //   ② 工作流槽位：具名配方，绑到某个后端，ComfyUI 贴「Save (API Format)」JSON；
-//   ③ 快捷动作：/图 /乐 /视 口令的可见说明书（模型侧走同名工具）。
+//   ③ 快捷动作：/图 /乐 /视 口令（模型侧走同名工具）。
 //
-// 纪律（照本仓既有做法）：
+// 排版纪律（2026-12-02 重排，钉子见 test/screens/media_gen_panel_layout_test.dart）：
+// - **一行一件事**：一台后端 / 一条配方 = 一行，图标承载"是什么"，标题承载"叫什么"，
+//   摘要行承载"能不能用"（地址 · 能力 · 探测时间），异常才多一行橙色告警；
+// - **不重复显示同一个字段**：物种由图标说（名字里写了才补后缀）、介质由图标说、
+//   默认由星标说 —— 写两遍就是两遍噪音；
+// - **解释性文字一律进底部「说明」折叠区**，且只说没法从界面自己看出来的事；
+//   状态类文案（旧通道已关闭之类）没事可报时就不出现；
+// - 低频动作收进尾部 ⋮ 菜单，尾部宽度是窄面板里标题的生死线。
+//
+// 其它纪律（照本仓既有做法）：
 // - 表单先 trim 再判必填，id 用 Uuid 生成（照 _showApiModelDialog 的口径）；
 // - 「测试连接」用**草稿值**打健康检查，不必先保存；
 // - 所有网络结论**绝不抛异常**（服务层已折算成 MediaHealth.message 的中文结论）；
@@ -24,199 +33,131 @@ class MediaGenSettingsBody extends ConsumerWidget {
     final settings = ref.watch(settingsProvider);
     final notifier = ref.read(settingsProvider.notifier);
     final backends = settings.mediaBackends;
+    // 工作流按介质聚合排列（默认配方顶到组首）：窄面板里同类条目相邻，
+    // 就不用每行再写一遍"图片 / 音乐"来交代它是干什么的。
+    final workflows = [...settings.mediaWorkflows]
+      ..sort((a, b) => a.kind.index != b.kind.index
+          ? a.kind.index - b.kind.index
+          : (b.isDefault ? 1 : 0) - (a.isDefault ? 1 : 0));
 
     return ListView(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 24),
       children: [
         _buildToggleTitle(
           '启用媒体生成',
           settings.mediaEnabled,
           (v) => notifier.setMediaEnabled(v),
-          subtitle: '图 / 音乐 / 视频。关闭后三个工具不注册、左栏图标隐藏，'
-              '已生成的历史卡片仍可回看。',
         ),
         if (!settings.mediaEnabled)
-          _hint('已关闭：下面配了也不会生效（模型看不见 generate_image/music/video）。'),
+          _warn('已关闭：三个生成工具不注册，以下配置暂不生效。'),
 
-        _buildSectionHeader('后端（可配多台）', context),
+        _sectionRow(
+          context,
+          '后端',
+          count: backends.length,
+          onAdd: () => _showBackendDialog(context, ref, null),
+        ),
         if (backends.isEmpty)
-          _hint('还没有后端。ComfyUI 是主接入（节点图执行体），Unsloth 为辅。')
+          _hint('还没有后端 —— 点右上「新增」。ComfyUI 主接入，Unsloth 为辅。')
         else
-          for (final b in backends) _backendRow(context, ref, b),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: () => _showBackendDialog(context, ref, null),
-            icon: const Icon(Icons.add, size: 18),
-            label: const Text('新增后端'),
-          ),
-        ),
+          _group(context, [
+            for (final b in backends) _backendRow(context, ref, b),
+          ]),
 
-        _buildSectionHeader('工作流（具名配方）', context),
-        if (settings.mediaWorkflows.isEmpty)
-          _hint('还没有工作流。图片走 API 端点的后端可以不建；ComfyUI 必须建'
-              '（贴节点图 JSON + 勾选参数落点）。')
+        _sectionRow(
+          context,
+          '工作流',
+          count: workflows.length,
+          onAdd: backends.isEmpty
+              ? null
+              : () => _showWorkflowDialog(context, ref, null, backends),
+        ),
+        if (workflows.isEmpty)
+          _hint('还没有工作流 —— API 端点型后端可不建，ComfyUI 必须建。')
         else
-          for (final w in settings.mediaWorkflows) _workflowRow(context, ref, w, backends),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: backends.isEmpty
-                ? null
-                : () => _showWorkflowDialog(context, ref, null, backends),
-            icon: const Icon(Icons.add, size: 18),
-            label: const Text('新增工作流'),
-          ),
-        ),
+          _group(context, [
+            for (final w in workflows) _workflowRow(context, ref, w, backends),
+          ]),
 
-        // 装机预配入口的存在感：不写出来的话没人知道能批量下发（也正因为
-        // 看不见，测试同学会以为只能手点，回头报"设置改不动"）。
-        Padding(
-          padding: const EdgeInsets.only(top: 4),
-          child: Text(
-            '批量装机：把 tongyilite_media_config.json 放到手机 '
-            'Download/TongYi-Lite/ 下重启即可预置后端与配方（同一份只应用一次，'
-            '不会覆盖你在这里手改的地址）。',
-            style: TextStyle(fontSize: 11, color: Colors.grey.shade700, height: 1.4),
-          ),
-        ),
-
-        _buildSectionHeader('聊天里直接说', context),
-        _hint('口令直出，不占模型 token：\n'
-            '  /图 赛博朋克柴犬 --size 1024x1024 --seed 7\n'
-            '  /乐 30 秒 lo-fi 暖音 --duration 30\n'
-            '  /视 镜头缓慢推近，雪花飘落 --duration 4 --fps 8\n'
-            '可用旗标：--size WxH（仅图）--width --height --steps --seed '
-            '--duration --fps --n（条数）；认不出的一律忽略不报错。\n'
-            '媒体后端就绪时这三个口令都走这里；未就绪时 /图 自动回落旧的'
-            '「API 接入 → 图像生成」通道。'),
-        _hint('模型自己决定何时生成，靠三个同名工具 generate_image / '
-            'generate_music / generate_video（智能体模式，需 API 模型支持函数调用）。'),
-
-        _buildSectionHeader('旧「图像生成」设置', context),
-        _hint(settings.imageGenEnabled
-            ? '旧通道仍开启（${settings.imageGenBaseUrl} · ${settings.imageGenModel}）。'
-                '媒体后端配好后可到「API 接入」页把它关掉，避免两条生图通道并存。'
-            : '旧通道已关闭，生图完全由媒体后端接管。')
+        _help(context, settings),
       ],
     );
   }
 
-  // ---------------------------------------------------------------- 后端行
+  // ------------------------------------------------------------- 排版骨架
 
-  Widget _backendRow(BuildContext context, WidgetRef ref, MediaBackend b) {
-    final kindLabel = switch (b.kind) {
-      MediaBackendKind.comfyui => 'ComfyUI',
-      MediaBackendKind.unsloth => 'Unsloth',
-      MediaBackendKind.generic => '通用',
-      MediaBackendKind.acestep => 'ACE-Step',
-    };
-    final caps = b.capabilities.isEmpty
-        ? '未声明能力'
-        : b.capabilities.map((c) => mediaKindLabel(mediaKindOfCapability(c))).join('/');
-    final state = !b.enabled
-        ? '已停用'
-        : (b.effectiveBaseUrl.isEmpty ? '未填地址' : '${b.effectiveBaseUrl}');
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      dense: true,
-      leading: Icon(switch (b.kind) {
-        MediaBackendKind.comfyui => Icons.account_tree_outlined,
-        MediaBackendKind.unsloth => Icons.bolt_outlined,
-        MediaBackendKind.generic => Icons.dns_outlined,
-        MediaBackendKind.acestep => Icons.music_note_outlined,
-      }),
-      title: Text('${b.name}  ·  $kindLabel',
-          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-      subtitle: Text('$state\n能力：$caps'
-          '${b.lastProbeAt != null ? '\n上次探测 ${_probeAgo(b.lastProbeAt!)}${b.lastProbeNote != null ? ' · ${b.lastProbeNote}' : ''}' : ''}',
-              style: const TextStyle(fontSize: 11, height: 1.35)),
-      isThreeLine: b.lastProbeAt != null,
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
+  /// 段落头 = 标题 + 条数 + 行尾「新增」。
+  /// 原来"新增后端/新增工作流"是列表下方各一整行 TextButton，列表越长越要点到
+  /// 屏幕外面去；标题行右侧是拇指最舒服的位置，也省掉两行高度。
+  Widget _sectionRow(BuildContext context, String title,
+      {required int count, VoidCallback? onAdd}) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 14, bottom: 2),
+      child: Row(
         children: [
-          IconButton(
-            tooltip: '测试连接并探测能力',
-            icon: const Icon(Icons.wifi_tethering, size: 18),
-            onPressed: () => _probeBackend(context, ref, b),
+          Expanded(
+            child: Text(
+              title,
+              style: Theme.of(context)
+                  .textTheme
+                  .titleSmall
+                  ?.copyWith(fontWeight: FontWeight.w700, fontSize: 13),
+            ),
           ),
-          IconButton(
-            tooltip: '编辑',
-            icon: const Icon(Icons.edit_outlined, size: 18),
-            onPressed: () => _showBackendDialog(context, ref, b),
-          ),
-          IconButton(
-            tooltip: '删除（连带删掉引用它的工作流）',
-            icon: const Icon(Icons.delete_outline, size: 18),
-            onPressed: () => _confirmDeleteBackend(context, ref, b),
-          ),
+          Text('$count',
+              style: TextStyle(fontSize: 11, color: Colors.grey.shade500)),
+          if (onAdd != null)
+            TextButton.icon(
+              onPressed: onAdd,
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                minimumSize: const Size(0, 28),
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              icon: const Icon(Icons.add, size: 16),
+              label: const Text('新增', style: TextStyle(fontSize: 12)),
+            ),
         ],
       ),
-      onTap: () => _showBackendDialog(context, ref, b),
     );
   }
 
-  // ------------------------------------------------------------- 工作流行
-
-  Widget _workflowRow(
-      BuildContext context, WidgetRef ref, MediaWorkflow w, List<MediaBackend> backends) {
-    final backend = backends.where((b) => b.id == w.backendId).toList();
-    final backendName = backend.isEmpty ? '⚠ 后端已删除' : backend.first.name;
-    final bound = w.argBindings.isEmpty
-        ? (w.workflowJson == null ? 'API 端点型（无节点图）' : '未绑定参数')
-        : '绑定 ${w.argBindings.length} 个参数';
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      dense: true,
-      leading: Icon(switch (w.kind) {
-        MediaKind.image => Icons.image_outlined,
-        MediaKind.music => Icons.music_note_outlined,
-        MediaKind.video => Icons.videocam_outlined,
-      }),
-      title: Text(
-          '${w.name}  ·  ${mediaKindLabel(w.kind)}'
-          '${w.isDefault ? '  ★默认' : ''}',
-          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-      subtitle: Text('$backendName · $bound'
-          '${w.presets.isNotEmpty ? ' · 预设 ${w.presets.length} 项' : ''}',
-              style: const TextStyle(fontSize: 11)),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (!w.isDefault)
-            IconButton(
-              tooltip: '设为该介质的默认',
-              icon: const Icon(Icons.star_border, size: 18),
-              onPressed: () => ref
-                  .read(settingsProvider.notifier)
-                  .setDefaultMediaWorkflow(w.id),
-            ),
-          IconButton(
-            tooltip: '编辑',
-            icon: const Icon(Icons.edit_outlined, size: 18),
-            onPressed: () => _showWorkflowDialog(context, ref, w, backends),
-          ),
-          IconButton(
-            tooltip: '删除',
-            icon: const Icon(Icons.delete_outline, size: 18),
-            onPressed: () async {
-              await ref.read(settingsProvider.notifier).removeMediaWorkflow(w.id);
-              if (context.mounted) {
-                ScaffoldMessenger.of(context)
-                    .showSnackBar(SnackBar(content: Text('已删除工作流「${w.name}」')));
-              }
-            },
-          ),
-        ],
+  /// 同组条目收进一张圆角卡，行间用发丝分隔线 —— 省掉每条一个卡片的间距开销。
+  Widget _group(BuildContext context, List<Widget> rows) {
+    final scheme = Theme.of(context).colorScheme;
+    final cells = <Widget>[];
+    for (var i = 0; i < rows.length; i++) {
+      if (i > 0) {
+        cells.add(Divider(
+            height: 1,
+            thickness: 0.6,
+            color: scheme.outlineVariant.withValues(alpha: 0.6)));
+      }
+      cells.add(rows[i]);
+    }
+    return Container(
+      margin: const EdgeInsets.only(top: 4),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: scheme.outlineVariant.withValues(alpha: 0.8)),
       ),
-      onTap: () => _showWorkflowDialog(context, ref, w, backends),
+      child: Column(children: cells),
     );
   }
 
   Widget _hint(String text) => Padding(
-        padding: const EdgeInsets.fromLTRB(2, 2, 2, 6),
+        padding: const EdgeInsets.fromLTRB(4, 4, 4, 6),
         child: Text(text,
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: Colors.grey.shade700)),
+            style: TextStyle(fontSize: 11.5, height: 1.4, color: Colors.grey.shade600)),
+      );
+
+  Widget _warn(String text) => Padding(
+        padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+        child: Text(text,
+            style: TextStyle(
+                fontSize: 11.5, height: 1.4, color: Colors.orange.shade800)),
       );
 
   static String _probeAgo(DateTime t) {
@@ -225,6 +166,239 @@ class MediaGenSettingsBody extends ConsumerWidget {
     if (d.inMinutes < 60) return '${d.inMinutes} 分钟前';
     if (d.inHours < 24) return '${d.inHours} 小时前';
     return '${d.inDays} 天前';
+  }
+
+  static const Map<MediaBackendKind, String> _kindLabels = {
+    MediaBackendKind.comfyui: 'ComfyUI',
+    MediaBackendKind.unsloth: 'Unsloth',
+    MediaBackendKind.generic: '通用',
+    MediaBackendKind.acestep: 'ACE-Step',
+  };
+
+  static const Map<MediaBackendKind, IconData> _kindIcons = {
+    MediaBackendKind.comfyui: Icons.account_tree_outlined,
+    MediaBackendKind.unsloth: Icons.bolt_outlined,
+    MediaBackendKind.generic: Icons.dns_outlined,
+    MediaBackendKind.acestep: Icons.music_note_outlined,
+  };
+
+  /// 能力的单字标签 —— 与口令 /图 /乐 /视 同一套说法，比"图片/音乐/视频"省一半宽。
+  static const Map<MediaKind, String> _capShort = {
+    MediaKind.image: '图',
+    MediaKind.music: '乐',
+    MediaKind.video: '视',
+  };
+
+  /// 显示用地址：去掉 `http(s)://` 与尾部路径，窄面板里省 8~10 个字符。
+  static String _hostLabel(String url) {
+    if (url.isEmpty) return '';
+    var s = url;
+    final i = s.indexOf('://');
+    if (i >= 0) s = s.substring(i + 3);
+    final j = s.indexOf('/');
+    if (j > 0) s = s.substring(0, j);
+    return s.isEmpty ? url : s;
+  }
+
+  /// 名字里已经写了物种（"ComfyUI"、"ACE-Step 常驻"）就不再补一遍后缀。
+  /// 截图里那三条 `ComfyUI · ComfyUI` 就是这么来的。
+  static bool _nameMentionsKind(String name, String kindLabel) {
+    final n = name.toLowerCase().replaceAll(RegExp(r'[\s·\-_/()]'), '');
+    final k = kindLabel.toLowerCase().replaceAll(RegExp(r'[\s\-_]'), '');
+    return n.contains(k);
+  }
+
+  // ---------------------------------------------------------------- 说明区
+
+  /// 说明性文字全部收进这一个折叠区（默认收起）。原先"聊天里直接说 / 批量装机 /
+  /// 旧图像生成设置"三段常驻灰字占了半屏，日常没人看、要找时又淹没在列表里。
+  /// 旧通道那条**只在真的还开着时**才显示 —— "已关闭"不是需要播报的信息。
+  Widget _help(BuildContext context, InferenceSettings s) {
+    final lines = <Widget>[
+      _cmd('/图 柴犬 --size 1024x1024 --seed 7'),
+      _cmd('/乐 30 秒 lo-fi 暖音 --duration 30'),
+      _cmd('/视 镜头推近，雪花飘落 --duration 4 --fps 8'),
+      _note('旗标：--size --width --height --steps --seed --duration --fps --n，'
+          '认不出的一律忽略不报错；未就绪时 /图 回落旧图像通道。'),
+      _note('模型自动调用走同名工具 generate_image / generate_music / '
+          'generate_video（智能体模式，需模型支持函数调用）。'),
+      _note('批量装机：tongyilite_media_config.json 放进 Download/TongYi-Lite/ '
+          '重启即预置，同一份只应用一次，不覆盖这里手改的地址。'),
+      if (s.imageGenEnabled)
+        _note('旧图像通道仍开启（${s.imageGenBaseUrl} · ${s.imageGenModel}），'
+            '两条通道并存，可在「API 接入」里关掉它。'),
+    ];
+    return Theme(
+      data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+      child: ExpansionTile(
+        tilePadding: EdgeInsets.zero,
+        childrenPadding: const EdgeInsets.only(left: 2, bottom: 6),
+        iconColor: Colors.grey.shade600,
+        collapsedIconColor: Colors.grey.shade400,
+        trailing: const Icon(Icons.expand_more, size: 18),
+        title: Text('说明 · 口令 / 旗标 / 批量装机',
+            style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+        children: lines,
+      ),
+    );
+  }
+
+  Widget _cmd(String text) => Padding(
+        padding: const EdgeInsets.only(left: 2, bottom: 2),
+        child: Text(text,
+            style: const TextStyle(
+                fontSize: 11, fontFamily: 'monospace', height: 1.4)),
+      );
+
+  Widget _note(String text) => Padding(
+        padding: const EdgeInsets.only(left: 2, top: 4),
+        child: Text(text,
+            style: TextStyle(fontSize: 11, height: 1.4, color: Colors.grey.shade600)),
+      );
+
+  // ---------------------------------------------------------------- 后端行
+
+  /// 一行一台后端：物种图标（颜色＝状态）+ 名称 + 一条"地址·能力·探测"摘要。
+  /// 不再显示的东西各有原因：物种后缀由图标承担（名字里已写了才不重复）、
+  /// "能力："前缀去掉（单字标签本身就是说能力）、探测结论只在**不通**时出现
+  /// （绿色重复播报"可达"是噪音，健康度靠图标颜色 + 点一下就能重探）。
+  Widget _backendRow(BuildContext context, WidgetRef ref, MediaBackend b) {
+    final scheme = Theme.of(context).colorScheme;
+    final kindLabel = _kindLabels[b.kind]!;
+    final host = _hostLabel(b.effectiveBaseUrl);
+    final caps = b.capabilities
+        .map((c) => _capShort[mediaKindOfCapability(c)]!)
+        .toList();
+    final note = b.lastProbeNote ?? '';
+    final probeFailed = b.enabled && note.startsWith('不通');
+
+    final meta = <String>[
+      if (!b.enabled) '已停用',
+      host.isEmpty ? '未填地址' : host,
+      if (caps.isNotEmpty) caps.join('/'),
+      if (b.lastProbeAt != null) '探测 ${_probeAgo(b.lastProbeAt!)}',
+    ].join('  ·  ');
+
+    final warn = b.enabled
+        ? (caps.isEmpty
+            ? '未勾选能力，模型不会调用它'
+            : (probeFailed ? note : null))
+        : null;
+
+    return _ItemRow(
+      icon: _kindIcons[b.kind]!,
+      iconColor: !b.enabled
+          ? Colors.grey.shade400
+          : host.isEmpty
+              ? Colors.orange.shade700
+              : probeFailed
+                  ? Colors.red.shade400
+                  : scheme.primary,
+      dim: !b.enabled,
+      title: _nameMentionsKind(b.name, kindLabel)
+          ? b.name
+          : '${b.name} · $kindLabel',
+      meta: meta,
+      warn: warn,
+      onTap: () => _showBackendDialog(context, ref, b),
+      trailing: _MoreMenu(
+        tooltip: '${b.name} 的操作',
+        items: [
+          _MenuAction('probe', '测试连接并探测能力', Icons.wifi_tethering),
+          _MenuAction(
+              'toggle',
+              b.enabled ? '停用这台' : '启用这台',
+              b.enabled ? Icons.toggle_off_outlined : Icons.toggle_on_outlined),
+          if (host.isNotEmpty) _MenuAction('copy', '复制地址', Icons.copy),
+          _MenuAction('delete', '删除', Icons.delete_outline),
+        ],
+        onSelected: (v) async {
+          switch (v) {
+            case 'probe':
+              await _probeBackend(context, ref, b);
+            case 'toggle':
+              await ref
+                  .read(settingsProvider.notifier)
+                  .upsertMediaBackend(b.copyWith(enabled: !b.enabled));
+            case 'copy':
+              await Clipboard.setData(ClipboardData(text: b.effectiveBaseUrl));
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('已复制 ${b.effectiveBaseUrl}')));
+              }
+            case 'delete':
+              await _confirmDeleteBackend(context, ref, b);
+          }
+        },
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------- 工作流行
+
+  /// 一行一条配方：介质由图标承担（列表已按介质排在一起），默认由标题旁的
+  /// 实心星承担 —— 原来标题写"★默认"、尾部又挂一个星标按钮，同一个信息两处见。
+  Widget _workflowRow(
+      BuildContext context, WidgetRef ref, MediaWorkflow w, List<MediaBackend> backends) {
+    MediaBackend? backend;
+    for (final b in backends) {
+      if (b.id == w.backendId) backend = b;
+    }
+    final bound = w.argBindings.isEmpty
+        ? (w.workflowJson == null ? 'API 端点' : '未绑参数')
+        : '绑定 ${w.argBindings.length} 参数';
+    final meta = <String>[
+      backend?.name ?? '后端已删',
+      bound,
+      if (w.presets.isNotEmpty) '预设 ${w.presets.length}',
+      if (w.outputNodeIds.isNotEmpty) '产物 ${w.outputNodeIds.join(',')}',
+    ].join('  ·  ');
+    final warn = backend == null
+        ? '所指后端已删除，进编辑重新指定'
+        : (!backend.enabled
+            ? '后端已停用，这条跑不起来'
+            : (backend.effectiveBaseUrl.isEmpty ? '后端未填地址，这条跑不起来' : null));
+
+    return _ItemRow(
+      icon: switch (w.kind) {
+        MediaKind.image => Icons.image_outlined,
+        MediaKind.music => Icons.music_note_outlined,
+        MediaKind.video => Icons.videocam_outlined,
+      },
+      iconColor: warn == null
+          ? Theme.of(context).colorScheme.primary
+          : Colors.orange.shade700,
+      starred: w.isDefault,
+      title: w.name,
+      meta: meta,
+      warn: warn,
+      onTap: () => _showWorkflowDialog(context, ref, w, backends),
+      trailing: _MoreMenu(
+        tooltip: '${w.name} 的操作',
+        items: [
+          if (!w.isDefault)
+            _MenuAction('default', '设为该介质的默认', Icons.star_outline),
+          _MenuAction('edit', '编辑', Icons.edit_outlined),
+          _MenuAction('delete', '删除', Icons.delete_outline),
+        ],
+        onSelected: (v) async {
+          switch (v) {
+            case 'default':
+              await ref
+                  .read(settingsProvider.notifier)
+                  .setDefaultMediaWorkflow(w.id);
+            case 'edit':
+              await _showWorkflowDialog(context, ref, w, backends);
+            case 'delete':
+              await ref.read(settingsProvider.notifier).removeMediaWorkflow(w.id);
+              if (context.mounted) {
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(SnackBar(content: Text('已删除「${w.name}」')));
+              }
+          }
+        },
+      ),
+    );
   }
 
   // ------------------------------------------------------------- 探测/测试
@@ -329,6 +503,162 @@ class MediaGenSettingsBody extends ConsumerWidget {
 }
 
 // ---------------------------------------------------------------------------
+// 条目行 / 溢出菜单（媒体面板专用）
+//
+// 为什么不用 ListTile：rail 面板内容区窄（约 200~280dp），ListTile 的 leading 40dp
+// + 尾部三个 IconButton（≈144dp）只给标题留 40dp 左右，地址被折成
+// "http://100.100." / "140.75:8188" 三行（2026-12-02 截图就是这个样子）。
+// 这里 leading 收成一个 16px 图标、尾部收成一个 ⋮ 菜单，标题与摘要各占一行。
+// ---------------------------------------------------------------------------
+
+/// 一行条目：状态图标 + 标题（可带默认星标）+ 单行摘要 + 可选橙色告警 + 尾部操作。
+class _ItemRow extends StatelessWidget {
+  final IconData icon;
+  final Color iconColor;
+  final String title;
+  final String meta;
+  final String? warn;
+  final bool dim;
+  final bool starred;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+
+  const _ItemRow({
+    required this.icon,
+    required this.iconColor,
+    required this.title,
+    required this.meta,
+    this.warn,
+    this.dim = false,
+    this.starred = false,
+    this.trailing,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final titleStyle = TextStyle(
+      fontSize: 13,
+      fontWeight: FontWeight.w600,
+      color: dim ? Colors.grey.shade500 : null,
+    );
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(10, 8, 2, 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 2, right: 8),
+                child: Icon(icon,
+                    size: 16, color: dim ? Colors.grey.shade400 : iconColor),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                            child: Text(title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: titleStyle)),
+                        if (starred)
+                          const Padding(
+                            padding: EdgeInsets.only(left: 4),
+                            child: Icon(Icons.star,
+                                size: 12, color: Colors.amber),
+                          ),
+                      ],
+                    ),
+                    if (meta.isNotEmpty) ...[
+                      const SizedBox(height: 1),
+                      Tooltip(
+                        message: meta,
+                        child: Text(meta,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 11,
+                                height: 1.25,
+                                color: Colors.grey.shade600)),
+                      ),
+                    ],
+                    if (warn != null) ...[
+                      const SizedBox(height: 2),
+                      Text(warn!,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              fontSize: 10.5,
+                              height: 1.25,
+                              color: Colors.orange.shade800)),
+                    ],
+                  ],
+                ),
+              ),
+              if (trailing != null) trailing!,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MenuAction {
+  final String value;
+  final String label;
+  final IconData icon;
+  const _MenuAction(this.value, this.label, this.icon);
+}
+
+/// 尾部单图标溢出菜单：把低频动作（启停 / 复制 / 删除）收起来，
+/// 高频的"探测"仍是第一项。语义标签靠 tooltip，读屏与真机自动化都吃它。
+class _MoreMenu extends StatelessWidget {
+  final String tooltip;
+  final List<_MenuAction> items;
+  final ValueChanged<String> onSelected;
+
+  const _MoreMenu({
+    required this.tooltip,
+    required this.items,
+    required this.onSelected,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<String>(
+      tooltip: tooltip,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+      icon: const Icon(Icons.more_vert),
+      iconSize: 18,
+      offset: const Offset(0, 26),
+      onSelected: onSelected,
+      itemBuilder: (_) => [
+        for (final a in items)
+          PopupMenuItem<String>(
+            value: a.value,
+            height: 40,
+            child: Row(
+              children: [
+                Icon(a.icon, size: 16, color: Colors.grey.shade600),
+                const SizedBox(width: 8),
+                Text(a.label, style: const TextStyle(fontSize: 13)),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 后端对话框
 // ---------------------------------------------------------------------------
 
@@ -341,14 +671,6 @@ class _BackendDialog extends ConsumerStatefulWidget {
 }
 
 class _BackendDialogState extends ConsumerState<_BackendDialog> {
-  /// 灰字说明（与媒体面板那份同款；那是另一个 State 的方法，跨类用不到，
-  /// 所以这里也得有一份 —— 别再试图"复用"成另一个 State 的方法）。
-  Widget _hint(String text) => Padding(
-        padding: const EdgeInsets.fromLTRB(2, 2, 2, 6),
-        child: Text(text,
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: Colors.grey.shade700)),
-      );
-
   late final TextEditingController _name;
   late final TextEditingController _baseUrl;
   late final TextEditingController _apiKey;
@@ -448,22 +770,18 @@ class _BackendDialogState extends ConsumerState<_BackendDialog> {
     }
   }
 
+  /// 每种类型一句话说清"填什么、能出什么"就够；展开成段的教学文字是噪音，
+  /// 需要细节的人去面板底部的「说明」折叠区看。
   String get _kindHint => switch (_kind) {
         MediaBackendKind.comfyui =>
-          'ComfyUI（主接入）：填 WebUI 的地址，默认端口 8188，例如 '
-              'http://192.168.1.20:8188 或 https://机器.tailnet.ts.net:8188。'
-              '工作流需要贴「Save (API Format)」JSON。',
+          '填 WebUI 地址（默认端口 $kComfyuiDefaultPortLabel），'
+              '工作流贴「Save (API Format)」JSON。',
         MediaBackendKind.unsloth =>
-          'Unsloth Studio（辅）：/v1/images/generations 等 OpenAI 兼容端点。'
-              'Tailscale serve 是 https，自签证书已放行。',
+          'OpenAI 兼容端点（/v1/images/generations 等），Tailscale 自签 https 已放行。',
         MediaBackendKind.generic =>
-          '通用后端：任何「提交→轮询→取件」形状的服务，按 defaults 里的键填路径。',
+          '「提交→轮询→取件」形状的服务，端点路径写在 defaults 键里。',
         MediaBackendKind.acestep =>
-          'ACE-Step（音乐专用）：X-Theater 的常驻生乐服务，填 '
-              'http://<内网IP>:$kAceStepDefaultPort（跨网用 Tailscale 地址）。'
-              '只出音乐。**预热与释放显存由服务端自管**，本端不提供 —— 首条多出的上卡'
-          '时间会由服务端记在 warmup_seconds 里并在卡片上如实标出，慢是慢在服务端'
-          '加载，不是你配错了。',
+          '只出音乐，填 http://<内网IP>:$kAceStepDefaultPort；显存与预热由服务端自管。',
       };
 
   @override
@@ -476,37 +794,53 @@ class _BackendDialogState extends ConsumerState<_BackendDialog> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              TextField(
-                controller: _name,
-                decoration: const InputDecoration(labelText: '名称', isDense: true),
-                onChanged: (_) => setState(() {}),
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<MediaBackendKind>(
-                value: _kind,
-                isDense: true,
-                decoration: const InputDecoration(labelText: '类型', isDense: true),
-                items: const [
-                  DropdownMenuItem(
-                      value: MediaBackendKind.comfyui, child: Text('ComfyUI（主）')),
-                  DropdownMenuItem(
-                      value: MediaBackendKind.unsloth, child: Text('Unsloth Studio（辅）')),
-                  DropdownMenuItem(
-                      value: MediaBackendKind.generic, child: Text('通用端点')),
-                  DropdownMenuItem(
-                      value: MediaBackendKind.acestep,
-                      child: Text('ACE-Step（音乐·常驻服务）')),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    flex: 3,
+                    child: TextField(
+                      controller: _name,
+                      decoration:
+                          const InputDecoration(labelText: '名称', isDense: true),
+                      onChanged: (_) => setState(() {}),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: 2,
+                    child: DropdownButtonFormField<MediaBackendKind>(
+                      value: _kind,
+                      isDense: true,
+                      decoration:
+                          const InputDecoration(labelText: '类型', isDense: true),
+                      items: const [
+                        DropdownMenuItem(
+                            value: MediaBackendKind.comfyui,
+                            child: Text('ComfyUI')),
+                        DropdownMenuItem(
+                            value: MediaBackendKind.unsloth,
+                            child: Text('Unsloth')),
+                        DropdownMenuItem(
+                            value: MediaBackendKind.generic,
+                            child: Text('通用端点')),
+                        DropdownMenuItem(
+                            value: MediaBackendKind.acestep,
+                            child: Text('ACE-Step')),
+                      ],
+                      onChanged: (v) => setState(() {
+                        _kind = v ?? _kind;
+                        // 选到 ACE-Step 且地址还空着 → 填上它的默认端口，省得用户去查
+                        // （ComfyUI 的 8188 是同类便利，见 kComfyuiDefaultPortLabel）。
+                        if (_kind == MediaBackendKind.acestep &&
+                            _baseUrl.text.trim().isEmpty &&
+                            widget.existing == null) {
+                          _baseUrl.text = 'http://<服务器IP>:${kAceStepDefaultPort}';
+                        }
+                      }),
+                    ),
+                  ),
                 ],
-                onChanged: (v) => setState(() {
-                  _kind = v ?? _kind;
-                  // 选到 ACE-Step 且地址还空着 → 填上它的默认端口，省得用户去查
-                  // （ComfyUI 的 8188 是同类便利，见 kComfyuiDefaultPortLabel）。
-                  if (_kind == MediaBackendKind.acestep &&
-                      _baseUrl.text.trim().isEmpty &&
-                      widget.existing == null) {
-                    _baseUrl.text = 'http://<服务器IP>:${kAceStepDefaultPort}';
-                  }
-                }),
               ),
               Padding(
                 padding: const EdgeInsets.only(top: 4, bottom: 4),
@@ -516,7 +850,7 @@ class _BackendDialogState extends ConsumerState<_BackendDialog> {
               TextField(
                 controller: _baseUrl,
                 decoration: const InputDecoration(
-                    labelText: '服务地址 baseUrl',
+                    labelText: '服务地址',
                     hintText: 'http://192.168.1.20:8188',
                     isDense: true),
                 keyboardType: TextInputType.url,
@@ -526,7 +860,7 @@ class _BackendDialogState extends ConsumerState<_BackendDialog> {
               TextField(
                 controller: _apiKey,
                 decoration: const InputDecoration(
-                    labelText: 'API Key（Bearer，可空 = 无鉴权）', isDense: true),
+                    labelText: 'API Key（可空＝无鉴权）', isDense: true),
                 obscureText: true,
               ),
               // 显存/预热是**服务端**的事，app 只有消费权（真机 2026-12-01 定）。
@@ -534,12 +868,7 @@ class _BackendDialogState extends ConsumerState<_BackendDialog> {
               // 释放显存是**跨用户**的破坏性动作 —— 这台机器可能正被别人出片，一点就把
               // 人家常驻的权重踢下卡，下一个人白等 40 秒上卡。谁该管显存由服务端定
               // （ACE-Step 的 /unload 留给机器自己的看门狗/管理员去调），客户端一概不碰。
-              if (_kind == MediaBackendKind.acestep) ...[
-                const SizedBox(height: 4),
-                _hint('显存与预热由服务端自管：模型常驻，首条多出的上卡时间由服务端记在 '
-                    'warmup_seconds 里并在卡片上如实显示。App 不提供预热/释放显存 —— '
-                    '那是共享机器上的跨用户动作，归服务端策略管。'),
-              ],
+              // 结论已并进 _kindHint 的 ACE-Step 一句话，不再单占一段灰字。
               const SizedBox(height: 8),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -560,26 +889,41 @@ class _BackendDialogState extends ConsumerState<_BackendDialog> {
                     ),
                 ],
               ),
-              Text('勾选＝告诉系统这台能出什么（不会自动扩，模型只调勾选过的）',
+              Text('探测只报告，勾选才生效',
                   style: TextStyle(fontSize: 10.5, color: Colors.grey.shade600)),
-              const SizedBox(height: 6),
-              TextField(
-                  controller: _imageModel,
-                  decoration: const InputDecoration(
-                      labelText: '默认出图模型名（可空）', isDense: true,
-                      helperText: 'API 端点型后端必填；ComfyUI 可空',
-                      helperMaxLines: 2),
-                  style: const TextStyle(fontSize: 12)),
-              TextField(
-                  controller: _musicModel,
-                  decoration: const InputDecoration(
-                      labelText: '默认配乐模型名（可空）', isDense: true),
-                  style: const TextStyle(fontSize: 12)),
-              TextField(
-                  controller: _videoModel,
-                  decoration: const InputDecoration(
-                      labelText: '默认视频模型名（可空）', isDense: true),
-                  style: const TextStyle(fontSize: 12)),
+              const SizedBox(height: 2),
+              // 三个"默认模型名"是低频字段（ComfyUI 基本留空），收进折叠区，
+              // 只在 API 端点型后端（必填）或已填过时默认展开。
+              ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(left: 2),
+                initiallyExpanded: _kind != MediaBackendKind.comfyui ||
+                    _imageModel.text.isNotEmpty ||
+                    _musicModel.text.isNotEmpty ||
+                    _videoModel.text.isNotEmpty,
+                trailing: const Icon(Icons.expand_more, size: 18),
+                title: Text('默认模型名（可空）',
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+                children: [
+                  TextField(
+                      controller: _imageModel,
+                      decoration: const InputDecoration(
+                          labelText: '出图', isDense: true,
+                          helperText: 'API 端点型必填；ComfyUI 可空',
+                          helperMaxLines: 1),
+                      style: const TextStyle(fontSize: 12)),
+                  TextField(
+                      controller: _musicModel,
+                      decoration: const InputDecoration(
+                          labelText: '配乐', isDense: true),
+                      style: const TextStyle(fontSize: 12)),
+                  TextField(
+                      controller: _videoModel,
+                      decoration: const InputDecoration(
+                          labelText: '视频', isDense: true),
+                      style: const TextStyle(fontSize: 12)),
+                ],
+              ),
               if (_testResult.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
@@ -660,6 +1004,15 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
   String _parseNote = '';
   Map<String, dynamic>? _graph;
   Map<String, List<List<String>>> _bindings = {};
+
+  /// 行内小按钮：默认 TextButton 高 40、左右 16 内边距，在 440dp 的对话框里
+  /// 两个按钮加一句解析结论就挤成两行。
+  static final ButtonStyle _denseTextButton = TextButton.styleFrom(
+    visualDensity: VisualDensity.compact,
+    minimumSize: const Size(0, 30),
+    padding: const EdgeInsets.symmetric(horizontal: 6),
+    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+  );
 
   bool get _isComfyui {
     for (final b in widget.backends) {
@@ -781,29 +1134,45 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
               TextField(
                 controller: _name,
                 decoration: const InputDecoration(
-                    labelText: '名称（模型会看到，如「海报·竖版」）', isDense: true),
+                    labelText: '名称',
+                    hintText: '如「海报·竖版」（模型会看到）',
+                    isDense: true),
               ),
               const SizedBox(height: 8),
-              DropdownButtonFormField<MediaKind>(
-                value: _kind,
-                isDense: true,
-                decoration: const InputDecoration(labelText: '介质', isDense: true),
-                items: const [
-                  DropdownMenuItem(value: MediaKind.image, child: Text('图片')),
-                  DropdownMenuItem(value: MediaKind.music, child: Text('音乐')),
-                  DropdownMenuItem(value: MediaKind.video, child: Text('视频')),
+              // 两个下拉各占半行：它们都只是"选一个"，竖着排两次是把一屏留给滚动。
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: DropdownButtonFormField<MediaKind>(
+                      value: _kind,
+                      isDense: true,
+                      decoration:
+                          const InputDecoration(labelText: '介质', isDense: true),
+                      items: const [
+                        DropdownMenuItem(value: MediaKind.image, child: Text('图片')),
+                        DropdownMenuItem(value: MediaKind.music, child: Text('音乐')),
+                        DropdownMenuItem(value: MediaKind.video, child: Text('视频')),
+                      ],
+                      onChanged: (v) => setState(() => _kind = v ?? _kind),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: DropdownButtonFormField<String>(
+                      value: _backendId,
+                      isDense: true,
+                      decoration: const InputDecoration(
+                          labelText: '使用后端', isDense: true),
+                      items: [
+                        for (final b in widget.backends)
+                          DropdownMenuItem(value: b.id, child: Text(b.name)),
+                      ],
+                      onChanged: (v) =>
+                          setState(() => _backendId = v ?? _backendId),
+                    ),
+                  ),
                 ],
-                onChanged: (v) => setState(() => _kind = v ?? _kind),
-              ),
-              DropdownButtonFormField<String>(
-                value: _backendId,
-                isDense: true,
-                decoration: const InputDecoration(labelText: '使用后端', isDense: true),
-                items: [
-                  for (final b in widget.backends)
-                    DropdownMenuItem(value: b.id, child: Text(b.name)),
-                ],
-                onChanged: (v) => setState(() => _backendId = v ?? _backendId),
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -818,7 +1187,8 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
                   maxLines: 8,
                   style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
                   decoration: const InputDecoration(
-                    labelText: 'ComfyUI 工作流 JSON（菜单 Save → API Format）',
+                    labelText: '节点图 JSON（API Format）',
+                    hintText: 'ComfyUI 菜单 Save → API Format',
                     isDense: true,
                     alignLabelWithHint: true,
                   ),
@@ -827,18 +1197,20 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
                   children: [
                     TextButton.icon(
                       onPressed: _reparse,
+                      style: _denseTextButton,
                       icon: const Icon(Icons.data_array_outlined, size: 16),
-                      label: const Text('解析并自动识别参数落点'),
+                      label: const Text('解析节点图'),
                     ),
                     // 手机上贴 10 万字符的 JSON 是不现实的（长按全选+粘贴在软键盘下
                     // 基本点不准），所以给一条"从文件选"的正路：把手机里的
                     // API 格式 JSON 直接读进输入框。
                     TextButton.icon(
                       onPressed: _importFromJson,
+                      style: _denseTextButton,
                       icon: const Icon(Icons.folder_open, size: 16),
                       label: const Text('从文件导入'),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 4),
                     Expanded(
                       child: Text(_parseNote,
                           style: const TextStyle(fontSize: 10.5, height: 1.3)),
@@ -866,24 +1238,24 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
                       ],
                     ),
                   ),
-                Text('绑定＝"模型给的参数写进哪个节点的哪个输入"。识别错了就删掉那条再重新识别；'
-                    '没绑定的参数不会写进节点（不会瞎猜）。',
+                Text('识别错了删掉那条再重新解析；没绑定的参数不会写进节点。',
                     style: TextStyle(fontSize: 10.5, color: Colors.grey.shade600)),
                 TextField(
                   controller: _outputNodes,
                   decoration: const InputDecoration(
-                      labelText: '产物节点 id（逗号分隔，可空＝全扫）',
-                      hintText: '如 9,15',
+                      labelText: '产物节点 id（可空＝全扫）',
+                      hintText: '逗号分隔，如 9,15',
                       isDense: true),
                   style: const TextStyle(fontSize: 12),
                 ),
               ],
               TextField(
                 controller: _presets,
-                maxLines: 4,
+                maxLines: 3,
                 style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
                 decoration: const InputDecoration(
-                  labelText: '固定参数（每行 key=value，如 steps=4 / duration=30）',
+                  labelText: '固定参数（每行 key=value）',
+                  hintText: 'steps=4 · duration=30',
                   isDense: true,
                   alignLabelWithHint: true,
                 ),
