@@ -11,6 +11,9 @@ library;
 
 import 'dart:convert';
 
+import 'dart:async';
+
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show PlatformException;
 
@@ -20,6 +23,9 @@ import '../models/chat_message.dart';
 import '../models/turn_trace.dart';
 import '../providers/agent_state_provider.dart';
 import '../services/device_files_service.dart';
+import 'video_preview.dart';
+import '../services/media_dispatcher.dart'
+    show isMediaCardId;
 import 'chat_bubble.dart';
 import 'image_preview.dart';
 import 'turn_clock.dart';
@@ -80,11 +86,11 @@ class TurnUnit extends RenderUnit {
   /// 「📋 计划」活卡行（固定 id `plan_$convId`），同上。
   final ChatMessage? planCard;
 
-  /// 「🎨 生图」卡行（id 前缀 `imggen_`）：生图工具把成图以带 imagePaths
+  /// 媒体卡行（id 前缀 `imggen_ / musgen_ / vidgen_`，见 kMediaIdPrefix）：媒体工具把产物以带
   /// 的 assistant 消息落库（能力移植自汪柴）。kind=text 保模型可见，但 UI
   /// 不认它是"回答"——生成时刻晚于/早于回答的落库都会挤占 answer 位，
   /// 与 todoCard（B4）同纪律走过程区图片卡。
-  final List<ChatMessage> imageCards;
+  final List<ChatMessage> mediaCards;
 
   const TurnUnit(this.tools, this.answer,
       {this.thinking = const [],
@@ -94,7 +100,7 @@ class TurnUnit extends RenderUnit {
       this.notices = const [],
       this.todoCard,
       this.planCard,
-      this.imageCards = const []});
+      this.mediaCards = const []});
 }
 
 /// 把原始消息流按回合重排为展示单元。
@@ -108,7 +114,7 @@ List<RenderUnit> groupMessages(List<ChatMessage> messages) {
   final pendingThinking = <String>[];
   final pendingStepTexts = <ChatMessage>[];
   final pendingNotices = <ChatMessage>[];
-  final pendingImageCards = <ChatMessage>[];
+  final pendingMediaCards = <ChatMessage>[];
   ChatMessage? pendingTodo;
   ChatMessage? pendingPlan;
   final turnMessages = <ChatMessage>[];
@@ -124,7 +130,7 @@ List<RenderUnit> groupMessages(List<ChatMessage> messages) {
         pendingThinking.isEmpty &&
         pendingStepTexts.isEmpty &&
         pendingNotices.isEmpty &&
-        pendingImageCards.isEmpty &&
+        pendingMediaCards.isEmpty &&
         pendingTodo == null &&
         pendingPlan == null &&
         pendingAnswer == null) {
@@ -177,12 +183,12 @@ List<RenderUnit> groupMessages(List<ChatMessage> messages) {
         notices: [...pendingNotices],
         todoCard: pendingTodo,
         planCard: pendingPlan,
-        imageCards: [...pendingImageCards]));
+        mediaCards: [...pendingMediaCards]));
     pendingTools.clear();
     pendingThinking.clear();
     pendingStepTexts.clear();
     pendingNotices.clear();
-    pendingImageCards.clear();
+    pendingMediaCards.clear();
     pendingTodo = null;
     pendingPlan = null;
     turnMessages.clear();
@@ -217,10 +223,11 @@ List<RenderUnit> groupMessages(List<ChatMessage> messages) {
     } else if (m.role == MessageRole.assistant &&
         m.id == 'plan_${m.conversationId}') {
       pendingPlan = m;
-    } else if (m.role == MessageRole.assistant &&
-        m.id.startsWith('imggen_')) {
-      // 生图卡（能力移植自汪柴）：不占回答槽位，独立随行族进过程区渲染。
-      pendingImageCards.add(m);
+    } else if (m.role == MessageRole.assistant && isMediaCardId(m.id)) {
+      // 媒体卡（🎨 图 / 🎵 乐 / 🎬 视频）：前缀判据来自 kMediaIdPrefix **单真源**
+      // （lib/models/media_backend.dart），加介质不必改这里。
+      // 与生图卡同纪律：是**结果**不是痕迹，不占回答槽位，独立随行族进过程区。
+      pendingMediaCards.add(m);
     } else if (k == MessageKind.notice || k == MessageKind.error) {
       // 过程信封/错误行：内部信封只进 turnMessages 供解码；用户可见通知
       // （🔔 子代理完成等，B4）另列 notices 渲染。
@@ -1287,7 +1294,7 @@ class AgentTurnBlock extends StatelessWidget {
   final ChatMessage? planCard;
 
   /// 「🎨 生图」卡行（id 前缀 `imggen_`）：过程区图片卡，带存下载/另存动作。
-  final List<ChatMessage> imageCards;
+  final List<ChatMessage> mediaCards;
 
   const AgentTurnBlock({
     super.key,
@@ -1302,7 +1309,7 @@ class AgentTurnBlock extends StatelessWidget {
     this.notices = const [],
     this.todoCard,
     this.planCard,
-    this.imageCards = const [],
+    this.mediaCards = const [],
   });
 
   /// 历史回合 turnTrace 信封（null = 旧数据，走散消息重排回退）。
@@ -1424,16 +1431,19 @@ class AgentTurnBlock extends StatelessWidget {
   /// （2026-11-10 用户定案：过程与成品都要免点击直接可见）。三态：
   /// 生成中占位卡（isStreaming，随 live 内联展开，转圈走秒）/ 成品卡
   /// （缩略图+存图动作）/ 失败·取消·中断文字卡（无图也必须可见）。
-  List<Widget> _imageCardWidgets() {
+  List<Widget> _mediaCardWidgets() {
     final out = <Widget>[];
-    for (final card in imageCards) {
-      final paths = card.imagePaths ?? const <String>[];
-      if (paths.isEmpty &&
-          !card.isStreaming &&
-          card.content.trim().isEmpty) {
+    for (final card in mediaCards) {
+      final kind = _cardMediaKind(card);
+      final hasProduct = kind == 'image'
+          ? (card.imagePaths ?? const <String>[]).isNotEmpty
+          : (_cardPaths(card).isNotEmpty);
+      if (!hasProduct && !card.isStreaming && card.content.trim().isEmpty) {
         continue;
       }
-      out.add(_ImageGenCard(message: card, isLive: isLive));
+      out.add(kind == 'image'
+          ? _ImageGenCard(message: card, isLive: isLive)
+          : _MediaGenCard(message: card, kind: kind, isLive: isLive));
     }
     return out;
   }
@@ -1455,7 +1465,7 @@ class AgentTurnBlock extends StatelessWidget {
     // 生成进度与成品全藏进折叠条里（2026-11-10 用户复验定案：执行过程
     // 不得折叠）。占位行 upsert 收尾后自动落回折叠形态 + 结果位成品卡。
     final running =
-        isLive && (ui.running || imageCards.any((c) => c.isStreaming));
+        isLive && (ui.running || mediaCards.any((c) => c.isStreaming));
     // live 回合：思考存档与工具卡按**执行顺序**交错渲染（timeline 由归约器
     // 按事件到达次序生成）——不再"思考一律在前、工具一律在后"。流式思考卡
     // = 当前正在进行的思考，位于时间线末尾。
@@ -1587,7 +1597,7 @@ class AgentTurnBlock extends StatelessWidget {
               children: process.children,
             ),
           // 生图结果卡（含失败/取消/中断文字卡）：结果位直显，不随过程折叠。
-          ..._imageCardWidgets(),
+          ..._mediaCardWidgets(),
           if (answer != null)
             ChatBubble(
               role: 'assistant',
@@ -1635,7 +1645,7 @@ class AgentTurnBlock extends StatelessWidget {
         // B4：任务清单/计划活卡与通知行随过程区展开内联（结束折叠进过程区）。
         ..._processExtras().children,
         // 生图卡（占位/成品/失败）结果位直显——执行中同样免展开。
-        ..._imageCardWidgets(),
+        ..._mediaCardWidgets(),
         if (isLive && ui.hasThinking)
           ThinkingStreamCard(
             ui: ui,
@@ -1904,8 +1914,8 @@ class _ImageGenCardState extends State<_ImageGenCard>
       final name = path.split('/').last;
       await DeviceFilesService.instance.exportFile(src: path, name: name);
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('已存到 Download/TongYi-Lite/')));
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已存到 Download/TongYi-Lite/')));
       }
     } catch (e) {
       if (context.mounted) {
@@ -1916,6 +1926,440 @@ class _ImageGenCardState extends State<_ImageGenCard>
   }
 
   /// 另存到用户自选位置（SAF 选目录+文件名）；用户取消静默返回。
+  Future<void> _saveAs(BuildContext context, String path) async {
+    try {
+      await DeviceFilesService.instance
+          .saveAs(srcPath: path, name: path.split('/').last);
+    } catch (e) {
+      final cancelled = e is PlatformException && e.code == 'CANCELLED';
+      if (!cancelled && context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('另存失败：$e')));
+      }
+    }
+  }
+}
+// ---------------------------------------------------------------------------
+// 媒体卡（🎵 音乐 / 🎬 视频）
+//
+// 与 _ImageGenCard 同三态纪律（生成中 / 成品 / 失败·取消·中断文字卡），
+// 但**不复用**它的图片专用渲染路径：图像有 imagePaths + 缩略图墙，音视频
+// 走 mediaMeta 溯源 + 播放条。刻意不做"一个卡片类三种介质"的大一统 ——
+// 三种介质的成品区差别太大（缩略图 / 播放条 / 打开系统播放器），强行统一
+// 只会得到一堆 if 的泥球；共用的是外壳风格、秒表与保存动作。
+//
+// 视频不引 video_player（P2–P4 既定口径：不碰原生面/不加依赖），
+// 用 DeviceFilesService.openFile 调系统播放器；音频用仓内已有的 audioplayers
+// 直接播（前台播放；锁屏后台播放需要前台服务，另立一期）。
+// ---------------------------------------------------------------------------
+
+class _MediaGenCard extends StatefulWidget {
+  final ChatMessage message;
+
+  /// `music` / `video`（image 走 _ImageGenCard，不会到这里）。
+  final String kind;
+  final bool isLive;
+
+  const _MediaGenCard(
+      {required this.message, required this.kind, this.isLive = false});
+
+  @override
+  State<_MediaGenCard> createState() => _MediaGenCardState();
+}
+
+class _MediaGenCardState extends State<_MediaGenCard> with TurnClockListener {
+  static final AudioPlayer _sharedPlayer = AudioPlayer();
+  static String? _playingPath;
+
+  Duration _duration = Duration.zero;
+  Duration _position = Duration.zero;
+  bool _playing = false;
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<Duration>? _durSub;
+  StreamSubscription<void>? _completeSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncClock();
+    _wirePlayerEvents();
+  }
+
+  void _wirePlayerEvents() {
+    try {
+      _posSub = _sharedPlayer.onPositionChanged.listen((p) {
+        if (mounted) setState(() => _position = p);
+      });
+      _durSub = _sharedPlayer.onDurationChanged.listen((d) {
+        if (mounted) setState(() => _duration = d);
+      });
+      _completeSub = _sharedPlayer.onPlayerComplete.listen((_) {
+        if (mounted) {
+          setState(() {
+            _playing = false;
+            _position = Duration.zero;
+            if (_playingPath == _myPath()) _playingPath = null;
+          });
+        }
+      });
+    } catch (_) {
+      // 播放事件流不可用（插件未初始化/平台不支持）时卡片仍可保存文件。
+    }
+  }
+
+  String? _myPath() {
+    final p = _cardPaths(widget.message);
+    return p.isEmpty ? null : p.first;
+  }
+
+  bool get _minePlaying =>
+      _playing && _playingPath != null && _playingPath == _myPath();
+
+  @override
+  void didUpdateWidget(covariant _MediaGenCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.isStreaming != widget.message.isStreaming ||
+        oldWidget.message.id != widget.message.id) {
+      _syncClock();
+    }
+  }
+
+  void _syncClock() {
+    if (widget.message.isStreaming && widget.isLive) {
+      turnClockStart();
+    } else {
+      turnClockStop();
+    }
+  }
+
+  @override
+  void dispose() {
+    turnClockStop();
+    _posSub?.cancel();
+    _durSub?.cancel();
+    _completeSub?.cancel();
+    // 卡片被回收（切会话/重建）且正在播的是本卡 → 停掉，避免后台偷跑声音。
+    if (_playingPath != null && _playingPath == _myPath()) {
+      try {
+        unawaited(_sharedPlayer.stop());
+      } catch (_) {}
+      _playingPath = null;
+    }
+    super.dispose();
+  }
+
+  Future<void> _togglePlay() async {
+    final path = _myPath();
+    if (path == null) return;
+    try {
+      if (_minePlaying) {
+        await _sharedPlayer.pause();
+        setState(() => _playing = false);
+        return;
+      }
+      if (_playingPath != path) {
+        await _sharedPlayer.stop();
+        await _sharedPlayer.setSourceDeviceFile(path);
+        final d = await _sharedPlayer.getDuration();
+        if (mounted && d != null) _duration = d;
+      }
+      await _sharedPlayer.resume();
+      if (!mounted) return;
+      setState(() {
+        _playing = true;
+        _playingPath = path;
+      });
+    } catch (e) {
+      // 失败后必须把状态复位：否则按钮停在"暂停"形状却什么都没在播
+      // （静态播放器被多张卡共用，脏状态会串到别的卡上去）。
+      if (mounted) {
+        setState(() {
+          _playing = false;
+          _position = Duration.zero;
+          if (_playingPath == path) _playingPath = null;
+        });
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('播放失败：$e')));
+      }
+    }
+  }
+
+  Widget _shell(Widget child) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+      child: Material(
+        color: theme.colorScheme.secondaryContainer.withValues(alpha: 0.25),
+        borderRadius: BorderRadius.circular(10),
+        child: Padding(padding: const EdgeInsets.all(10), child: child),
+      ),
+    );
+  }
+
+  /// 播放行：音乐用 audioplayers 内联播（2260 起那套），视频用 video_player
+  /// 内联播 + 全屏（2026-12-01 之前这里只有一枚"用系统播放器打开"，于是
+  /// "图能看、乐能听、视只能跳出去"）。视频组件内部失败会自己退回系统播放器。
+  Widget _playbackRow(String path) {
+    if (widget.kind == 'video') {
+      return Padding(
+        padding: const EdgeInsets.only(top: 2),
+        child: VideoInlinePlayer(key: ValueKey('vid:$path'), path: path),
+      );
+    }
+    return Row(
+      children: [
+        _MiniActionButton(
+          icon: Icons.play_circle_outline,
+          label: '用系统播放器打开',
+          onTap: () async {
+            try {
+              await DeviceFilesService.instance.openFile(path);
+            } catch (e) {
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('打开失败：$e（可先存下载再打开）')));
+              }
+            }
+          },
+        ),
+      ],
+    );
+  }
+
+  String _fmt(Duration d) {
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  /// 溯源串（后端/模型/seed/时长/fps）：卡片上的小灰字，排查"参数没生效"用。
+  /// 服务层告警（`MediaGenResult.warnings` 经 `mediaMeta['warnings']` 落库）。
+  /// 容错取：非 List、含非 String 一律丢——历史消息的 meta 是 JSON 文本，
+  /// 版本漂移时这里崩一次就把整条回合渲染搞挂了。
+  List<String> _warnings() {
+    final raw = (widget.message.mediaMeta ?? const {})['warnings'];
+    if (raw is! List) return const [];
+    return raw.whereType<String>().where((s) => s.trim().isNotEmpty).toList();
+  }
+
+  String _traceLine() {
+    final meta = widget.message.mediaMeta ?? const {};
+    final parts = <String>[
+      if (meta['model'] != null) '${meta['model']}',
+      if (meta['seed'] != null) 'seed ${meta['seed']}',
+      if (meta['duration'] != null)
+        '${(meta['duration'] as num).toStringAsFixed(1)}s',
+      if (meta['fps'] != null) '${meta['fps']}fps',
+      if (meta['ms'] != null)
+        '${((meta['ms'] as num) / 1000).toStringAsFixed(1)}s 用时',
+      if (meta['backendId'] != null) '${meta['backendId']}',
+    ];
+    return parts.join(' · ');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final message = widget.message;
+    final isMusic = widget.kind == 'music';
+    final icon = isMusic ? Icons.music_note : Icons.movie_creation;
+    final emoji = isMusic ? '🎵' : '🎬';
+    final label = isMusic ? '音乐' : '视频';
+    final paths = _cardPaths(message);
+
+    if (message.isStreaming) {
+      if (!widget.isLive) {
+        return _shell(Row(
+          children: [
+            const Icon(Icons.hourglass_disabled, size: 14),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                '${message.content}（生成已中断：应用曾被关闭，重发 $emoji 可重试）',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+              ),
+            ),
+          ],
+        ));
+      }
+      final secs = DateTime.now().difference(message.timestamp).inSeconds;
+      return _shell(Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const SizedBox(
+                  width: 15,
+                  height: 15,
+                  child: CircularProgressIndicator(strokeWidth: 2)),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '$emoji ${label}生成中，请等待… 已用 $secs 秒',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 12.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Padding(
+            padding: const EdgeInsets.only(left: 23),
+            child: Text(
+              isMusic
+                  ? '配乐通常 1-5 分钟（取决于时长与后端）· 右下角 ⏹ 可取消'
+                  : '短片通常 3-15 分钟（22B 蒸馏模型 + 排队）· 右下角 ⏹ 可取消',
+              style: TextStyle(fontSize: 11, color: Colors.grey.shade600),
+            ),
+          ),
+        ],
+      ));
+    }
+
+    if (paths.isEmpty) {
+      // 失败 / 取消 / 后端没出产物：无文件但必须可见（不许吞错）。
+      if (message.content.trim().isEmpty) return const SizedBox.shrink();
+      return _shell(Row(
+        children: [
+          Icon(icon, size: 14),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(message.content,
+                maxLines: 4,
+                overflow: TextOverflow.ellipsis,
+                style:
+                    const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+          ),
+        ],
+      ));
+    }
+
+    final path = paths.first;
+    final trace = _traceLine();
+    return _shell(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(icon, size: 15),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                message.content.trim().isEmpty ? '$emoji $label已生成' : message.content.trim(),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
+        ),
+        if (trace.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 2, bottom: 4),
+            child: Text(trace,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10.5, color: Colors.grey.shade600)),
+          ),
+        // 服务层告警（如"这些参数在工作流里没有绑定落点，不会生效"）必须**可见**：
+        // 用户改了参数却毫无变化、又不知道原因，比直接报错更伤人。不省略号、不折叠。
+        for (final w in _warnings())
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.warning_amber_rounded,
+                    size: 13, color: Colors.amber.shade700),
+                const SizedBox(width: 3),
+                Expanded(
+                  child: Text(
+                    w,
+                    style: TextStyle(
+                        fontSize: 10.5,
+                        height: 1.25,
+                        color: Colors.amber.shade800),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        if (isMusic)
+          Row(
+            children: [
+              IconButton(
+                onPressed: _togglePlay,
+                visualDensity: VisualDensity.compact,
+                constraints:
+                    const BoxConstraints(minWidth: 36, minHeight: 36),
+                icon: Icon(_minePlaying ? Icons.pause : Icons.play_arrow,
+                    size: 22),
+                tooltip: _minePlaying ? '暂停' : '播放',
+              ),
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(3),
+                  child: LinearProgressIndicator(
+                    minHeight: 4,
+                    value: _duration.inMilliseconds > 0
+                        ? (_position.inMilliseconds /
+                                _duration.inMilliseconds)
+                            .clamp(0.0, 1.0)
+                        : (_playing ? null : 0),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text('${_fmt(_position)}/${_fmt(_duration)}',
+                  style: TextStyle(fontSize: 10.5, color: Colors.grey.shade600)),
+            ],
+          )
+        else
+          _playbackRow(path),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            _MiniActionButton(
+                icon: Icons.download,
+                label: '存下载',
+                onTap: () => _exportToDownloads(context, path)),
+            const SizedBox(width: 4),
+            _MiniActionButton(
+                icon: Icons.save_alt,
+                label: '另存',
+                onTap: () => _saveAs(context, path)),
+            const Spacer(),
+            Text(path.split('/').last,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10, color: Colors.grey.shade500)),
+          ],
+        ),
+      ],
+    ));
+  }
+
+  /// 存到公共下载目录 `Download/TongYi-Lite/`（与生图卡同一通道，行为一致）。
+  Future<void> _exportToDownloads(BuildContext context, String path) async {
+    try {
+      await DeviceFilesService.instance
+          .exportFile(src: path, name: path.split('/').last);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('已存到 Download/TongYi-Lite/')));
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+      }
+    }
+  }
+
+  /// 另存到用户自选位置（SAF）；用户取消静默返回。
   Future<void> _saveAs(BuildContext context, String path) async {
     try {
       await DeviceFilesService.instance
@@ -2331,4 +2775,24 @@ String _fmtDur(Duration? d) {
   if (d == null) return '';
   if (d.inSeconds < 60) return '${d.inSeconds}秒';
   return '${d.inMinutes}分${d.inSeconds % 60}秒';
+}
+
+/// 卡片介质：mediaKind 列为真值，前缀兜底（旧行 / 写入方漏填）。
+String _cardMediaKind(ChatMessage m) {
+  final k = m.mediaKind;
+  if (k != null && (k == 'music' || k == 'video' || k == 'image')) return k;
+  if (m.id.startsWith('musgen_')) return 'music';
+  if (m.id.startsWith('vidgen_')) return 'video';
+  return 'image';
+}
+
+/// 媒体产物路径：图片沿用 imagePaths（用户视图语义，别混用），
+/// 音视频放 mediaMeta['paths']（不挤占 imagePaths，避免被当作用户上传的图）。
+List<String> _cardPaths(ChatMessage m) {
+  final meta = m.mediaMeta;
+  final raw = meta == null ? null : meta['paths'];
+  if (raw is List) {
+    return raw.map((e) => '$e').where((s) => s.isNotEmpty).toList();
+  }
+  return const <String>[];
 }

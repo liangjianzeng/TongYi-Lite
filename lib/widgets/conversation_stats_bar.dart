@@ -47,14 +47,14 @@ class ConversationStatsBar extends ConsumerWidget {
     // ---- 折算（DSH deriveStats 同构）----
     var turns = 0;
     var steps = 0;
-    var llmMs = 0;
     var toolMs = 0;
-    var ttftMs = 0;
-    var ttftSteps = 0;
-    var decodeMs = 0;
-    var decodeTokens = 0;
     var inputTokens = 0;
     var outputTokens = 0;
+    // 分路线账本（local / api / null=旧数据未知）。混算的害处是真机遇到的那个：
+    // 已经切到自建 API 几秒出字，状态栏还挂着切云之前本地小模型攒下的
+    // `LLM 24m51s · 首 token 平均 2m12s`，看的人回头去查一个根本没发生的卡顿。
+    final byRoute = <String?, _RouteAcc>{};
+    _RouteAcc acc(String? r) => byRoute.putIfAbsent(r, () => _RouteAcc());
     for (final m in messages) {
       if (m.role == MessageRole.user) {
         turns++;
@@ -80,14 +80,15 @@ class ConversationStatsBar extends ConsumerWidget {
         steps++;
         final s = m.inferenceStats;
         if (s != null && s.totalMs > 0) {
-          llmMs += s.totalMs;
+          final a = acc(s.route);
+          a.llmMs += s.totalMs;
           if (s.firstTokenMs > 0) {
-            ttftMs += s.firstTokenMs;
-            ttftSteps++;
+            a.ttftMs += s.firstTokenMs;
+            a.ttftSteps++;
           }
           final out = (s.tokPerSec * s.totalMs / 1000).round();
-          decodeTokens += out;
-          decodeMs += s.totalMs;
+          a.decodeTokens += out;
+          a.decodeMs += s.totalMs;
           outputTokens += out;
         } else {
           // 无 stats 的回答按已生成文本估算输出。两类来源：
@@ -104,17 +105,49 @@ class ConversationStatsBar extends ConsumerWidget {
     final groups = <List<String>>[];
     if (steps > 0) {
       groups.add(['$turns 轮 · $steps 步']);
-      final durations = <String>[
-        if (llmMs > 0) 'LLM ${_formatDuration(llmMs)}',
-        if (toolMs > 0) '工具调用 ${_formatDuration(toolMs)}',
-      ];
-      if (durations.isNotEmpty) groups.add(durations);
-      final speeds = <String>[
-        if (ttftSteps > 0) '首 token 平均 ${_formatDuration(ttftMs ~/ ttftSteps)}',
-        if (decodeMs > 0)
-          '${_scaled(decodeTokens / (decodeMs / 1000))} tok/s',
-      ];
-      if (speeds.isNotEmpty) groups.add(speeds);
+      // 分路线成组：路线之间**绝不混算**（一条 0.5 tok/s 的端侧小模型和一条
+      // 几十 tok/s 的云端模型平均出来的数，两边都不成立，还专门误导人）。
+      // 只有一条路线有数据时不加前缀，长得跟以前一样；两条都有才标「本地」/「API」。
+      // 桶数 >1 才加前缀；未知路线（旧数据 route=null）也算一个桶 ——
+      // 它和 'api' 并存时若不标注，两块数会都叫「LLM」，比混算更难读。
+      final showPrefix = byRoute.length > 1;
+      String label(String? r) => !showPrefix
+          ? 'LLM'
+          : r == 'api'
+              ? 'LLM API'
+              : r == 'local'
+                  ? 'LLM 本地'
+                  : 'LLM 其它';
+      // 工具耗时是全回合共享的一项，整条只挂一次（挂在第一个真正上屏的 LLM 组里；
+      // 一条 LLM 组都没有的纯工具回合，单独成组，别把它弄丢）。
+      var toolEmitted = false;
+      final ordered = byRoute.entries.toList()
+        ..sort((x, y) {
+          int rank(String? r) {
+            final i = _routeOrder.indexOf(r ?? '');
+            return i < 0 ? _routeOrder.length : i;
+          }
+          return rank(x.key).compareTo(rank(y.key));
+        });
+      for (final entry in ordered) {
+        final a = entry.value;
+        if (a.llmMs <= 0) continue;
+        final tag = label(entry.key);
+        final withTool = toolMs > 0 && !toolEmitted;
+        groups.add([
+          '$tag ${_formatDuration(a.llmMs)}',
+          if (withTool) '工具调用 ${_formatDuration(toolMs)}',
+        ]);
+        if (withTool) toolEmitted = true;
+        final speeds = <String>[
+          if (a.ttftSteps > 0)
+            '$tag 首 token 平均 ${_formatDuration(a.ttftMs ~/ a.ttftSteps)}',
+          if (a.decodeMs > 0 && a.decodeTokens > 0)
+            '$tag ${_scaled(a.decodeTokens / (a.decodeMs / 1000))} tok/s',
+        ];
+        if (speeds.isNotEmpty) groups.add(speeds);
+      }
+      if (toolMs > 0 && !toolEmitted) groups.add(['工具调用 ${_formatDuration(toolMs)}']);
     }
     // 有 token 活动（出过字/有输入）才显示；全失败会话不出零值组（DSH 同门槛）。
     // 输入优先取 API 真 prompt_tokens，无则用字符估算累计。
@@ -174,6 +207,10 @@ class ConversationStatsBar extends ConsumerWidget {
     );
   }
 
+  /// 单条推理路线的账本（见 [InferenceStats.route]）。
+  /// 路线顺序固定 local → api → 未知，免得同一会话在重建之间换个颜色顺序。
+  static const _routeOrder = ['local', 'api'];
+
   /// DSH 口径：1 分钟内 45.2s，之后 2m42s。
   static String _formatDuration(int ms) {
     final s = ms / 1000;
@@ -194,4 +231,18 @@ class ConversationStatsBar extends ConsumerWidget {
     if (n < 1000000) return '${_scaled(n / 1000)}K';
     return '${_scaled(n / 1000000)}M';
   }
+}
+
+/// 单条推理路线（'local' / 'api' / null=旧数据未记路线）的累计账本。
+///
+/// 存在的理由就是**不许跨路线混算**：一条 0.5 tok/s 的端侧小模型和一条几十
+/// tok/s 的云端模型平均出来的 tok/s，对哪一边都不成立；而"LLM 24m51s"这种
+/// 混算数在切云之后仍全是本地累计，会让人去查一个根本没发生的卡顿
+/// （2026-12-01 K40 真机就被它带偏过一次）。
+class _RouteAcc {
+  int llmMs = 0;
+  int ttftMs = 0;
+  int ttftSteps = 0;
+  int decodeMs = 0;
+  int decodeTokens = 0;
 }

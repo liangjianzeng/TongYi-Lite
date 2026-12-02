@@ -57,6 +57,9 @@ import '../providers/agent_state_provider.dart'
     show agentUiStateProvider, AgentUiState, ToolActivityUi;
 import '../models/chat_message.dart' show ChatMessage;
 import '../widgets/conversation_stats_bar.dart';
+import '../models/media_backend.dart' show MediaKind;
+import '../services/media_dispatcher.dart' show MediaDispatcher;
+import '../services/media_provisioning.dart';
 import 'settings_screen.dart';
 // 插件平台（P2）：宿主在这里只"挖洞"，不认识任何具体插件。
 import '../plugins/plugin_host.dart';
@@ -198,26 +201,86 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       _setCurrentConversation(conversations.first.id);
       _initiallyLoaded = true;
     });
+    // 装机预配（Download/tongyilite_media_config.json）：异步跑，不阻塞首屏；
+    // 同一份文件只应用一次，细节见 services/media_provisioning.dart。
+    unawaited(() async {
+      try {
+        final r = await MediaProvisioning.applyOnce(
+          ref.read(settingsProvider.notifier),
+          readSettings: () => ref.read(settingsProvider),
+        );
+        if (r != 'no-file') debugPrint('[Media] provisioning: $r');
+        // 预配可以请求"本次启动直接把媒体面板顶出来"（消费即清，见
+        // takeOpenMediaPanelRequest 注释）。左栏是 Flutter 自绘控件、不在无障碍
+        // 树里，远程排障/装机自检没有这条路就只能靠肉眼猜坐标点图标。
+        if (mounted &&
+            await ref.read(settingsProvider.notifier).takeOpenMediaPanelRequest()) {
+          debugPrint('[Media] provisioning: 按请求打开媒体面板');
+          _railPanel.open('media');
+        }
+        // 预配请求的"本次启动发一句话"（消费即清）。走 _sendMessage 这条路 =
+        // 与用户手点发送**完全同一条链路**，验出来的结论才算数（含插件 takeover
+        // 槽、媒体斜杠命令解析、卡片落库）。
+        if (mounted) {
+          final pending =
+              await ref.read(settingsProvider.notifier).takePendingStartupMessage();
+          // 同一批还可以带一张图（远程验"上传图→模型看图"这条链路；
+          // MIUI 相册点不动，见 pendingStartupImage 注释）。必须在 _sendMessage
+          // **之前**塞进待发表 —— _sendMessage 是当场取 [_selectedImagePaths] 的。
+          String? pendingImage;
+          if (pending != null && mounted) {
+            pendingImage = await ref
+                .read(settingsProvider.notifier)
+                .takePendingStartupImage();
+            if (pendingImage != null && File(pendingImage).existsSync()) {
+              _selectedImagePaths
+                ..clear()
+                ..add(pendingImage);
+              debugPrint('[Media] provisioning: 代发首启附图 $pendingImage');
+            } else {
+              if (pendingImage != null) {
+                debugPrint('[Media] provisioning: 首启附图不存在，按纯文本发 '
+                    '$pendingImage');
+              }
+              pendingImage = null;
+            }
+          }
+          if (pending != null && mounted) {
+            debugPrint('[Media] provisioning: 代发首启消息 "$pending"');
+            _textController.text = pending;
+            if (mounted) setState(() {});
+            await _sendMessage();
+            // 发完必须清空：这是一份**一次性**装机请求，留着的话用户下一条
+            // 纯文本消息会被偷偷附上同一张图。
+            if (pendingImage != null) _selectedImagePaths.clear();
+          }
+        }
+      } catch (e) {
+        // 预配失败绝不能影响启动：它只是"锦上添花"的装机通道。
+        debugPrint('[Media] provisioning crashed: $e');
+      }
+    }());
     // 占用快照是内存态（重启即丢）：启动时按本地历史估算回填，圈圈立即可见。
     unawaited(ref
         .read(chatNotifierProvider.notifier)
         .refreshUsageEstimate(_currentConversationId));
   }
 
-  /// 启动自动加载「默认模型」：用户已在模型管理页勾选某个已缓存模型为默认，
-  /// 每次进入首页时自动把该模型加载进内存。文件缺失/加载失败时静默跳过，
-  /// 不影响首页正常使用。每个 APP 进程仅执行一次。
+  /// 启动自动加载「默认模型」：**仅**加载用户在模型管理页显式星标的默认模型。
+  /// 文件缺失/加载失败时静默跳过，不影响首页正常使用。每个 APP 进程仅执行一次。
+  ///
+  /// 这里曾有第二条路：没星标时回退加载 `lastLoadedModelId`（"重启恢复上次模型"）。
+  /// 已按用户要求删除——体验上是负分：那条回落没人能在界面上关掉，任何一次
+  /// 加载成功都会自续记录，于是"我只是临时跑一下"变成每次开屏都偷偷占满内存、
+  /// 主线程等原生 loadModel（K40 上 opencl 100 层加载期整个 UI 点不动，连左栏
+  /// 都点不出面板）。现在：**用户设了默认才自动加载**，没设就是干净的冷启动。
   Future<void> _initAutoLoadDefaultModel() async {
     if (_autoLoadDefaultDone) return;
     _autoLoadDefaultDone = true;
 
     // 直接读持久化设置，避免 settingsProvider 异步 _load 未完成时读到默认 null。
     final settings = await SettingsService().load();
-    // 未星标默认时回退「上次模型」会话恢复（加载成功即记、显式卸载即清）。
-    var defaultId = settings.defaultModelId;
-    if (defaultId == null || defaultId.isEmpty) {
-      defaultId = settings.lastLoadedModelId;
-    }
+    final defaultId = settings.defaultModelId;
     if (defaultId == null || defaultId.isEmpty || !mounted) return;
 
     final manager = ref.read(modelManagerProvider.notifier);
@@ -460,11 +523,37 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ? activeApi.visionCapable
         : kLocalVisionSupported; // 本地路线：原生视觉未支持 → false
 
-    if (!visionCapable) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('⚠️ 当前模型不支持视觉，图片仅展示、不会发送给模型')),
-      );
-    }
+    if (visionCapable) return;
+    // 这条提示是**用户能不能看见"图片其实没发出去"的唯一出口**，措辞要如实：
+    // 只说"不支持"会把人误导成"模型不行"，而真源只是 ApiModelConfig.visionCapable
+    // 这个**由用户自己声明**的开关（见 api_model.dart 注释：无法可靠自动探测）。
+    // 所以 API 路线必须就地给一键纠正 —— 否则用户要么去设置页里翻那个开关，
+    // 要么根本不知道图被静默剥成了 `[图片]` 占位。
+    final canFix = useApi;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(canFix
+            ? '⚠️ 未声明「${activeApi.name}」支持视觉，图片仅展示、不会发送给模型'
+                '（只是没勾开关，不代表模型不行）'
+            : '⚠️ 当前模型不支持视觉，图片仅展示、不会发送给模型'),
+        action: canFix
+            ? SnackBarAction(
+                label: '开启视觉',
+                onPressed: () {
+                  // 与设置页那个开关写的是同一份数据（updateApiModel 负责落盘），
+                  // 不另开旁路；开了直接重发，不让用户再点一次附件。
+                  ref
+                      .read(settingsProvider.notifier)
+                      .updateApiModel(activeApi.copyWith(visionCapable: true));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('已声明支持视觉，正在重发…')),
+                  );
+                  _sendMessage();
+                },
+              )
+            : null,
+      ),
+    );
   }
 
   // ------------------------------------------------------------------------
@@ -1128,6 +1217,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               onTap: () => _openRail('chats'),
               badge: anyRunning),
         ),
+        // 媒体后端（生图/生乐/生视频）入口：**紧跟「会话」图标之下**
+        // （2026-11-30 用户定案的位置要求）。badge = 有媒体任务在飞，
+        // 与 plan/会话的 badge 同机制——用户一眼看到"后台还在出片"。
+        if (ref.watch(settingsProvider).mediaEnabled)
+          RailIconButton(
+            item: RailItem(
+                panelKey: 'media',
+                icon: Icons.movie_creation_outlined,
+                tooltip: '媒体后端（图/乐/视频）',
+                onTap: () => _openRail('media'),
+                badge: MediaDispatcher.instance.busy),
+          ),
         // 模型管理类入口紧跟会话、在智能体之前（2026-10-25 用户定案：
         // 本地模型优先的产品形态，模型是第一公民，先进模型再谈智能体）。
         RailIconButton(
@@ -1198,6 +1299,17 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         SlotOutlet(slotId: 'app.rail', registry: registry),
       ],
       bottomChildren: [
+        // 设置页入口。**此前全 App 只有一处能进设置页**：模型加载失败弹窗里的
+        // 「前往设置」——正常使用不触发那个弹窗，等于用户没有设置页可进，
+        // 而产品要求恰恰是"设置上可以主动配置后端/模型"（2026-12-01 补）。
+        RailIconButton(
+          item: RailItem(
+              panelKey: 'settings',
+              icon: Icons.settings_outlined,
+              tooltip: '设置',
+              onTap: () => Navigator.push(context,
+                  MaterialPageRoute(builder: (_) => const SettingsScreen()))),
+        ),
         RailIconButton(
           item: RailItem(
               panelKey: 'more',
@@ -1232,6 +1344,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         'plugins':
             RailPageSpec(title: '插件', build: (_) => _buildPluginsRailPage()),
         'api': RailPageSpec(title: 'API 接入', build: (_) => _buildApiRailPage()),
+        // 媒体后端面板（图/乐/视频）：与左栏 🎬 图标配对（图标就在「会话」下面）。
+        'media': RailPageSpec(
+            title: '媒体后端', build: (_) => const MediaGenSettingsBody()),
         'dev':
             RailPageSpec(title: 'Dev Agent', build: (_) => DevSettingsBody()),
         'search':
@@ -2324,7 +2439,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 TurnUnit(:final tools, :final answer, :final thinking,
                         :final trace, :final traceTools, :final stepTexts,
                         :final notices, :final todoCard, :final planCard,
-                        :final imageCards) =>
+                        :final mediaCards) =>
                   AgentTurnBlock(
                     isLive: isLiveTurn,
                     steps: _stepsFor(uiState, tools, isLiveTurn),
@@ -2337,7 +2452,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     notices: notices,
                     todoCard: todoCard,
                     planCard: planCard,
-                    imageCards: imageCards,
+                    mediaCards: mediaCards,
                   ),
               };
             },
@@ -2363,6 +2478,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// 生图直出口前缀（P2，用户 2026-11-10「做，马上」；`/图` 由
   /// chat_provider._handleSlashImage 消费——不进模型，直调生图服务）。
   static const String _imagePrefix = '/图 ';
+
+  /// 配乐 / 短片直出口前缀（与 `/图` 同族，`parseMediaSlash` 消费）。
+  /// 这三个口令过去只有**手打**一条路：底部输入框只给了生图那一个快捷键，
+  /// 用户不知道 `/乐`、`/视` 存在（2026-12-01 用户："应该在底部消息框做好
+  /// 快捷输入图标，目前只有图"）。口令字面量必须与 media_dispatcher 的
+  /// `_kSlashTokens` 对得上，测试 test/screens/composer_media_keys_test.dart 钉着这条。
+  static const String _musicPrefix = '/乐 ';
+  static const String _videoPrefix = '/视 ';
 
   /// 会话草稿（P3）：convId → 未发送文字，切换会话不打字仍在。
   final Map<String, String> _drafts = {};
@@ -2489,6 +2612,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   _buildContextUsageRing(),
                   _buildQuickActions(),
                   _buildImageKey(),
+                  _buildMusicKey(),
+                  _buildVideoKey(),
                   const Spacer(),
                   if (!isGenerating) _buildMicKey(),
                   _buildSendKey(isGenerating),
@@ -2750,28 +2875,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  /// 🎨 生图键（P2）：点按给输入框冠 `/图 ` 前缀（再点取消），发送即直连
-  /// 出图。功能总开关关闭时整个键不渲染——入口与能力同步，普通用户零打扰。
-  Widget _buildImageKey() {
-    if (!ref.watch(settingsProvider).imageGenEnabled) {
-      return const SizedBox.shrink();
-    }
+  /// 口令快捷键的公共骨架：给输入框冠 `<前缀>`（已冠则摘掉），再把光标与焦点
+  /// 送回输入框末尾。图/乐/视三个键共用一份，避免三份复制粘贴各自漂移。
+  Widget _buildSlashKey({
+    required String prefix,
+    required IconData icon,
+    required Color color,
+    required String tooltip,
+  }) {
     return IconButton(
       visualDensity: PluginInputIcon.kDensity,
       constraints: const BoxConstraints(
           minWidth: PluginInputIcon.kBoxSize, minHeight: PluginInputIcon.kBoxSize),
       padding: EdgeInsets.zero,
-      icon: Icon(Icons.image_outlined,
-          size: PluginInputIcon.kIconSize,
-          color: Colors.pink.shade300),
-      tooltip: '生图（填入 /图 口令，直连出图不进模型）',
+      icon: Icon(icon, size: PluginInputIcon.kIconSize, color: color),
+      tooltip: tooltip,
       onPressed: () {
         final text = _textController.text;
-        if (text.startsWith(_imagePrefix)) {
-          _textController.text = text.substring(_imagePrefix.length);
+        if (text.startsWith(prefix)) {
+          _textController.text = text.substring(prefix.length);
         } else {
-          _textController.text =
-              '$_imagePrefix${text.trimLeft()}';
+          _textController.text = '$prefix${text.trimLeft()}';
         }
         _textController.selection = TextSelection.fromPosition(
             TextPosition(offset: _textController.text.length));
@@ -2781,11 +2905,70 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
+  /// 该介质是否"真的能出"：要有已启用的后端**并且**有指向该后端的工作流。
+  /// 为什么不用 `mediaEnabled` 一刀切：三个键同时点亮、点了却报"未配置工作流"，
+  /// 比不出现按钮更糟。判断是纯同步读设置（不能在建 widget 时去探活后端）。
+  bool _mediaKindUsable(MediaKind kind) {
+    final s = ref.watch(settingsProvider);
+    if (!s.mediaEnabled) return false;
+    final liveBackendIds = s.mediaBackends
+        .where((b) => b.enabled)
+        .map((b) => b.id)
+        .toSet();
+    return s.mediaWorkflows.any(
+        (w) => w.kind == kind && liveBackendIds.contains(w.backendId));
+  }
+
+  /// 🎨 生图键（P2）：点按给输入框冠 `/图 ` 前缀（再点取消），发送即直连
+  /// 出图。功能总开关关闭时整个键不渲染——入口与能力同步，普通用户零打扰。
+  Widget _buildImageKey() {
+    if (!ref.watch(settingsProvider).imageGenEnabled) {
+      return const SizedBox.shrink();
+    }
+    return _buildSlashKey(
+      prefix: _imagePrefix,
+      icon: Icons.image_outlined,
+      color: Colors.pink.shade300,
+      tooltip: '生图（填入 /图 口令，直连出图不进模型）',
+    );
+  }
+
+  /// 🎵 配乐键 / 🎬 短片键：与生图键同族（此前**只有**生图有快捷键，
+  /// `/乐`、`/视` 只能手打，等于没有）。可用性与「能力」页一致：没配好
+  /// 该介质的后端+工作流就不出现，别给个点了报错的按钮。
+  Widget _buildMusicKey() {
+    if (!_mediaKindUsable(MediaKind.music)) return const SizedBox.shrink();
+    return _buildSlashKey(
+      prefix: _musicPrefix,
+      icon: Icons.music_note_outlined,
+      color: Colors.teal.shade300,
+      tooltip: '配乐（填入 /乐 口令，直连 ACE-Step 出乐不进模型）',
+    );
+  }
+
+  Widget _buildVideoKey() {
+    if (!_mediaKindUsable(MediaKind.video)) return const SizedBox.shrink();
+    return _buildSlashKey(
+      prefix: _videoPrefix,
+      icon: Icons.movie_outlined,
+      color: Colors.indigo.shade300,
+      tooltip: '短片（填入 /视 口令，直连 ComfyUI 出片不进模型）',
+    );
+  }
+
   /// 输入 hint 随状态：计划模式 / 生图模式 / 生成中插话 / 普通输入。
   String _inputHintFor(bool isGenerating, String text) {
     if (text.startsWith(_planPrefix)) return '计划模式：先规划后执行…';
     if (text.startsWith(_imagePrefix) || text.trim() == '/图') {
       return '生图模式：描述想要的画面，尾部可加「尺寸 2048x2048」…';
+    }
+    // 三个口令模式各给一句"能带什么参数"的提示：这些参数只有手打的人知道，
+    // 快捷键把入口给出来之后，hint 就是唯一的说明书。
+    if (text.startsWith(_musicPrefix) || text.trim() == '/乐') {
+      return '配乐模式：描述情绪与风格，尾部可加「时长 30 秒」「纯器乐」…';
+    }
+    if (text.startsWith(_videoPrefix) || text.trim() == '/视') {
+      return '短片模式：写清运镜与画面变化，尾部可加「时长 5 秒」「帧率 12」…';
     }
     if (isGenerating) return '插话给执行中的智能体…（不打断）';
     return '输入消息…';

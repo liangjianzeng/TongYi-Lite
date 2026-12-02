@@ -390,8 +390,17 @@ class CapabilitySettingsBodyState
         children: [
           _header('🟢 原生能力（默认开启）', '平台自带的能力。功能"突然没有了"，第一个来这儿看是不是被谁关了'),
           _card(children: [
+            // 这行副标题要写的不是"关掉会怎样"的抽象描述，而是**用户看得见的症状**：
+            // 关着的时候工具定义**照样**进了系统提示词，于是模型会照着提示词里的
+            // `[可用工具]` 清单**用文本演**一个工具调用 —— 屏幕上出现一段
+            // `{"tool":"generate_image","prompt":"…"}`，看着像"AI 要调工具"，
+            // 实际一个字节都没执行（2026-12-01 K40 真机实锤）。旧文案
+            // "关掉就是纯聊天：没有工具、技能与人格"把人引向"没工具=啥都不出"，
+            // 没人会把"它明明说了要画却什么都没画"跟这个开关联系起来。
             _switchRow('智能体模式', settings.agentEnabled, notifier.setAgentEnabled,
-                '关掉就是纯聊天：没有工具、技能与人格'),
+                '生图/配乐/生视频、技能、人格全靠它。关着时模型仍会**在回复里写一段'
+                '`{"tool":…}` 假装调用**，但一个都不会真跑 —— '
+                '遇到"说要画却没画出来"，先开这里'),
             _switchRow('上下文压缩', settings.agentCompactEnabled,
                 notifier.setAgentCompactEnabled, '长对话自动压历史，免得一步就顶满上下文'),
             _switchRow('子代理（并行拆解）', settings.agentSubagentEnabled,

@@ -113,6 +113,15 @@ class InferenceStats {
   final double tokPerSec; // 生成速率（token/秒）
   final int visionMs;     // 视觉编码耗时（仅视觉回复 >0）
   final int audioMs;      // 听音时间（音频编码耗时，仅语音回复 >0）
+  /// 本步实际走的推理路线（'local' = 端侧原生引擎，'api' = OpenAI 兼容后端）。
+  ///
+  /// 为什么要有这一项：统计条过去把两条路线的耗时**加在同一个「LLM」数**里
+  /// （而 API 智能体路线压根不写 stats，于是那行永远只反映端侧）。真机上
+  /// 就出现过"已经切到 5060Ti 自建 API、几秒出字，状态栏还挂着
+  /// `LLM 24m51s · 首 token 平均 2m12s`"—— 那是**切云之前**本地小模型的累计，
+  /// 看着像"还在跑本地"，害得人回头去查根本没发生的性能问题。
+  /// null = 旧数据/未知路线（只计入合计，不进分路线展示）。
+  final String? route;
 
   const InferenceStats({
     required this.firstTokenMs,
@@ -120,6 +129,7 @@ class InferenceStats {
     required this.tokPerSec,
     this.visionMs = 0,
     this.audioMs = 0,
+    this.route,
   });
 
   Map<String, dynamic> toMap() => {
@@ -128,6 +138,7 @@ class InferenceStats {
         'tokPerSec': tokPerSec,
         'visionMs': visionMs,
         'audioMs': audioMs,
+        if (route != null) 'route': route,
       };
 
   factory InferenceStats.fromMap(Map<String, dynamic> map) => InferenceStats(
@@ -136,6 +147,7 @@ class InferenceStats {
         tokPerSec: (map['tokPerSec'] as num?)?.toDouble() ?? 0,
         visionMs: (map['visionMs'] as num?)?.toInt() ?? 0,
         audioMs: (map['audioMs'] as num?)?.toInt() ?? 0,
+        route: map['route'] as String?,
       );
 }
 
@@ -169,6 +181,19 @@ class ChatMessage {
   /// content 前缀兼容渲染）。
   final ToolActivityData? toolData;
 
+  /// 媒体卡介质（`image` / `music` / `video`；null = 非媒体卡）。
+  ///
+  /// 与 id 前缀（`imggen_ / musgen_ / vidgen_`）**同源**：前缀是路由用的快判据，
+  /// 本字段是渲染用的真值。两者都由写入方（chat_provider）从
+  /// [MediaKind] 一并生成，读侧不许各自猜。
+  final String? mediaKind;
+
+  /// 媒体卡溯源（seed/size/duration/fps/model/backend/workflow/applied…）。
+  ///
+  /// **刻意不烤进 content**：content 只留一行给人看的溯源串，结构化字段给
+  /// 卡片渲染与"参数没生效"排查用；重进会话仍然可见。
+  final Map<String, dynamic>? mediaMeta;
+
   /// notice / error 的机器码（turnTrace / compacted / retry / …）。
   final String? noticeCode;
 
@@ -188,6 +213,8 @@ class ChatMessage {
     MessageKind? kind,
     this.toolData,
     this.noticeCode,
+    this.mediaKind,
+    this.mediaMeta,
   })  : kind = kind ??
             (toolData != null
                 ? MessageKind.toolActivity
@@ -235,12 +262,30 @@ class ChatMessage {
       'inferenceStats': inferenceStats?.toMap(),
       'kind': kind.name,
       'toolData': toolData == null ? null : jsonEncode(toolData!.toMap()),
+      // 媒体卡：介质 + 结构化溯源（mediaMeta 单独一列 json，不塞 content）。
+      'mediaKind': mediaKind,
+      'mediaMeta': mediaMeta == null ? null : jsonEncode(mediaMeta),
       'noticeCode': noticeCode,
     };
   }
 
   factory ChatMessage.fromMap(Map<String, dynamic> map) {
     final stats = map['inferenceStats'];
+    Map<String, dynamic>? _decodeMap(Object? raw) {
+      if (raw == null) return null;
+      if (raw is Map<String, dynamic>) return raw;
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+      if (raw is! String || raw.isEmpty) return null;
+      try {
+        final d = jsonDecode(raw);
+        return d is Map<String, dynamic>
+            ? d
+            : (d is Map ? Map<String, dynamic>.from(d) : null);
+      } catch (_) {
+        return null;
+      }
+    }
+
     List<String>? _decodeList(Object? raw) {
       if (raw is! String || raw.isEmpty) return null;
       try {
@@ -264,6 +309,8 @@ class ChatMessage {
       audioPath: map['audioPath'] as String?,
       timestamp: DateTime.fromMillisecondsSinceEpoch(map['timestamp'] as int),
       isStreaming: (map['isStreaming'] as int?) == 1,
+      mediaKind: map['mediaKind'] as String?,
+      mediaMeta: _decodeMap(map['mediaMeta']),
       inferenceStats: stats is Map<String, dynamic> ? InferenceStats.fromMap(stats) : null,
       kind: resolveKind(
         stored: _messageKindFromName(map['kind']),
@@ -292,6 +339,8 @@ class ChatMessage {
     MessageKind? kind,
     ToolActivityData? toolData,
     String? noticeCode,
+    String? mediaKind,
+    Map<String, dynamic>? mediaMeta,
   }) {
     return ChatMessage(
       id: id,
@@ -309,6 +358,8 @@ class ChatMessage {
       kind: kind ?? this.kind,
       toolData: toolData ?? this.toolData,
       noticeCode: noticeCode ?? this.noticeCode,
+      mediaKind: mediaKind ?? this.mediaKind,
+      mediaMeta: mediaMeta ?? this.mediaMeta,
     );
   }
 }

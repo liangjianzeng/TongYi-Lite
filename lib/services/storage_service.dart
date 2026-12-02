@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import '../models/chat_message.dart';
@@ -11,6 +13,25 @@ class StorageService {
   StorageService._internal();
 
   static Database? _db;
+
+  /// **仅供测试**：改库文件名。默认所有 StorageService 使用者共用 `tongyilite.db`
+  /// （与真机一致），但迁移测试必须**独占**一个文件：它要先删库、再用旧 schema
+  /// 重建，若与邻居测试同名，`deleteDatabase` 会把别人正在用的库删掉
+  /// （实测把 storage_service_test 的"取最新 N 条"打成红）。必须在首次触碰
+  /// [database] 之前调用，配合 [closeForTest] 使用。
+  String? _dbNameForTest;
+  @visibleForTesting
+  set debugDatabaseNameForTest(String name) => _dbNameForTest = name;
+
+  /// **仅供测试**：关库并复位单例缓存，让同一个 ffi 库文件能被"旧 schema 建库 →
+  /// 升级 → 再开"这类迁移脚本反复打开。生产路径不调用它（库与 App 同生命周期），
+  /// 缺了它迁移测试只能对着已迁移好的库自说自话，等于没验迁移。
+  @visibleForTesting
+  Future<void> closeForTest() async {
+    final db = _db;
+    _db = null;
+    if (db != null) await db.close();
+  }
 
   // ----- 消息变更广播（UI 重构 A4）-----
   // 取代 messagesProvider 的 500ms 全表轮询：消息写路径完成后推送会话 id，
@@ -32,10 +53,11 @@ class StorageService {
   }
 
   Future<Database> _init() async {
-    final path = join(await getDatabasesPath(), 'tongyilite.db');
+    final path =
+        join(await getDatabasesPath(), _dbNameForTest ?? 'tongyilite.db');
     return await openDatabase(
       path,
-      version: 6,
+      version: 7,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -98,6 +120,15 @@ class StorageService {
     if (!names.contains('noticeCode')) {
       await db.execute("ALTER TABLE messages ADD COLUMN noticeCode TEXT");
     }
+    // v7：媒体卡（图/乐/视频）两列 —— 介质 + 结构化溯源 JSON。
+    // 依旧用「列级检查、与版本号解耦」的幂等策略（缺哪列补哪列），
+    // 老库升级与新库建表两条路径都覆盖；缺列时读写两侧都按 null 容错。
+    if (!names.contains('mediaKind')) {
+      await db.execute("ALTER TABLE messages ADD COLUMN mediaKind TEXT");
+    }
+    if (!names.contains('mediaMeta')) {
+      await db.execute("ALTER TABLE messages ADD COLUMN mediaMeta TEXT");
+    }
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -129,6 +160,8 @@ class StorageService {
         kind TEXT,
         toolData TEXT,
         noticeCode TEXT,
+        mediaKind TEXT,
+        mediaMeta TEXT,
         FOREIGN KEY (conversationId) REFERENCES conversations(id) ON DELETE CASCADE
       )
     ''');
@@ -198,6 +231,20 @@ class StorageService {
   /// 避免两份映射各自漂移——此前 audioPath 缺列、role 崩溃就是漂移的产物）。
   ChatMessage _mapMessageRow(Map<dynamic, dynamic> r) {
     final statsJson = r['inferenceStats'] as String?;
+    Map<String, dynamic>? _decodeMap(Object? raw) {
+      if (raw is Map<String, dynamic>) return raw;
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+      if (raw is! String || raw.isEmpty) return null;
+      try {
+        final d = jsonDecode(raw);
+        return d is Map<String, dynamic>
+            ? d
+            : (d is Map ? Map<String, dynamic>.from(d) : null);
+      } catch (_) {
+        return null;
+      }
+    }
+
     List<String>? _decodeList(Object? raw) {
       if (raw is! String || raw.isEmpty) return null;
       try {
@@ -226,6 +273,8 @@ class StorageService {
           : null,
       toolData: _decodeToolData(r['toolData']),
       noticeCode: r['noticeCode'] as String?,
+      mediaKind: r['mediaKind'] as String?,
+      mediaMeta: _decodeMap(r['mediaMeta']),
       // kind 缺失（旧行）→ 按前缀/工具数据推断后固化到实例。
       kind: ChatMessage.resolveKind(
         stored: _kindFromName(r['kind']),
@@ -304,6 +353,9 @@ class StorageService {
       'toolData':
           msg.toolData == null ? null : jsonEncode(msg.toolData!.toMap()),
       'noticeCode': msg.noticeCode,
+      'mediaKind': msg.mediaKind,
+      'mediaMeta':
+          msg.mediaMeta == null ? null : jsonEncode(msg.mediaMeta),
     }, conflictAlgorithm: ConflictAlgorithm.replace);
     _notifyChanged(msg.conversationId);
   }

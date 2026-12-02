@@ -11,6 +11,9 @@ library;
 import 'dart:io';
 import '../plugins/panel/plugins_screen.dart';
 
+import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show Clipboard, ClipboardData;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -93,6 +96,24 @@ import '../services/settings_service.dart';
 import '../services/model_manager.dart';
 import '../services/model_storage_service.dart'
     show ModelStorageService, modelStorageService;
+import '../services/media_dispatcher.dart'
+    show
+        MediaBackend,
+        MediaBackendKind,
+        MediaCapability,
+        MediaWorkflow,
+        MediaKind,
+        MediaHealth,
+        MediaProbe,
+        mediaKindLabel,
+        mediaKindOfCapability,
+        parseComfyuiWorkflow,
+        detectComfyuiBindings,
+        validateComfyuiBindings;
+import '../services/acestep_gen_service.dart'
+    show AceStepGenService, kAceStepDefaultPort;
+import '../services/comfyui_gen_service.dart' show ComfyuiGenService;
+import '../services/unsloth_gen_service.dart' show UnslothGenService;
 import 'inference_log_screen.dart';
 
 part 'settings/about.dart';
@@ -103,6 +124,7 @@ part 'settings/common.dart';
 part 'settings/dev.dart';
 part 'settings/image_gen.dart';
 part 'settings/inference_engine.dart';
+part 'settings/media_gen.dart';
 part 'settings/model_management.dart';
 part 'settings/skills.dart';
 part 'settings/storage.dart';

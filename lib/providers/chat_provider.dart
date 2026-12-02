@@ -30,6 +30,21 @@ import '../services/image_gen_service.dart'
         ImageGenSlash,
         kImageGenDefaultModel,
         parseImageSlash;
+import '../services/media_dispatcher.dart'
+    show
+        MediaDispatcher,
+        MediaSettingsSnapshot,
+        MediaGenArgs,
+        MediaGenErrorKind,
+        MediaGenException,
+        MediaGenResult,
+        MediaKind,
+        MediaSlashCommand,
+        mediaKindLabel,
+        mediaKindName,
+        kMediaIdPrefix,
+        parseMediaSlash;
+import '../agent/builtin_tools/media_tools.dart' show createMediaTools;
 import '../agent/loop/agent.dart'
     show ReactLoopAgent, TurnEndReason, TurnEndReasonKind;
 import '../agent/loop/failure.dart'
@@ -376,6 +391,10 @@ class _ActiveTurn {
   /// `/图 ` 直连生图回合（[ChatNotifier._handleSlashImage]）：停止键的取消
   /// 目标是 [ImageGenService.cancelActive]，不能去碰本地引擎/API 后端。
   bool slashImage = false;
+
+  /// 本回合正在飞的媒体介质（`/乐 /视` 与媒体通道 `/图`）：停止键据此
+  /// **按介质**取消（`MediaDispatcher.cancelActiveForKind`），不碰别的任务。
+  MediaKind? mediaKind;
 }
 
 // ---------------------------------------------------------------------------
@@ -512,7 +531,23 @@ class ChatNotifier extends StateNotifier<bool> {
 
   bool _rateLimitEngaged = false;
 
-  ChatNotifier(this._ref, this._inference, this._storage) : super(false);
+  ChatNotifier(this._ref, this._inference, this._storage) : super(false) {
+    // 媒体调度器的配置来源**必须在构造时就接线**，不能只挂在 _buildAgentRegistry
+    // 里：那条函数只有智能体模式才会跑，于是普通聊天模式下 settingsLoader 恒为
+    // null → resolve() 拿到空快照 → `/图` 回一句"还没有配置任何媒体后端"。
+    // 而注释宣称的是"普通聊天/智能体同一入口"——真机复验才抓到这个落差。
+    _wireMediaDispatcher();
+  }
+
+  /// 把 MediaDispatcher 的"读设置"入口接到真实的 settingsProvider 上。
+  /// 闭包里**现读**（不快照），设置面板改了后端/配方立刻生效，不必等重启或重进
+  /// 智能体模式。
+  void _wireMediaDispatcher() {
+    MediaDispatcher.instance.settingsLoader = () async => MediaSettingsSnapshot(
+          backends: _ref.read(settingsProvider).mediaBackends,
+          workflows: _ref.read(settingsProvider).mediaWorkflows,
+        );
+  }
 
   /// Ensure the correct model is loaded before sending a message.
   /// Uses [modelManagerProvider] so that loading state is visible in UI.
@@ -709,6 +744,223 @@ class ChatNotifier extends StateNotifier<bool> {
     return true;
   }
 
+  /// `/图 /乐 /视` 的媒体后端通道（ComfyUI 主、Unsloth 辅）。
+  ///
+  /// 返回 null ＝ **本通道不认领这次输入**，调用方回落旧 `/图` Unsloth 直连路径
+  /// （老用户零感知）。认领条件：该介质已启用且有可用后端。
+  ///
+  /// 取消：置 [MediaDispatcher.activeKind] + `_ActiveTurn.mediaKind`，停止键走
+  /// [MediaDispatcher.cancelActiveForKind]（真掐 HTTP + 尽力通知后端 /interrupt）。
+  /// **同会话同时只允许一张媒体占位卡**：`saveMessage` 会把该会话全部
+  /// `isStreaming=1` 行清零（storage_service 的既有行为），两张并行会互相打成
+  /// 「已中断」——与单飞队列一致的约束，在这里显式拦住而不是留个隐性 bug。
+  Future<String?> _handleMediaSlash(
+    String conversationId,
+    String raw,
+    MediaSlashCommand cmd,
+    _ActiveTurn turn,
+  ) async {
+    final settings = _ref.read(settingsProvider);
+    final kind = cmd.kind;
+    final label = mediaKindLabel(kind);
+    final icon = switch (kind) {
+      MediaKind.image => '🎨',
+      MediaKind.music => '🎵',
+      MediaKind.video => '🎬',
+    };
+
+    if (!_mediaEnabledFor(settings, kind)) {
+      // 不认领 → 回落旧路径。**必须留痕**：这条分支曾经静默吞掉用户指令，
+      // 表现是"我打了 /图 结果模型回了一段废话"，而日志里什么都查不到。
+      // 把判据逐条打出来（哪个后端、勾了什么、地址填没填），一眼可判。
+      // 注意别在插值里塞双引号：会把字符串字面量截断（我踩过，analyzer 报
+      // unterminated_string_literal，而只看 tail 的自检还会骗你"干净"）。
+      final dump = settings.mediaBackends
+          .map((e) => '${e.id}:enabled=${e.enabled},'
+              'caps=${e.capabilities.map((c) => c.name).toList()},'
+              'url=${e.effectiveBaseUrl.isEmpty ? "空" : e.effectiveBaseUrl}')
+          .join(' | ');
+      debugPrint('[Media] slash $label 未被认领：'
+          'mediaEnabled=${settings.mediaEnabled} backends=[$dump]');
+      return null;
+    }
+
+    final dispatcher = MediaDispatcher.instance;
+    final res = await dispatcher.resolve(kind: kind);
+    debugPrint('[Media] slash $label 认领：resolve.ok=${res.ok} '
+        'backend=${res.backend?.id} workflow=${res.workflow?.id} err=${res.error}');
+    if (!res.ok) {
+      await _storage.saveMessage(ChatMessage(
+        id: 'imghint_${conversationId}_${DateTime.now().millisecondsSinceEpoch}',
+        conversationId: conversationId,
+        role: MessageRole.assistant,
+        content: '$icon $label未就绪：${res.error}',
+      ));
+      await _refreshConversationMeta(conversationId);
+      return '$icon $label未就绪';
+    }
+    if (dispatcher.busy) {
+      return '$icon 已有$label任务在跑（左栏媒体图标上有绿点），等它出来再发下一条。';
+    }
+
+    await _storage.saveMessage(ChatMessage(
+      id: DateTime.now().millisecondsSinceEpoch.toString(),
+      conversationId: conversationId,
+      role: MessageRole.user,
+      content: raw,
+    ));
+    await _refreshConversationMeta(conversationId);
+
+    turn.mediaKind = kind;
+    turn.started = true;
+    _syncRunningState();
+
+    final cardId =
+        '${kMediaIdPrefix[kind]}${conversationId}_${DateTime.now().millisecondsSinceEpoch}';
+    final pending = ChatMessage(
+      id: cardId,
+      conversationId: conversationId,
+      role: MessageRole.assistant,
+      content: '$icon 正在生成$label… ${cmd.prompt}',
+      isStreaming: true,
+    );
+    await _storage.saveMessage(pending);
+
+    // --size 1024x1024 是图片口令的常用写法（面板的"聊天里直接说"就是这么教的），
+    // 不解析它等于说明书上写了个不存在的旗标。显式 --width/--height 优先。
+    final sizeMatch =
+        RegExp(r'--size\s+(\d+)\s*[xX*×]\s*(\d+)').firstMatch(cmd.flags);
+    final values = MediaGenArgs(
+      prompt: cmd.prompt,
+      durationSec: _flagNumber(cmd.flags, 'duration')?.toDouble(),
+      width: _flagNumber(cmd.flags, 'width') ??
+          _flagNumber(cmd.flags, 'w') ??
+          (sizeMatch != null ? int.tryParse(sizeMatch.group(1)!) : null),
+      height: _flagNumber(cmd.flags, 'height') ??
+          _flagNumber(cmd.flags, 'h') ??
+          (sizeMatch != null ? int.tryParse(sizeMatch.group(2)!) : null),
+      seed: _flagNumber(cmd.flags, 'seed'),
+      steps: _flagNumber(cmd.flags, 'steps'),
+      fps: _flagNumber(cmd.flags, 'fps'),
+      count: _flagNumber(cmd.flags, 'n') ?? _flagNumber(cmd.flags, 'count'),
+    );
+
+    ChatMessage finalize(String text, {MediaGenResult? result}) => ChatMessage(
+          id: cardId,
+          conversationId: conversationId,
+          role: MessageRole.assistant,
+          content: text,
+          imagePath: (kind == MediaKind.image && result != null &&
+                  result.paths.isNotEmpty)
+              ? result.paths.first
+              : null,
+          imagePaths: kind == MediaKind.image ? result?.paths : null,
+          mediaKind: mediaKindName(kind),
+          mediaMeta: result == null ? null : _mediaMetaOf(result),
+          timestamp: pending.timestamp,
+        );
+
+    try {
+      final result =
+          await dispatcher.run(res.backend!, res.workflow!, kind, values);
+      await _storage.saveMessage(finalize(result.traceLine(cmd.prompt),
+          result: result));
+      await _refreshConversationMeta(conversationId);
+      return '$icon $label已生成（${(result.ms / 1000).toStringAsFixed(1)} 秒'
+          '${result.seed != null ? ' · seed ${result.seed}' : ''}）';
+    } on MediaGenException catch (e) {
+      if (e.kind == MediaGenErrorKind.cancelled) {
+        await _storage.saveMessage(finalize('$icon $label已取消：${cmd.prompt}'));
+        return '$icon $label已取消';
+      }
+      await _storage.saveMessage(finalize('$icon $label失败：${e.message}'));
+      return '$icon $label失败：${e.message}';
+    } catch (e) {
+      await _storage.saveMessage(finalize('$icon $label失败：$e'));
+      return '$icon $label失败：$e';
+    } finally {
+      turn.mediaKind = null;
+    }
+  }
+
+  /// 该介质是否走媒体后端：后端对象里存在「启用 + 声明支持该介质」的一条。
+  ///
+  /// 图片特殊：**没配任何媒体后端时不认领 `/图`**，让旧的 imageGenEnabled
+  /// 通道继续服务（升级零回归）。
+  bool _mediaEnabledFor(InferenceSettings settings, MediaKind kind) {
+    // 总开关对**三种介质一律有效**。曾经写成 `if (kind == image && !mediaEnabled)`，
+    // 于是关掉总开关后只有生图被关，配乐/短片照旧注册、照旧发请求——
+    // 用户以为关了，实际还在偷偷占用那张 5060Ti。
+    if (!settings.mediaEnabled) return false;
+    return settings.mediaBackends
+        .any((b) => b.enabled && b.supports(kind) && b.effectiveBaseUrl.isNotEmpty);
+  }
+
+  /// 卡片溯源（结构化，**不烤进 content**）：重进会话还能看到实际生效参数。
+  Map<String, dynamic> _mediaMetaOf(MediaGenResult r) => {
+        'kind': mediaKindName(r.kind),
+        // 产物路径必须在这里：音乐/视频卡片（_MediaGenCard）与播放/保存动作全都
+        // 读 mediaMeta['paths']（图片才走 imagePaths 这条"用户视图"通道）。
+        // 早先漏了这个键 → 卡片渲染成"已生成"却一个文件都打不开。
+        'paths': r.paths,
+        if (r.warnings.isNotEmpty) 'warnings': r.warnings,
+        'backendId': r.backendId,
+        if (r.workflowId != null) 'workflowId': r.workflowId,
+        if (r.seed != null) 'seed': r.seed,
+        if (r.size != null) 'size': r.size,
+        if (r.durationSec != null) 'duration': r.durationSec,
+        if (r.fps != null) 'fps': r.fps,
+        if (r.model != null) 'model': r.model,
+        if (r.promptId != null) 'promptId': r.promptId,
+        'ms': r.ms,
+        if (r.meta.isNotEmpty) 'meta': r.meta,
+      };
+
+  /// 口令里的数值参数（`/乐 30秒 lo-fi --duration 30`）。解析失败返回 null，
+  /// 让服务端按工作流默认走，绝不为一个坏口令把整条命令判死。
+  int? _flagNumber(String flags, String name) {
+    if (flags.isEmpty) return null;
+    final m = RegExp('--${RegExp.escape(name)}\\s+(-?[\\d.]+)').firstMatch(flags);
+    if (m == null) return null;
+    return num.tryParse(m.group(1)!)?.toInt();
+  }
+
+  /// 工具名 → 介质（注册与取消两处都要按介质判定，别再写字符串散在各处）。
+  static MediaKind _mediaKindOfTool(String name) => switch (name) {
+        'generate_music' => MediaKind.music,
+        'generate_video' => MediaKind.video,
+        _ => MediaKind.image,
+      };
+
+  /// 智能体路径（模型自己调 generate_image/music/video）的卡片落库。
+  ///
+  /// 与 `/乐 /视` 直连路径的区别：这里**没有占位卡**（工具执行前无法预知
+  /// id 与耗时），过程可见性由 🔧 工具卡承担；成品以媒体卡落库，重进会话可回看。
+  Future<void> _saveMediaCard({
+    required String conversationId,
+    required MediaGenResult result,
+    required String prompt,
+  }) async {
+    try {
+      final kind = result.kind;
+      await _storage.saveMessage(ChatMessage(
+        id: '${kMediaIdPrefix[kind]}${conversationId}_'
+            '${DateTime.now().millisecondsSinceEpoch}_'
+            '${result.seed ?? 0}_${result.paths.length}',
+        conversationId: conversationId,
+        role: MessageRole.assistant,
+        content: result.traceLine(prompt),
+        imagePath:
+            kind == MediaKind.image && result.paths.isNotEmpty ? result.paths.first : null,
+        imagePaths: kind == MediaKind.image ? result.paths : null,
+        mediaKind: mediaKindName(kind),
+        mediaMeta: _mediaMetaOf(result),
+      ));
+    } catch (e) {
+      debugPrint('[Media] 卡片落库失败: $e');
+    }
+  }
+
   /// `/图 ` 直连生图回合（[_dispatchMessage] 顶部拦截转入，两种模式共用）。
   /// 用户消息原样入库（`/图 …` 原文留痕）→ 直调 [ImageGenService] → 成图走
   /// 智能体工具同款 `imggen_` 卡片通道落库（groupMessages 认得前缀，回合
@@ -815,12 +1067,28 @@ class ChatNotifier extends StateNotifier<bool> {
     // P2 聊天直达生图（用户 2026-11-10「做，马上」）：`/图 <提示词>` 客户端
     // 拦截，不进模型也不进工具循环——普通聊天/智能体模式同一入口。与智能体
     // generate_image 的分工：那条是「模型决定画」，这条是「用户直接说画」。
+    //
+    // 媒体后端（图/乐/视频）优先：`/图` 在媒体后端可用时走统一媒体通道（能吃到
+    // ComfyUI 工作流），否则落回旧 Unsloth 生图；`/乐`、`/视` 只有媒体通道。
+    final mediaSlash = parseMediaSlash(prompt);
+    if (mediaSlash != null) {
+      final handled = await _handleMediaSlash(conversationId, prompt, mediaSlash, turn);
+      if (handled != null) return handled;
+    }
     final slash = parseImageSlash(prompt);
     if (slash != null) {
       return _handleSlashImage(conversationId, prompt, slash, turn);
     }
     // 智能体模式：走工具循环（无工具时单轮直答，与普通聊天一致）。
     final settings = _ref.read(settingsProvider);
+    // 分派决策快照：真机上"模型想用工具却只吐了一段 JSON 文本"这种问题，
+    // 只能靠这一行判定请求到底进了哪条路（口令/智能体/普通聊天），事后翻
+    // logcat 是猜不出来的 —— 厂商日志几分钟就把主缓冲区冲干净了。
+    debugPrint('[ChatNotifier] dispatch-gate agentEnabled=${settings.agentEnabled} '
+        'useNewAgentMode=${settings.useNewAgentMode} '
+        'mediaSlash=${mediaSlash?.kind.name} slashImg=${slash != null} '
+        'activeApi=${settings.activeApiModel()?.id} '
+        'agentSource=${settings.agentModelSource}/${settings.agentModelId}');
     if (settings.agentEnabled) {
       return _sendAgentMessage(conversationId, prompt,
           imagePath: imagePath,
@@ -1173,6 +1441,8 @@ class ChatNotifier extends StateNotifier<bool> {
             tokPerSec: tokensPerSec,
             visionMs: visionMs,
             audioMs: audioMs,
+            // 路线随 stats 落库，统计条才能分路线算（见 InferenceStats.route）。
+            route: useApi ? 'api' : 'local',
           ),
         );
         await _storage.saveMessage(assistantMsg);
@@ -2218,6 +2488,24 @@ class ChatNotifier extends StateNotifier<bool> {
           firstTokenMs: 0,
           totalMs: gms.round(),
           tokPerSec: n * 1000 / gms,
+          route: 'local',
+        );
+      }
+    } else {
+      // API 路线：原生 stats 拿不到，但事件链里有诚实的口径 ——
+      // `step/start` 到 `assistant/attempt` 之间**只有 LLM 往返**（attempt 是
+      // 流结束后才追加的，工具执行落在 attempt 之后，天然被排除在这段之外）。
+      // 旧实现是"API 路线无 stats，保持不显示"，于是切到云端之后状态栏那行
+      // LLM 耗时**只剩切云之前本地小模型的累计**，看着像"还在跑本地"。
+      // 首 token 无从得知 → 留 0（界面按约定省略，不编数字）。
+      final llmMs = apiLlmMsFromEvents(sessionLog.rawEvents);
+      final completion = apiCompletionTokensFromEvents(sessionLog.rawEvents);
+      if (llmMs > 0) {
+        answerStats = InferenceStats(
+          firstTokenMs: 0,
+          totalMs: llmMs,
+          tokPerSec: completion > 0 ? completion * 1000 / llmMs : 0,
+          route: 'api',
         );
       }
     }
@@ -3227,6 +3515,33 @@ class ChatNotifier extends StateNotifier<bool> {
     // 与 ADB 双保险同构，成本为零）。
     if (!settings.imageGenEnabled) {
       registry.unregister('generate_image');
+      // 媒体后端接管生图时，上面那行 unregister 是**清掉旧工具**（同名不能重复
+      // 注册），真正的 generate_image 由下面的媒体工具提供 —— 顺序反了会把新
+      // 工具也一起删掉，故媒体注册必须排在这行之后。
+    }
+
+    // ---- 媒体后端三工具（ComfyUI 主 / Unsloth 辅）----
+    //
+    // 与旧 generate_image 的互斥靠"顺序 + 同名"保证：上面已按 imageGenEnabled
+    // 决定是否注册旧工具，这里先 unregister 一次同名（幂等，不存在时静默），
+    // 再注册媒体版 —— 无论哪条路径先跑，最终都不会出现两个 generate_image
+    // （ToolRegistry.register 同名会抛 ArgumentError，这里绝不给它抛的机会）。
+    // 接线已在构造时完成（见 _wireMediaDispatcher）；这里再调一次是幂等的，
+    // 保证"调度器被替换/重置"这种冷门情况下工具也能拿到配置。
+    _wireMediaDispatcher();
+    final mediaDispatcher = MediaDispatcher.instance;
+    for (final tool in createMediaTools(
+      dispatcher: mediaDispatcher,
+      catalog: () => settings.mediaWorkflows,
+      isEnabled: (kind) async => _mediaEnabledFor(settings, kind),
+      onGenerated: conversationId == null
+          ? null
+          : (result, prompt, kind) => unawaited(_saveMediaCard(
+              conversationId: conversationId, result: result, prompt: prompt)),
+    )) {
+      if (!_mediaEnabledFor(settings, _mediaKindOfTool(tool.name))) continue;
+      registry.unregister(tool.name);
+      registry.register(tool);
     }
 
     // shell 执行：用户设置关闭时不可见（默认开启，能力不设限）。
@@ -3345,6 +3660,23 @@ class ChatNotifier extends StateNotifier<bool> {
         debugPrint(
             '[ChatNotifier] stopGeneration: cancel slash-image turn conv=$id');
         ImageGenService.instance.cancelActive();
+        continue;
+      }
+      // 媒体回合（`/乐 /视` 与智能体 generate_music/video）：取消对象是**在飞的
+      // 出片请求**，同样绝不能落到下面去停本地引擎/API。
+      // 智能体路径的 turn.mediaKind 可能为 null（工具执行不回填回合），所以
+      // 这里还要看 dispatcher 的全局忙位 —— 否则按停止键只停了 LLM，分钟级的
+      // 出片请求照跑完并落卡（这是原 generate_image 一直存在的坑，新介质必须堵）。
+      if (turn.mediaKind != null || MediaDispatcher.instance.busy) {
+        final k = turn.mediaKind ?? MediaDispatcher.instance.activeKind;
+        debugPrint(
+            '[ChatNotifier] stopGeneration: cancel media turn conv=$id kind=${k?.name}');
+        if (k != null) {
+          MediaDispatcher.instance.cancelActiveForKind(k);
+        } else {
+          MediaDispatcher.instance.cancelAll();
+        }
+        turn.mediaKind = null;
         continue;
       }
       // 智能体回合：通知主循环取消（adapter.cancel 会中止 native/API 后端）。
@@ -3480,3 +3812,61 @@ final chatNotifierProvider = StateNotifierProvider<ChatNotifier, bool>((ref) {
   final storage = ref.read(storageServiceProvider);
   return ChatNotifier(ref, inference, storage);
 });
+
+// =========================================================================
+// API 路线的回合计时（纯函数，供统计条取数；单测见
+// test/providers/agent_turn_stats_test.dart）。
+//
+// 为什么过去没有：`InferenceStats` 只在本地路线能填（原生 getInferenceStats），
+// API 智能体路线的注释写的是"无原生 stats，保持不显示"。后果不是"少个数"而是
+// **误导**：切到自建 API、几秒出字之后，状态栏那行 `LLM 24m51s · 首 token 平均
+// 2m12s` 全是切云之前本地小模型的累计，看的人回头去查一个根本没发生的卡顿。
+// =========================================================================
+
+/// 事件链里**纯 LLM 往返**的累计毫秒。
+///
+/// 口径：`step/start → 该步最后一次 assistant/attempt`。`assistant/attempt` 是
+/// 模型流**结束后**才追加的事件，工具执行落在它之后，所以这一段天然不含工具耗时。
+///
+/// 两个必须照顾的形状（都是单测抓出来的）：
+/// - **重试**：一步里可能有多条 attempt（第一次失败 → llm/retry → 第二次成功）。
+///   取**最后一条**：这一步真实花掉的就是"到成功那次为止"的时间。取第一条会把
+///   失败重试的时间整段丢掉，取全部之和会把同一步重复计。
+/// - **未闭合**：进程崩在中途、attempt 永不到来的 step 不计（不编时间）。
+int apiLlmMsFromEvents(List<SessionEvent> events) {
+  var total = 0;
+  int? openStart; // 当前步的起点；null = 不在步内
+  int? lastAttempt; // 当前步里最后一条 attempt 的时刻
+  void closeStep() {
+    if (openStart != null && lastAttempt != null) {
+      final d = lastAttempt! - openStart!;
+      if (d > 0) total += d;
+    }
+    openStart = null;
+    lastAttempt = null;
+  }
+
+  for (final e in events) {
+    if (e.type == kEventStepStart) {
+      closeStep(); // 上一步没走到 attempt 就开新步：那一步不计
+      openStart = e.timeMs;
+    } else if (e.type == kEventAssistantAttempt && openStart != null) {
+      lastAttempt = e.timeMs;
+    }
+  }
+  closeStep(); // 末步通常只有 step/end、没有下一个 step/start
+  return total;
+}
+
+/// 最后一条 assistant 事件携带的 completion_tokens（0 = 服务端没回 usage）。
+int apiCompletionTokensFromEvents(List<SessionEvent> events) {
+  for (final e in events.reversed) {
+    if (e.type != kEventAssistantMessage) continue;
+    final u = e.data['usage'];
+    if (u is Map<String, dynamic>) {
+      final c = (u['completion_tokens'] as num?)?.toInt() ?? 0;
+      if (c > 0) return c;
+    }
+  }
+  return 0;
+}

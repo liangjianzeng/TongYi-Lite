@@ -192,8 +192,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         error = 'bad_backend';
       } else {
         // 1) 加载模型（同模型已加载时 loadModel 内部直接返回 true；
-        //    带 backend 覆盖时先卸载强制走新后端——副作用：清除 lastLoadedModelId，
-        //    测量机可接受，见脚本头注释）。
+        //    带 backend 覆盖时先卸载强制走新后端，见脚本头注释）。
         final loaded =
             await _loadModel(modelId, deadline, backendOverride: backendOverride);
         if (loaded == null) {
