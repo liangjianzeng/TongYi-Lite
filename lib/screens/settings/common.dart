@@ -38,10 +38,19 @@ Widget _buildToggleTitle(
           const SizedBox(width: 8),
           SizedBox(
             height: 32,
-            child: Switch(
-              value: value,
-              onChanged: onChanged,
-              materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            // 语义标签是**必需品**不是点缀：Switch 是 Flutter 自绘控件，默认在
+            // uiautomator / TalkBack 里只是一个匿名节点（只有 bounds、没有名字），
+            // 后果有两层 —— ① 读屏用户听到的是"开关"而不知道开的是什么；
+            // ② 自动化（真机验收）只能靠截图目测坐标，一个开关能耗十几轮。
+            // 2026-12-01 在 K40 上为"启用 API 接入"这个开关付过一次学费。
+            child: Semantics(
+              label: title,
+              button: true,
+              child: Switch(
+                value: value,
+                onChanged: onChanged,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
             ),
           ),
         ],

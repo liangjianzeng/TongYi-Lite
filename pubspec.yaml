@@ -9,7 +9,7 @@ description: 端侧离线 AI 智能体
 #   plugins/host/host_capabilities.dart 的 kPluginHostAppVersion（插件握手）；
 # - 同步由 test/meta/version_consistency_test.dart 钉住（连 README 徽章与
 #   CHANGELOG 最新节一起对），漏改任何一处即测试红。
-version: 0.3.9+32
+version: 0.3.9+33
 publish_to: 'none'
 
 environment:
@@ -62,6 +62,7 @@ dependencies:
   # TTS 缓存 key（sha256，与 vendored edge_tts 同版本约束）
   crypto: ^3.0.0
   fast_gbk: ^1.0.0
+  video_player: ^2.10.1
 
 
 dependency_overrides:

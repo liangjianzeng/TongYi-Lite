@@ -9,6 +9,7 @@ import '../agent/dev/ssh/ssh_credentials.dart' show SshConfig;
 import '../agent/mcp/mcp_client.dart' show McpServerConfig;
 import '../models/agent_persona.dart';
 import '../models/api_model.dart';
+import '../models/media_backend.dart';
 import 'image_gen_service.dart'
     show
         ImageGenConfig,
@@ -103,10 +104,58 @@ class InferenceSettings {
   /// 启动进入首页时若该模型已缓存则自动加载，保证开箱即用??
   final String? defaultModelId;
 
-  /// 上一次成功加载进内存的模型 id（会话恢复用）。null = 无加载记录：
-  /// 与 defaultModelId（显式星标）不同，任何加载成功都更新、显式卸载即清空；
-  /// 启动自动加载在未设默认时回退到它（重启恢复上次模型），卸载即退出自动恢复。
-  final String? lastLoadedModelId;
+  /// 预配请求：本次启动替用户发一句话（消费即清，见 home_screen）。
+  /// 用途见 [openMediaPanelOnStart] 的注释 —— 首启引导 + 远程验生成链路。
+  final String? pendingStartupMessage;
+
+  /// 预配请求：本次启动替用户带一张图发送（消费即清，见 home_screen）。
+  ///
+  /// 存在的理由与 [pendingStartupMessage] 同一条：**MIUI 的相册/相机面板在
+  /// uiautomator 里是空 content-desc + 输入法吃掉 Enter，人点都难点准，远程
+  /// 复验"带图问答"根本没路**。预配直接把图片塞进待发表，走的仍是用户那条
+  /// `_sendMessage`（含 `_warnIfImageDropped` 门禁与 `buildMessages` 投影），
+  /// 验出来的结论才算数。路径由预配侧校验存在后才写，app 侧只管塞进待发表。
+  final String? pendingStartupImage;
+
+  /// 预配请求：本次启动直接打开「媒体后端」面板（用完即清，见 home_screen）。
+  /// 存在的理由：左栏是 Flutter 自绘控件、进不了无障碍树，远程排障时点不准；
+  /// 有了它，`adb push` 一份 json 重启就能把面板顶出来，不必肉眼猜坐标。
+  final bool openMediaPanelOnStart;
+
+  /// 上一份装机预配文件**建立过**的后端/配方 id（见 services/media_provisioning.dart）。
+  ///
+  /// 为什么必须记账：预配只做 upsert、从不删，于是换一份装机文件（例如把音乐从
+  /// "ComfyUI 假后端"换成"X-Theater ACE-Step"）后，旧条目**还留在设置里**并且
+  /// 常常更"像能提交"（带节点图），`resolve()` 就选中了僵尸配方 —— 真机复验时
+  /// 表现为"音乐请求被发到 ComfyUI"，而面板上看不到任何异常。
+  /// 预配据此把"上次我建的、这次文件里没带的"条目清掉（**只删自己建的**，
+  /// 用户手配的东西永不动）。
+  final List<String> mediaProvisionedIds;
+
+  /// 已应用过的装机预配文件指纹（见 services/media_provisioning.dart）。
+  /// null = 从未应用过。**必须记账**：不记的话每次启动都会拿装机文件里的地址
+  /// 盖掉用户在面板里手改的值，变成"设置不生效"。
+  final String? mediaProvisionDigest;
+
+  /// 媒体后端对象（图/乐/视频的生产端，可配多个）。
+  /// ComfyUI 为**主接入**（节点图执行体），Unsloth 为辅，generic 为逃生舱。
+  /// 出厂空表 = 未配置（见 [mediaBackendsSeeded]：首读时从旧 imageGen 字段播种）。
+  final List<MediaBackend> mediaBackends;
+
+  /// 具名工作流槽位（引用 [mediaBackends] 的 id）：模型只说「用海报工作流」，
+  /// 节点图与参数落点（argBindings）在本地填充，工具层不随介质/后端增加而改变。
+  final List<MediaWorkflow> mediaWorkflows;
+
+  /// 媒体生成总开关（默认开）。
+  ///
+  /// 与旧的 imageGenEnabled 是**两条独立通道**：那个是旧「Unsloth 直连生图」，
+  /// 这个是新的媒体后端（图/乐/视）。关掉只是让三个工具不注册、口令不认领、
+  /// 左栏图标隐藏 —— 已生成的历史卡片照常回看。
+  final bool mediaEnabled;
+
+  /// 本次反序列化是否为「零配置首读」（旧配置无任何媒体配置时播种了默认后端）。
+  /// 只为诊断/测试可读，不参与 toJson。
+  final bool mediaBackendsSeeded;
 
   /// 已配置的 OpenAI 兼容远程模型列表（可配多个，密钥明文存本地）??
   final List<ApiModelConfig> apiModels;
@@ -537,7 +586,6 @@ class InferenceSettings {
     Map<String, String>? quantChoiceByFamily,
     this.enableDsparkFeature = false,
     this.defaultModelId,
-    this.lastLoadedModelId,
     List<ApiModelConfig>? apiModels,
     this.activeApiModelId,
     // ---- 智能体（Agent??---
@@ -610,6 +658,15 @@ class InferenceSettings {
     this.imageGenModel = kImageGenDefaultModel,
     this.imageGenDefaultSize = '1024x1024',
     this.imageGenApiKey = kImageGenDefaultApiKey,
+    this.pendingStartupMessage,
+    this.pendingStartupImage,
+    this.openMediaPanelOnStart = false,
+    this.mediaProvisionedIds = const [],
+    this.mediaProvisionDigest,
+    this.mediaEnabled = true,
+    this.mediaBackends = const [],
+    this.mediaWorkflows = const [],
+    this.mediaBackendsSeeded = false,
     this.agentShellEnabled = true,
     this.agentPythonEnabled = true,
     this.agentFullFileAccess = false,
@@ -752,8 +809,6 @@ class InferenceSettings {
     // defaultModelId 为可??String，无法用 `?? this` 区分「未传」与「清空」，
     // 故增加显式清空标记，供取消默认模型时使用??
     bool clearDefaultModel = false,
-    String? lastLoadedModelId,
-    bool clearLastLoadedModelId = false,
     List<ApiModelConfig>? apiModels,
     String? activeApiModelId,
     // activeApiModelId 同样可空，需显式标记以区分「未传」与「停用」??
@@ -826,6 +881,17 @@ class InferenceSettings {
     String? imageGenModel,
     String? imageGenDefaultSize,
     String? imageGenApiKey,
+    String? pendingStartupMessage,
+    String? pendingStartupImage,
+    bool clearPendingStartupMessage = false,
+    bool clearPendingStartupImage = false,
+    bool? openMediaPanelOnStart,
+    List<String>? mediaProvisionedIds,
+    String? mediaProvisionDigest,
+    bool? mediaEnabled,
+    List<MediaBackend>? mediaBackends,
+    List<MediaWorkflow>? mediaWorkflows,
+    bool? mediaBackendsSeeded,
     bool? agentShellEnabled,
     bool? agentPythonEnabled,
     bool? agentFullFileAccess,
@@ -873,9 +939,6 @@ class InferenceSettings {
       enableDsparkFeature: enableDsparkFeature ?? this.enableDsparkFeature,
       defaultModelId:
           clearDefaultModel ? null : defaultModelId ?? this.defaultModelId,
-      lastLoadedModelId: clearLastLoadedModelId
-          ? null
-          : lastLoadedModelId ?? this.lastLoadedModelId,
       apiModels: apiModels ?? this.apiModels,
       activeApiModelId: clearActiveApiModel
           ? null
@@ -970,6 +1033,21 @@ class InferenceSettings {
       imageGenModel: imageGenModel ?? this.imageGenModel,
       imageGenDefaultSize: imageGenDefaultSize ?? this.imageGenDefaultSize,
       imageGenApiKey: imageGenApiKey ?? this.imageGenApiKey,
+      pendingStartupMessage: clearPendingStartupMessage
+          ? null
+          : pendingStartupMessage ?? this.pendingStartupMessage,
+      pendingStartupImage: clearPendingStartupImage
+          ? null
+          : pendingStartupImage ?? this.pendingStartupImage,
+      openMediaPanelOnStart:
+          openMediaPanelOnStart ?? this.openMediaPanelOnStart,
+      mediaProvisionedIds: mediaProvisionedIds ?? this.mediaProvisionedIds,
+      mediaProvisionDigest:
+          mediaProvisionDigest ?? this.mediaProvisionDigest,
+      mediaEnabled: mediaEnabled ?? this.mediaEnabled,
+      mediaBackends: mediaBackends ?? this.mediaBackends,
+      mediaWorkflows: mediaWorkflows ?? this.mediaWorkflows,
+      mediaBackendsSeeded: mediaBackendsSeeded ?? this.mediaBackendsSeeded,
       agentShellEnabled: agentShellEnabled ?? this.agentShellEnabled,
       agentPythonEnabled: agentPythonEnabled ?? this.agentPythonEnabled,
       agentFullFileAccess: agentFullFileAccess ?? this.agentFullFileAccess,
@@ -1020,7 +1098,6 @@ class InferenceSettings {
         'quantChoiceByFamily': quantChoiceByFamily,
         'enableDsparkFeature': enableDsparkFeature,
         'defaultModelId': defaultModelId,
-        'lastLoadedModelId': lastLoadedModelId,
         'apiModels': apiModels.map((m) => m.toJson()).toList(),
         'activeApiModelId': activeApiModelId,
         // ---- 智能体（Agent??---
@@ -1089,6 +1166,14 @@ class InferenceSettings {
         'imageGenModel': imageGenModel,
         'imageGenDefaultSize': imageGenDefaultSize,
         'imageGenApiKey': imageGenApiKey,
+        'pendingStartupMessage': pendingStartupMessage,
+        'pendingStartupImage': pendingStartupImage,
+        'openMediaPanelOnStart': openMediaPanelOnStart,
+        'mediaProvisionedIds': mediaProvisionedIds,
+        'mediaProvisionDigest': mediaProvisionDigest,
+        'mediaEnabled': mediaEnabled,
+        'mediaBackends': mediaBackends.map((e) => e.toJson()).toList(),
+        'mediaWorkflows': mediaWorkflows.map((e) => e.toJson()).toList(),
         'agentShellEnabled': agentShellEnabled,
         // 修复遗留：python_exec 与完整文件访问开关此前未写入 toJson??
         // 保存后读回会静默丢配置（默认值兜底）??
@@ -1123,6 +1208,9 @@ class InferenceSettings {
       };
 
   factory InferenceSettings.fromJson(Map<String, dynamic> json) {
+    // 媒体后端：解析 + 一次性播种（旧配置只有 imageGen* 字段时）算一次即复用，
+    // 三次调用同一 record，避免"三个字段来自三次不同播种"的撕裂。
+    final mediaSeed = _seedMediaBackends(json);
     return InferenceSettings(
       // 缺省/旧文件未存该字段时默认开??GPU：auto 后端会在??GPU 时自??
       // 回落 CPU，V0.1.5 已验??Adreno 825 OpenCL/Vulkan 均正常??
@@ -1144,7 +1232,6 @@ class InferenceSettings {
       quantChoiceByFamily: _parseStringMap(json['quantChoiceByFamily']),
       enableDsparkFeature: json['enableDsparkFeature'] as bool? ?? false,
       defaultModelId: json['defaultModelId'] as String?,
-      lastLoadedModelId: json['lastLoadedModelId'] as String?,
       // 旧配置缺这两个字段时默认空列??+ 停用，向后兼容??
       apiModels: _parseApiModels(json['apiModels']),
       activeApiModelId: json['activeApiModelId'] as String?,
@@ -1278,6 +1365,18 @@ class InferenceSettings {
           json['imageGenDefaultSize'] as String? ?? '1024x1024',
       imageGenApiKey:
           json['imageGenApiKey'] as String? ?? kImageGenDefaultApiKey,
+      pendingStartupMessage: json['pendingStartupMessage'] as String?,
+      pendingStartupImage: json['pendingStartupImage'] as String?,
+      openMediaPanelOnStart: json['openMediaPanelOnStart'] as bool? ?? false,
+      mediaProvisionedIds: (json['mediaProvisionedIds'] as List?)
+              ?.whereType<String>()
+              .toList() ??
+          const [],
+      mediaProvisionDigest: json['mediaProvisionDigest'] as String?,
+      mediaEnabled: json['mediaEnabled'] as bool? ?? true,
+      mediaBackends: mediaSeed.backends,
+      mediaWorkflows: mediaSeed.workflows,
+      mediaBackendsSeeded: mediaSeed.seeded,
       agentShellEnabled: json['agentShellEnabled'] as bool? ?? true,
       agentPythonEnabled: json['agentPythonEnabled'] as bool? ?? true,
       agentFullFileAccess: json['agentFullFileAccess'] as bool? ?? false,
@@ -1569,4 +1668,152 @@ String _migrateImageGenModel(dynamic raw) {
   if (v.isEmpty) return kImageGenDefaultModel;
   if (RegExp(r'^[A-Za-z]:[\\/]').hasMatch(v)) return kImageGenDefaultModel;
   return v;
+}
+
+
+// ===========================================================================
+// 媒体后端（图/乐/视频）：解析 + 一次性播种
+//
+// 设计口径（2026-11-30）：**ComfyUI 为主接入，Unsloth 为辅**。
+// 老配置只有 imageGen* 四个字段（Unsloth 生图），首读时播种成两条后端 + 默认工作流，
+// 让既有生图**无损**继续可用；ComfyUI 出厂即建但未配置（baseUrl 空 = 面板红字提示
+// 去填），用户填上地址即成主力，不改变任何既有行为。
+// ===========================================================================
+
+/// 出厂/播种用的稳定 id（工作流靠它引用后端，必须是常量才能对上）。
+const String kComfyuiDefaultBackendId = 'comfyui_default';
+const String kUnslothLegacyBackendId = 'unsloth_legacy';
+
+/// ComfyUI 默认端口（官方 8188；geekpro 实测以 127.0.0.1:8188 起 + tailscale serve 外露）。
+const int kComfyuiDefaultPort = 8188;
+
+class _MediaSeed {
+  final List<MediaBackend> backends;
+  final List<MediaWorkflow> workflows;
+  final bool seeded;
+  const _MediaSeed(this.backends, this.workflows, this.seeded);
+}
+
+_MediaSeed _seedMediaBackends(Map<String, dynamic> json) {
+  final backends = _parseMediaBackends(json['mediaBackends']);
+  final workflows = _parseMediaWorkflows(json['mediaWorkflows']);
+  if (backends.isNotEmpty || workflows.isNotEmpty) {
+    return _MediaSeed(backends, workflows, false);
+  }
+
+  final legacyUrl = '${json['imageGenBaseUrl'] as String? ?? ''}'.trim();
+  final legacyOn = json['imageGenEnabled'] == true && legacyUrl.isNotEmpty;
+  final out = <MediaBackend>[];
+
+  out.add(MediaBackend(
+    id: kComfyuiDefaultBackendId,
+    name: 'ComfyUI（本机 GPU）',
+    kind: MediaBackendKind.comfyui,
+    baseUrl: '', // 未配置：面板显式提示填地址，工具侧报 notConfigured（不猜、不静默回落）
+    // 主接入：能力按三类全声明，由用户在面板按实装节点收窄（能力探测只负责"发现"，
+    // **不许静默扩能力** —— 静默扩会让模型调到没装的节点，报出一屏天书）。
+    capabilities: const [
+      MediaCapability.image,
+      MediaCapability.music,
+      MediaCapability.video,
+    ],
+  ));
+
+  if (legacyOn) {
+    out.add(MediaBackend(
+      id: kUnslothLegacyBackendId,
+      name: 'Unsloth（旧「图像生成」迁移而来）',
+      kind: MediaBackendKind.unsloth,
+      baseUrl: legacyUrl,
+      apiKey: '${json['imageGenApiKey'] as String? ?? ''}',
+      capabilities: const [MediaCapability.image],
+      defaults: {
+        'image.model': '${json['imageGenModel'] as String? ?? ''}',
+        'image.size': '${json['imageGenDefaultSize'] as String? ?? '1024x1024'}',
+      },
+    ));
+  }
+
+  final workflowsOut = <MediaWorkflow>[];
+  final imageBackend =
+      out.firstWhere((b) => b.isConfigured, orElse: () => out.first);
+  workflowsOut.add(MediaWorkflow(
+    id: 'wf_image_default',
+    name: '出图 · 默认',
+    backendId: imageBackend.id,
+    kind: MediaKind.image,
+    isDefault: true,
+    builtin: true,
+    presets: imageBackend.kind == MediaBackendKind.unsloth
+        ? {
+            'model': imageBackend.defaults['image.model'],
+            'size': imageBackend.defaults['image.size'] ?? '1024x1024',
+          }
+        : const {},
+  ));
+  if (out.any((b) => b.id == kComfyuiDefaultBackendId)) {
+    workflowsOut.add(MediaWorkflow(
+      id: 'wf_music_default',
+      name: '配乐 · 默认',
+      backendId: kComfyuiDefaultBackendId,
+      kind: MediaKind.music,
+      isDefault: true,
+      builtin: true,
+    ));
+    workflowsOut.add(MediaWorkflow(
+      id: 'wf_video_default',
+      name: '短片 · 默认',
+      backendId: kComfyuiDefaultBackendId,
+      kind: MediaKind.video,
+      isDefault: true,
+      builtin: true,
+    ));
+  }
+  return _MediaSeed(out, workflowsOut, true);
+}
+
+/// 脏数据不崩、逐条过滤 + 补稳定 id（对齐 [_parseSshConfigs] 的幂等口径）。
+List<MediaBackend> _parseMediaBackends(Object? raw) {
+  if (raw is! List) return const [];
+  final out = <MediaBackend>[];
+  for (final e in raw) {
+    final map = e is Map<String, dynamic>
+        ? e
+        : (e is Map ? Map<String, dynamic>.from(e) : null);
+    if (map == null) continue;
+    final b = MediaBackend.fromJson(map);
+    out.add(b.id.trim().isEmpty
+        ? MediaBackend.fromJson({...map,
+            'id': 'mb_${DateTime.now().millisecondsSinceEpoch}_${out.length}'})
+        : b);
+  }
+  return out;
+}
+
+List<MediaWorkflow> _parseMediaWorkflows(Object? raw) {
+  if (raw is! List) return const [];
+  final out = <MediaWorkflow>[];
+  final seenDefault = <MediaKind>{};
+  for (final e in raw) {
+    final map = e is Map<String, dynamic>
+        ? e
+        : (e is Map ? Map<String, dynamic>.from(e) : null);
+    if (map == null) continue;
+    var w = MediaWorkflow.fromJson(map);
+    if (w.id.trim().isEmpty) {
+      w = w.copyWith();
+      w = MediaWorkflow.fromJson({...map,
+          'id': 'wf_${DateTime.now().millisecondsSinceEpoch}_${out.length}'});
+    }
+    // 同一介质只保留第一条 default（手改 JSON 或并发写入都可能出现多条）。
+    if (w.isDefault) {
+      if (seenDefault.contains(w.kind)) {
+        w = MediaWorkflow.fromJson({...w.toJson(), 'isDefault': false});
+      } else {
+        seenDefault.add(w.kind);
+      }
+    }
+    out.add(w);
+  }
+  return out;
 }

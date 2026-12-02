@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:tongyi_lite/agent/dev/ssh/ssh_credentials.dart';
 import 'package:tongyi_lite/services/image_gen_service.dart';
+import 'package:tongyi_lite/models/media_backend.dart';
 import 'package:tongyi_lite/services/settings_service.dart';
 
 void main() {
@@ -578,6 +579,158 @@ void main() {
       expect(next.imageGenEnabled, isTrue);
       expect(next.imageGenModel, 'm1');
       expect(next.imageGenBaseUrl, 'http://x:8888');
+    });
+  });
+  group('InferenceSettings 媒体后端（图/乐/视频）种子与持久化', () {
+    test('出厂种子：一条 ComfyUI（地址留空、三类能力全声明）+ 三条默认配方', () {
+      final s = InferenceSettings.fromJson(<String, dynamic>{});
+      expect(s.mediaEnabled, isTrue, reason: '总开关默认开（没配后端也不会误触发）');
+      expect(s.mediaBackends, hasLength(1));
+      final comfy = s.mediaBackends.single;
+      expect(comfy.id, kComfyuiDefaultBackendId);
+      expect(comfy.kind, MediaBackendKind.comfyui);
+      expect(comfy.baseUrl, isEmpty,
+          reason: '不猜地址：留空让面板提示、工具侧报 notConfigured');
+      expect(comfy.isConfigured, isFalse);
+      expect(comfy.capabilities, hasLength(3));
+      expect(s.mediaWorkflows.map((w) => w.kind).toSet(), {
+        MediaKind.image,
+        MediaKind.music,
+        MediaKind.video,
+      });
+      for (final k in MediaKind.values) {
+        expect(s.mediaWorkflows.where((w) => w.kind == k && w.isDefault),
+            hasLength(1),
+            reason: '每种介质恰好一条默认配方');
+      }
+      expect(s.mediaWorkflows.every((w) => w.builtin), isTrue);
+      expect(s.mediaBackendsSeeded, isTrue);
+    });
+
+    test('种子幂等：已有配置再读一遍不重复种、不改写用户改过的名字', () {
+      final first = InferenceSettings.fromJson(<String, dynamic>{});
+      final renamed = first.copyWith(
+        mediaBackends: [
+          first.mediaBackends.single.copyWith(name: '我的 5060Ti 工作站'),
+        ],
+      );
+      final again = InferenceSettings.fromJson(renamed.toJson());
+      expect(again.mediaBackends, hasLength(1), reason: '不许再种一条 ComfyUI');
+      expect(again.mediaBackends.single.name, '我的 5060Ti 工作站');
+      expect(again.mediaBackendsSeeded, isFalse,
+          reason: '非首读不再报告"已播种"（面板据此决定要不要弹引导）');
+      expect(again.mediaWorkflows, hasLength(3));
+    });
+
+    test('旧「图像生成」开启时迁移成 Unsloth 后端，并把出图配方挂到它', () {
+      final s = InferenceSettings.fromJson(<String, dynamic>{
+        'imageGenEnabled': true,
+        'imageGenBaseUrl': 'https://geekpro.example.ts.net:8888/',
+        'imageGenApiKey': 'sk-legacy',
+        'imageGenModel': 'qwen-image-turbo',
+        'imageGenDefaultSize': '768x1024',
+      });
+      expect(s.mediaBackends, hasLength(2));
+      final legacy = s.mediaBackends
+          .firstWhere((b) => b.id == kUnslothLegacyBackendId);
+      expect(legacy.kind, MediaBackendKind.unsloth);
+      expect(legacy.effectiveBaseUrl, 'https://geekpro.example.ts.net:8888');
+      expect(legacy.apiKey, 'sk-legacy');
+      expect(legacy.capabilities, [MediaCapability.image],
+          reason: '旧通道只会出图，不许顺手扩成能配乐/出片');
+      expect(legacy.isConfigured, isTrue);
+      final imgWf =
+          s.mediaWorkflows.firstWhere((w) => w.kind == MediaKind.image);
+      expect(imgWf.backendId, kUnslothLegacyBackendId,
+          reason: '升级后第一次 /图 必须照旧能出图（已配置的后端优先）');
+      expect(imgWf.presets['model'], 'qwen-image-turbo');
+      expect(imgWf.presets['size'], '768x1024');
+      // 乐/视仍绑 ComfyUI：旧通道不支持，绑过去只会让用户拿到"未配置"错。
+      expect(
+          s.mediaWorkflows
+              .firstWhere((w) => w.kind == MediaKind.video)
+              .backendId,
+          kComfyuiDefaultBackendId);
+    });
+
+    test('旧通道只开了开关但没填地址 → 不迁移（空后端是噪音不是功能）', () {
+      final s = InferenceSettings.fromJson(<String, dynamic>{
+        'imageGenEnabled': true,
+        'imageGenBaseUrl': '   ',
+      });
+      expect(s.mediaBackends, hasLength(1));
+      expect(s.mediaBackends.any((b) => b.id == kUnslothLegacyBackendId), isFalse);
+    });
+
+    test('mediaEnabled 往返：显式 false 不会被默认值 true 覆盖', () {
+      final s = InferenceSettings.fromJson(<String, dynamic>{
+        'mediaEnabled': false,
+      });
+      expect(s.mediaEnabled, isFalse);
+      expect(InferenceSettings.fromJson(s.toJson()).mediaEnabled, isFalse);
+      expect(s.copyWith(mediaEnabled: true).mediaEnabled, isTrue);
+    });
+
+    // 「没设默认就自动加载上次模型」这条回落已按用户要求整体删除（体验负分：
+    // 没人能在界面关掉它，且任何一次加载成功都会自续记录，导致开屏偷偷加载大模型、
+    // 主线程等原生 loadModel 期间整个 UI 点不动）。这里钉两件事，防它借尸还魂：
+    // ① 设置面**不存在**任何可自动加载上次模型的字段；② 带这两个老键的历史配置
+    //    仍能解析（升级不炸），且解析后 defaultModelId 为空 = 冷启动不加载。
+    test('已删除的 autoLoadLastModel / lastLoadedModelId 不得复活', () {
+      const d = InferenceSettings();
+      expect(d.defaultModelId, isNull, reason: '出厂不该有任何自动加载目标');
+      final legacy = InferenceSettings.fromJson(<String, dynamic>{
+        'autoLoadLastModel': true, // 老用户机器上多半还写着 true
+        'lastLoadedModelId': 'some-model-id', // 老记录还在
+      });
+      expect(legacy.defaultModelId, isNull,
+          reason: '老键必须被忽略：不能因为它就恢复自动加载');
+      final json = legacy.toJson();
+      expect(json.containsKey('autoLoadLastModel'), isFalse,
+          reason: '写盘也不能再带这具尸体（否则删一半留个假开关更糟）');
+      expect(json.containsKey('lastLoadedModelId'), isFalse);
+    });
+
+    test('脏数据逐条过滤 + 补稳定 id（对齐 sshConfigs 的幂等口径）', () {
+      final s = InferenceSettings.fromJson(<String, dynamic>{
+        'mediaBackends': [
+          'not-a-map',
+          null,
+          {'name': '缺 id 的后端', 'kind': 'generic', 'baseUrl': 'http://h:1'},
+        ],
+        'mediaWorkflows': [
+          42,
+          {
+            'name': '缺 id 的配方',
+            'backendId': 'x',
+            'kind': 'image',
+            'isDefault': true,
+          },
+          {
+            'name': '第二条也标默认',
+            'backendId': 'x',
+            'kind': 'image',
+            'isDefault': true,
+          },
+        ],
+      });
+      expect(s.mediaBackends, hasLength(1));
+      expect(s.mediaBackends.single.id, isNotEmpty, reason: '空 id 必须补上');
+      expect(s.mediaWorkflows, hasLength(2));
+      expect(
+        s.mediaWorkflows.where((w) => w.kind == MediaKind.image && w.isDefault),
+        hasLength(1),
+        reason: '同介质只留一条默认（否则 resolve 挑到哪条看运气）',
+      );
+    });
+
+    test('toJson 落盘键齐全（缺一个键=下次启动配置蒸发）', () {
+      final j = InferenceSettings.fromJson(<String, dynamic>{}).toJson();
+      for (final k in ['mediaEnabled', 'mediaBackends', 'mediaWorkflows']) {
+        expect(j.containsKey(k), isTrue, reason: '缺 $k');
+      }
+      expect(j['mediaBackends'], isA<List>());
+      expect(j['mediaWorkflows'], isA<List>());
     });
   });
 }

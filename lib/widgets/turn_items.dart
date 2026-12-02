@@ -58,7 +58,11 @@ const Map<ToolVariant, List<String>> _kSummaryKeys = {
   ToolVariant.ask: ['question'],
   ToolVariant.todo: ['title'],
   ToolVariant.code: ['description', 'script'],
-  ToolVariant.other: ['path', 'query', 'url', 'name', 'description', 'command'],
+  // 'prompt' 给媒体三工具（generate_image/music/video）：折叠行要能看见提示词
+  // 首行，否则卡片只剩一个工具名，用户分不清模型到底让它画了什么。
+  ToolVariant.other: [
+    'path', 'query', 'url', 'name', 'description', 'command', 'prompt',
+  ],
 };
 
 /// 折叠行摘要：按 variant 键优先级取第一个字符串参数的**首行**；

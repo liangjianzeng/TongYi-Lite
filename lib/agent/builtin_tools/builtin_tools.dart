@@ -121,6 +121,11 @@ const List<String> kOptionalToolNames = [
   'data_api',
   'get_weather',
   'generate_image',
+  // 媒体三件套与旧 generate_image 同属"默认关、设置开启后可见"：它们由
+  // settings.mediaEnabled + 后端能力门控（chat_provider._buildAgentRegistry 里
+  // 注册），列在这里是为了与 generate_image 保持同一份"默认关"名单口径。
+  'generate_music',
+  'generate_video',
   'shell_exec',
   'python_exec',
 ];

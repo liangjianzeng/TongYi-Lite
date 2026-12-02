@@ -266,7 +266,9 @@ class AgentSettingsBodyState extends ConsumerState<AgentSettingsBody> {
                 subtitle: settings.agentEnabled
                     ? '开：走智能体循环（注入系统提示词 + 工具定义，可多步调用工具）'
                     : '关：简单聊天直连模型，不注入系统提示词/工具说明，'
-                        'prefill 最小；下方所有智能体设置暂不生效',
+                        'prefill 最小；下方所有智能体设置暂不生效。'
+                        '注意关着时模型可能仍在回复里写一段 `{"tool":…}` **假装**调工具，'
+                        '实际不会执行任何生图/配乐/生视频',
               ),
             ),
           ),

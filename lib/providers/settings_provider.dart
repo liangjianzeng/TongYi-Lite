@@ -1,6 +1,7 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart'
+    show debugPrint, visibleForTesting;
 import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../agent/mcp/mcp_client.dart' show McpServerConfig;
@@ -12,6 +13,7 @@ import '../agent/dev/ssh/ssh_credentials.dart' show SshConfig;
 import '../agent/web_search/web_search_provider.dart';
 import '../models/agent_persona.dart';
 import '../models/api_model.dart';
+import '../models/media_backend.dart';
 import '../services/image_gen_service.dart' show kImageGenSizes;
 import '../services/settings_service.dart';
 
@@ -29,6 +31,19 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
 
   /// 防抖窗口内已有未落盘的改动（避免空转 flush）。
   bool _dirty = false;
+
+  /// **首帧加载竞态闸（P0）**：构造里 `_load()` 不 await，state 在加载完成前
+  /// 仍是 `const InferenceSettings()` 出厂值。开机引导期任何一次 setter 都会
+  /// 把「出厂值 + 这一处改动」整份盖回磁盘，用户的全部设置被抹掉。
+  /// 所有会落盘的入口必须先 `await _loadedFuture`（公开口径见 [ensureLoaded]）。
+  late final Future<void> _loadedFuture = _load();
+
+  /// 等待首帧设置加载完成。
+  ///
+  /// 供**启动引导**（自动加载默认模型等）与**绕过 notifier 的历史读法**使用：
+  /// 在 `ref.read(settingsProvider)` 之前先 await 它，否则读到的是出厂值。
+  /// 可重复调用、可并发等待，幂等。
+  Future<void> ensureLoaded() => _loadedFuture;
 
   /// 兜底 2 的生命周期监听（退后台立即 flush）；纯单测环境无 binding 时为 null。
   AppLifecycleListener? _lifecycle;
@@ -64,6 +79,14 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
       }
     } on Exception catch (_) {}
     if (mounted) state = finalSettings;
+    // 自举一行摘要（release 也在）：真机无头验收（息屏/无法注入事件的 MIUI 机器）
+    // 唯一能确认"设置读到了什么、播种有没有生效"的抓手——不然只能靠肉眼开面板。
+    debugPrint('[Settings] loaded: mediaEnabled=${finalSettings.mediaEnabled} '
+        'imageGen=${finalSettings.imageGenEnabled} '
+        'backends=${finalSettings.mediaBackends.length}'
+        '(seeded=${finalSettings.mediaBackendsSeeded}) '
+        'workflows=${finalSettings.mediaWorkflows.length} '
+        'agent=${finalSettings.agentEnabled}');
   }
 
   /// 当前生效设置的显式读取入口。
@@ -193,6 +216,209 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
     // 导致一旦选过就再也无法反选（旧值被保留）??
     state = state.copyWith(
         defaultModelId: modelId, clearDefaultModel: modelId == null);
+    await _persist();
+  }
+
+  // ---------------------------------------------------------------
+  // 媒体后端（图/乐/视频）：后端对象 + 具名工作流
+  // ---------------------------------------------------------------
+
+  /// 置位「本次启动替用户发一句话」（预配请求）。
+  Future<void> setPendingStartupMessage(String? text) async {
+    await _loadedFuture;
+    if (state.pendingStartupMessage == text) return;
+    state = state.copyWith(
+        pendingStartupMessage: text,
+        clearPendingStartupMessage: text == null);
+    await _persist();
+  }
+
+  /// 消费「本次启动发一句话」：读到就清（**同步落盘**），保证只发一次。
+  /// 不清的话每次重启都会重发同一条消息，往会话里灌重复内容。
+  Future<String?> takePendingStartupMessage() async {
+    await _loadedFuture;
+    final t = state.pendingStartupMessage;
+    if (t == null || t.isEmpty) return null;
+    state = state.copyWith(clearPendingStartupMessage: true);
+    await _persist();
+    await _flushNow();
+    return t;
+  }
+
+  /// 置位「本次启动带一张图发送」（预配请求）。
+  Future<void> setPendingStartupImage(String? path) async {
+    await _loadedFuture;
+    if (state.pendingStartupImage == path) return;
+    state = state.copyWith(
+        pendingStartupImage: path, clearPendingStartupImage: path == null);
+    await _persist();
+  }
+
+  /// 消费「本次启动带图」：读到就清（**同步落盘**），保证只发一次。
+  Future<String?> takePendingStartupImage() async {
+    await _loadedFuture;
+    final p = state.pendingStartupImage;
+    if (p == null || p.isEmpty) return null;
+    state = state.copyWith(clearPendingStartupImage: true);
+    await _persist();
+    await _flushNow();
+    return p;
+  }
+
+  /// 置位「本次启动打开媒体面板」（预配请求）。
+  Future<void> requestOpenMediaPanel(bool value) async {
+    await _loadedFuture;
+    if (state.openMediaPanelOnStart == value) return;
+    state = state.copyWith(openMediaPanelOnStart: value);
+    await _persist();
+  }
+
+  /// 消费「本次启动打开媒体面板」：读到 true 就顺手清掉，保证只生效一次。
+  /// 不清的话面板会在每次启动都弹出来盖住聊天，比不弹更糟。
+  Future<bool> takeOpenMediaPanelRequest() async {
+    await _loadedFuture;
+    if (!state.openMediaPanelOnStart) return false;
+    state = state.copyWith(openMediaPanelOnStart: false);
+    await _persist();
+    await _flushNow();
+    return true;
+  }
+
+  /// 记「装机预配文件已应用」（见 services/media_provisioning.dart）。
+  ///
+  /// **必须同步落盘、不能只进防抖窗口**：这条记录是"这份装机文件我已经吃过"的
+  /// 唯一凭证。若还留在 400ms 内存窗口里，进程被杀 / 立刻重启就丢了，下一次启动
+  /// 会把装机文件里的地址重新盖到用户手改的值上 —— 正是"设置改不动"的成因。
+  Future<void> markMediaProvisionApplied(String digest) async {
+    await _loadedFuture;
+    if (state.mediaProvisionDigest == digest) return;
+    state = state.copyWith(mediaProvisionDigest: digest);
+    await _persist();
+    await _flushNow();
+  }
+
+  /// 记"这份装机文件建过哪些条目"（见 `InferenceSettings.mediaProvisionedIds`）。
+  ///
+  /// 与 [markMediaProvisionApplied] 同样**必须同步落盘**：这条账丢了，下次换装机文件
+  /// 就不知道该清哪些僵尸配方，表现为"换了架构但请求还发给老服务"。
+  Future<void> recordMediaProvisionedIds(List<String> ids) async {
+    await _loadedFuture;
+    state = state.copyWith(mediaProvisionedIds: List<String>.unmodifiable(ids));
+    await _persist();
+    await _flushNow();
+  }
+
+  /// 新增/更新后端（按 id upsert，对齐 upsertSshConfig 惯例）。
+  ///
+  /// 入口校验：id 与 name 必须非空（name 会进工具 description 给模型看，
+  /// 空名会让模型面对"用哪个后端"时无从判断）。
+  Future<void> upsertMediaBackend(MediaBackend backend) async {
+    await _loadedFuture;
+    if (backend.id.isEmpty || backend.name.trim().isEmpty) return;
+    final cleaned = backend.copyWith(name: backend.name.trim());
+    final list = List<MediaBackend>.of(state.mediaBackends);
+    final i = list.indexWhere((b) => b.id == cleaned.id);
+    if (i >= 0) {
+      list[i] = cleaned;
+    } else {
+      list.add(cleaned);
+    }
+    state = state.copyWith(mediaBackends: list);
+    await _persist();
+  }
+
+  /// 删除后端，**连带删掉引用它的工作流**（悬空引用的工作流永远解析失败，
+  /// 留着只会在面板里显示一条打不开的条目）。
+  Future<void> removeMediaBackend(String id) async {
+    await _loadedFuture;
+    if (id.isEmpty) return;
+    final backends =
+        state.mediaBackends.where((b) => b.id != id).toList();
+    if (backends.length == state.mediaBackends.length) return;
+    final workflows =
+        state.mediaWorkflows.where((w) => w.backendId != id).toList();
+    state = state.copyWith(
+        mediaBackends: backends, mediaWorkflows: workflows);
+    await _persist();
+  }
+
+  /// 记录一次能力探测结果（面板显示"上次探测 · …"，并把探测到的能力交用户确认）。
+  Future<void> recordMediaProbe(String id,
+      {required List<MediaCapability> capabilities, String? note}) async {
+    await _loadedFuture;
+    final list = List<MediaBackend>.of(state.mediaBackends);
+    final i = list.indexWhere((b) => b.id == id);
+    if (i < 0) return;
+    list[i] = list[i].copyWith(
+      capabilities: capabilities,
+      lastProbeAt: DateTime.now(),
+      lastProbeNote: note,
+      clearProbe: capabilities.isEmpty && note == null,
+    );
+    state = state.copyWith(mediaBackends: list);
+    await _persist();
+  }
+
+  /// 新增/更新工作流；同介质的 default 唯一（新设 default 会清掉旧的）。
+  Future<void> upsertMediaWorkflow(MediaWorkflow workflow) async {
+    await _loadedFuture;
+    if (workflow.id.isEmpty ||
+        workflow.name.trim().isEmpty ||
+        workflow.backendId.isEmpty) {
+      return;
+    }
+    final list = List<MediaWorkflow>.of(state.mediaWorkflows);
+    final i = list.indexWhere((w) => w.id == workflow.id);
+    if (i >= 0) {
+      list[i] = workflow;
+    } else {
+      list.add(workflow);
+    }
+    if (workflow.isDefault) {
+      for (var j = 0; j < list.length; j++) {
+        if (j != i &&
+            list[j].kind == workflow.kind &&
+            list[j].isDefault) {
+          list[j] = list[j].copyWith(isDefault: false);
+        }
+      }
+    }
+    state = state.copyWith(mediaWorkflows: list);
+    await _persist();
+  }
+
+  Future<void> removeMediaWorkflow(String id) async {
+    await _loadedFuture;
+    if (id.isEmpty) return;
+    final list = state.mediaWorkflows.where((w) => w.id != id).toList();
+    if (list.length == state.mediaWorkflows.length) return;
+    state = state.copyWith(mediaWorkflows: list);
+    await _persist();
+  }
+
+  /// 把某工作流设为其介质的唯一默认。
+  Future<void> setDefaultMediaWorkflow(String id) async {
+    await _loadedFuture;
+    final target =
+        state.mediaWorkflows.where((w) => w.id == id).toList();
+    if (target.isEmpty) return;
+    final list = <MediaWorkflow>[];
+    for (final w in state.mediaWorkflows) {
+      if (w.id == id) {
+        list.add(w.copyWith(isDefault: true));
+      } else if (w.kind == target.first.kind && w.isDefault) {
+        list.add(w.copyWith(isDefault: false));
+      } else {
+        list.add(w);
+      }
+    }
+    state = state.copyWith(mediaWorkflows: list);
+    await _persist();
+  }
+
+  /// 媒体生成总开关（三个工具的注册门控 + 左栏图标可见性）。
+  Future<void> setMediaEnabled(bool value) async {
+    state = state.copyWith(mediaEnabled: value);
     await _persist();
   }
 
@@ -1005,6 +1231,8 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
   }
 
   Future<void> _persist() async {
+    // **先等首帧加载**（P0 竞态闸）：否则开机引导期的写入会把出厂值盖回磁盘。
+    await _loadedFuture;
     // 防抖合并写：窗口内每次 setter 只刷新计时器，最终落一次最新 state。
     // 签名保持 async Future：107 个调用点的 `await _persist()` 语义不变
     // （内存 state 已生效，调用方无需感知磁盘时序）。
@@ -1012,6 +1240,13 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
     _persistTimer?.cancel();
     _persistTimer = Timer(_persistDebounceWindow, () => unawaited(_flushNow()));
   }
+
+  /// **仅供测试**：等防抖窗口里的写真正落盘。
+  /// 没有它，测试里"改完设置 → 重建 notifier 读回"必然读到旧文件（400ms 窗口
+  /// 还没到），于是断言对着空气跑；`dispose()` 也救不了——StateNotifier 先
+  /// mounted=false，兜底 flush 会被 `if (!mounted) return` 直接吃掉。
+  @visibleForTesting
+  Future<void> flushForTest() => _flushNow();
 
   /// 立即落盘（防抖到期 / 退后台兜底 / dispose 兜底 共用）。
   /// 并发去重：同一窗口内多次触发只有第一笔真正写盘。
