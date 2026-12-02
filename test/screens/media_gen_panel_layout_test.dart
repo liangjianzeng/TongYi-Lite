@@ -64,6 +64,16 @@ const _workflows = [
   ),
 ];
 
+/// 被停用的配方（默认标记仍占着，用来钉"停用 ≠ 取消默认，但星标不许亮"）。
+const _workflowOff = MediaWorkflow(
+  id: 'w_off',
+  name: '假后端出图',
+  backendId: 'b_comfy',
+  kind: MediaKind.image,
+  isDefault: true,
+  enabled: false,
+);
+
 Future<void> _pump(WidgetTester tester, {InferenceSettings? settings}) async {
   // 窄一点、高一点：贴近 rail 面板的真实宽度，也让底部「说明」条目进入布局。
   tester.view.physicalSize = const Size(1080, 2400);
@@ -171,5 +181,31 @@ void main() {
     expect(find.textContaining('还没有工作流'), findsOneWidget);
     expect(find.text('新增'), findsOneWidget,
         reason: '没有后端时工作流建不起来，第二颗按钮不该亮着让人点了没反应');
+  });
+
+  testWidgets('停用的配方：压暗 + 摘要写「已停用」+ 星标不亮，⋮ 里给"启用这条"', (tester) async {
+    // 只用那台启用的后端，否则 ACE-Step 的「已停用」会让下面第一条断言白过。
+    await _pump(tester,
+        settings: const InferenceSettings(
+            mediaBackends: [MediaBackend(
+              id: 'b_comfy',
+              name: 'ComfyUI',
+              kind: MediaBackendKind.comfyui,
+              baseUrl: 'http://192.0.2.11:8188',
+              capabilities: [MediaCapability.image],
+            )],
+            mediaWorkflows: [_workflowOff]));
+
+    expect(_texts(tester).any((s) => s.startsWith('已停用')), isTrue,
+        reason: '与后端同规矩：停用状态用文字说清楚，不许只靠颜色猜');
+    expect(find.byIcon(Icons.star), findsNothing,
+        reason: '星标的意思是"会被自动选中"，与停用互斥 —— 停用的默认配方不该亮星');
+    expect(find.byIcon(Icons.toggle_off_outlined), findsNothing,
+        reason: '开关收在 ⋮ 里，不占尾部宽度（尾部三个按钮就是地址折三行的元凶）');
+
+    await tester.tap(find.byIcon(Icons.more_vert).last);
+    await tester.pumpAndSettle();
+    expect(find.text('启用这条'), findsOneWidget);
+    expect(find.text('停用这条'), findsNothing);
   });
 }

@@ -2940,6 +2940,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// 该介质是否"真的能出"：要有已启用的后端**并且**有指向该后端的工作流。
   /// 为什么不用 `mediaEnabled` 一刀切：三个键同时点亮、点了却报"未配置工作流"，
   /// 比不出现按钮更糟。判断是纯同步读设置（不能在建 widget 时去探活后端）。
+  /// 输入框上「图/乐/视」三个口令键该不该出现：该介质得有**启用中的配方挂在启用中
+  /// 的后端**上。只看后端会把灰掉的配方也算就绪 —— 用户把最后一条配方停用了，
+  /// 键还在，点一下才被告知"跑不起来"，那是按钮在骗人。
   bool _mediaKindUsable(MediaKind kind) {
     final s = ref.watch(settingsProvider);
     if (!s.mediaEnabled) return false;
@@ -2947,8 +2950,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         .where((b) => b.enabled)
         .map((b) => b.id)
         .toSet();
-    return s.mediaWorkflows.any(
-        (w) => w.kind == kind && liveBackendIds.contains(w.backendId));
+    return s.mediaWorkflows.any((w) =>
+        w.kind == kind &&
+        w.enabled &&
+        liveBackendIds.contains(w.backendId));
   }
 
   /// 🎨 生图键（P2）：点按给输入框冠 `/图 ` 前缀（再点取消），发送即直连

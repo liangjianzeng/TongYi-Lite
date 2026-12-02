@@ -35,6 +35,7 @@ MediaWorkflow workflow(
   MediaKind kind,
   String backendId, {
   bool isDefault = false,
+  bool enabled = true,
   String name = '',
 }) =>
     MediaWorkflow(
@@ -43,6 +44,7 @@ MediaWorkflow workflow(
       backendId: backendId,
       kind: kind,
       isDefault: isDefault,
+      enabled: enabled,
     );
 
 MediaDispatcher dispatcherWith(MediaSettingsSnapshot snap) =>
@@ -343,6 +345,162 @@ void main() {
       expect(r.ok, isFalse);
       expect(r.error, contains('没有后端支持'));
       expect(r.error, contains('不支持'));
+    });
+  });
+
+  group('resolve：停用开关（后端与工作流同一条规矩）', () {
+    // 「今天别用这条」的正确姿势是**关掉**，不是删掉：节点图动辄十几万字符，删了
+    // 要重贴。停用必须同时做到两件事，缺一条功能就是残的：
+    //  ① 自动选型彻底看不见它（含"它是默认"的情况 —— 默认只在启用的池子里称第一）；
+    //  ② 显式点名它时报错要说"它被关了 + 去哪儿开回来"，绝不能说"找不到" ——
+    //    后者会把人逼着去找一条根本没删的配方，然后以为自己把配置弄丢了。
+    MediaWorkflow fillable(String id, String backendId,
+            {MediaKind kind = MediaKind.image,
+            bool isDefault = false,
+            bool enabled = true,
+            String? name}) =>
+        MediaWorkflow(
+          id: id,
+          name: name ?? '$id 真配方',
+          backendId: backendId,
+          kind: kind,
+          isDefault: isDefault,
+          enabled: enabled,
+          workflowJson: const {
+            '4': {'class_type': 'CLIPTextEncode', 'inputs': {'text': ''}},
+          },
+          argBindings: const {
+            'prompt': [
+              ['4', 'text']
+            ]
+          },
+        );
+
+    test('停用的默认空壳让位，启用的真配方顶上（停用即让位，配置留着）', () async {
+      final placeholder = workflow('seed_img', MediaKind.image, 'b1',
+          isDefault: true, enabled: false, name: '出图 · 默认');
+      final real = fillable('user_img', 'b1'); // 非默认，但能提交
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [backend('b1', capabilities: const [MediaCapability.image])],
+        workflows: [placeholder, real],
+      ));
+      final r = await d.resolve(kind: MediaKind.image);
+      expect(r.ok, isTrue);
+      expect(r.workflow?.id, 'user_img',
+          reason: '把那条出厂空壳停用掉，就该轮到真配方 —— 这正是用户要的灵活');
+    });
+
+    test('都启用时，该介质的 default 是最高优先级（哪怕排在后面）', () async {
+      final plain = fillable('plain', 'b1', name: '备选配方');
+      final star = fillable('star', 'b1', isDefault: true, name: '我的默认出图');
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [backend('b1', capabilities: const [MediaCapability.image])],
+        workflows: [plain, star], // 默认故意排后面，逼它靠 isDefault 而不是靠顺序赢
+      ));
+      final r = await d.resolve(kind: MediaKind.image);
+      expect(r.workflow?.id, 'star',
+          reason: '用户点"设为该介质的默认"要的就是这条先跑，顺序不许抢');
+    });
+
+    test('该介质配方全被停用 → 点名它们并给出开回路径', () async {
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [backend('b1', capabilities: const [MediaCapability.image])],
+        workflows: [
+          fillable('a', 'b1', name: '海报出图', enabled: false),
+          fillable('b', 'b1', name: '证件照', enabled: false),
+        ],
+      ));
+      final r = await d.resolve(kind: MediaKind.image);
+      expect(r.ok, isFalse);
+      expect(r.error, contains('都被停用了'));
+      expect(r.error, allOf(contains('海报出图'), contains('证件照')),
+          reason: '得说清是哪几条被关了，别让人去列表里逐条找');
+      expect(r.error, contains('启用这条'));
+    });
+
+    test('显式点名一条停用的配方 → 报"已被停用"，不许报"找不到"', () async {
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [backend('b1', capabilities: const [MediaCapability.image])],
+        workflows: [
+          fillable('off', 'b1', name: '我的海报', enabled: false),
+          fillable('on', 'b1', name: '能用的那条'),
+        ],
+      ));
+      final r = await d.resolve(kind: MediaKind.image, workflowId: '我的海报');
+      expect(r.ok, isFalse);
+      expect(r.error, contains('已被停用'));
+      expect(r.error, isNot(contains('找不到')),
+          reason: '配方还在面板里，报"找不到"等于说用户把配置弄丢了');
+      expect(r.error, contains('启用这条'));
+      expect(r.error, contains('能用的那条'), reason: '顺手给出可替代的启用项');
+    });
+
+    test('前缀截断命中停用的那条，同样报停用（两轮匹配对停用池同样生效）', () async {
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [backend('b1', capabilities: const [MediaCapability.image])],
+        workflows: [
+          fillable('off', 'b1', name: 'MiniMax H3 图生视频（需入参图做首帧）',
+              kind: MediaKind.video, enabled: false),
+        ],
+      ));
+      final r = await d.resolve(
+          kind: MediaKind.video, workflowId: 'MiniMax H3 图生视频');
+      expect(r.error, contains('已被停用'), reason: '模型截断回传的引用也要落到"停用"这条路径');
+    });
+
+    test('停用池里撞上多条仍报歧义，不许降级成"停用第一条像的"', () async {
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [backend('b1', capabilities: const [MediaCapability.image])],
+        workflows: [
+          fillable('off1', 'b1', name: 'MiniMax H3 短片（竖版）',
+              kind: MediaKind.video, enabled: false),
+          fillable('off2', 'b1', name: 'MiniMax H3 短片（横版）',
+              kind: MediaKind.video, enabled: false),
+        ],
+      ));
+      final r = await d.resolve(kind: MediaKind.video, workflowId: 'MiniMax H3 短片');
+      expect(r.error, contains('同时像'), reason: '歧义必须继续让用户二选一，不许猜');
+    });
+
+    test('停用的配方连它指向的悬空后端都不该冒出来（等于不存在）', () async {
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [backend('b1', capabilities: const [MediaCapability.image])],
+        workflows: [
+          workflow('ghost', MediaKind.image, '已删掉的后端',
+              isDefault: true, enabled: false, name: '悬空默认'),
+          fillable('live', 'b1', name: '正常配方'),
+        ],
+      ));
+      final r = await d.resolve(kind: MediaKind.image);
+      expect(r.ok, isTrue, reason: '停用的悬空条目不该把整条链路拖成报错');
+      expect(r.workflow?.id, 'live');
+    });
+
+    test('支持该介质的后端全被停用 → 说"都被停用"并指向 ⋮，不许混成"没有后端支持"', () async {
+      // 不挂配方来测这条：配方绑着那台停用后端时，**更具体的**"配方绑定的后端已被停用"
+      // 会先冒出来（那条另有用例钉着）。这里要验的是"没有可自动挑的后端"这一路的文案。
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [
+          backend('b1', enabled: false, capabilities: const [MediaCapability.image]),
+        ],
+      ));
+      final r = await d.resolve(kind: MediaKind.image);
+      expect(r.error, contains('都被停用了'), reason: '勾能力是对的，只是开关被关了 —— 报错得分开');
+      expect(r.error, isNot(contains('没有后端支持')),
+          reason: '说"没有后端支持"会让人去翻能力勾选，真正的原因是他把 ComfyUI 关了');
+      expect(r.error, contains('启用这台'));
+    });
+
+    test('显式点名停用的后端 → 报错指向 ⋮ 里的启用这台', () async {
+      final d = dispatcherWith(MediaSettingsSnapshot(
+        backends: [
+          backend('b1', enabled: false, capabilities: const [MediaCapability.image]),
+        ],
+        workflows: [fillable('a', 'b1', name: '海报出图')],
+      ));
+      final r = await d.resolve(kind: MediaKind.image, backendId: 'b1');
+      expect(r.error, contains('已被停用'));
+      expect(r.error, contains('启用这台'));
     });
   });
 

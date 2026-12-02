@@ -407,4 +407,57 @@ void main() {
       expect(inputsOf(r.graph!, '9')['fps'], <Object?>['11', 0]);
     });
   });
+
+  group('工作流的启用开关（停用＝不参与选型，配置一个字都不动）', () {
+    MediaWorkflow wf({bool? enabled}) => MediaWorkflow(
+          id: 'w1',
+          name: '海报出图',
+          backendId: 'b1',
+          kind: MediaKind.image,
+          enabled: enabled ?? true,
+          workflowJson: const {
+            '4': {'class_type': 'CLIPTextEncode', 'inputs': {'text': 'x'}}
+          },
+          argBindings: const {
+            'prompt': [
+              ['4', 'text']
+            ]
+          },
+          presets: const {'steps': 8},
+          outputNodeIds: const ['9'],
+        );
+
+    test('新建即启用；**缺 enabled 键的老配置也必须启用**', () {
+      expect(wf().enabled, isTrue);
+      // 本字段之前落盘的用户配置里没有这个键。判成停用 = 升级把那台机器上所有
+      // 配好的配方静默停掉，用户看到的是"我的配方集体消失"，比丢一个字段严重。
+      final legacy = MediaWorkflow.fromJson(const {
+        'id': 'w1',
+        'name': '海报出图',
+        'backendId': 'b1',
+        'kind': 'image',
+      });
+      expect(legacy.enabled, isTrue,
+          reason: '老配置缺键必须按启用解，绝不能默认停用');
+    });
+
+    test('toJson 必须带 enabled（缺这个键＝停用状态跨重启丢失，等于偷偷全量开回来）', () {
+      final off = wf(enabled: false);
+      expect(off.toJson().containsKey('enabled'), isTrue);
+      expect(MediaWorkflow.fromJson(off.toJson()).enabled, isFalse);
+      expect(MediaWorkflow.fromJson(wf().toJson()).enabled, isTrue);
+    });
+
+    test('copyWith 只翻开关：节点图、绑定、预设、产物节点全部原样留着', () {
+      final on = wf();
+      final off = on.copyWith(enabled: false);
+      expect(off.enabled, isFalse);
+      expect(off.workflowJson, on.workflowJson, reason: '停用不是删除，JSON 必须还在');
+      expect(off.argBindings, on.argBindings);
+      expect(off.presets, on.presets);
+      expect(off.outputNodeIds, on.outputNodeIds);
+      expect(off.isDefault, on.isDefault, reason: '停用不许顺手把默认标记抹掉（开回来还是默认）');
+      expect(off.id, on.id, reason: 'id 变了会断掉引用与装机记账');
+    });
+  });
 }

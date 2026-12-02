@@ -112,8 +112,14 @@ class MediaDispatcher {
   /// 风格完全不同的东西，比失败更难排查）：
   /// 1. 显式 `backendId`（模型/面板指定）；
   /// 2. `workflowId` 指向的工作流所属后端；
-  /// 3. 该介质的 default 工作流所属后端；
+  /// 3. 该介质的 **default 工作流**所属后端 —— 用户设为"该介质默认"的那条就是第一
+  ///    优先，别的配方（哪怕节点图更完备）都不许抢；
   /// 4. 该介质下第一个 enabled + 已配置 + 声明支持的后端，**ComfyUI 优先**（主接入）。
+  ///
+  /// **停用的东西一律不进自动选型**（后端 [MediaBackend.enabled] 与工作流
+  /// [MediaWorkflow.enabled] 同一条规矩）：用户关掉它，要的就是"别用它"。
+  /// 但**显式点名**一个被停用的对象时必须明说"它被关了"并给出开回去的路径，
+  /// 不能回一句"找不到" —— 后者会把人逼着去找一条根本没删的配方。
   Future<MediaResolution> resolve({
     required MediaKind kind,
     String? workflowId,
@@ -127,69 +133,51 @@ class MediaDispatcher {
           error: '还没有配置任何媒体后端（左栏「媒体后端」图标 → 新增后端）');
     }
 
+    // 该介质的全部配方 / 其中**启用**的那些：选型只在 usable 里做。
+    final ofKind = s.workflows.where((w) => w.kind == kind).toList();
+    final usable = ofKind.where((w) => w.enabled).toList();
+
     MediaWorkflow? wf;
     if (workflowId != null && workflowId.isNotEmpty) {
-      for (final w in s.workflows) {
-        if (w.kind != kind) continue;
-        if (_sameRef(w.id, workflowId) || _sameRef(w.name, workflowId)) {
-          wf = w;
-          break; // 先命中先赢：同介质重名本就是配置问题，不猜
-        }
-      }
-      // 精确匹配没中，再走一轮"空白与括号不敏感"的归一化匹配（只接受唯一命中）。
-      // 真机 K90（2026-12-01）实锤：模型照着工具 description 里的名字回传，却把
-      // 「MiniMax H3 图生视频（需入参图做首帧）」截断成了「MiniMax H3 图生视频」——
-      // 名字越写越像说明书（§22.4 就是靠命名引导选型），模型回传时少个括号/空格的
-      // 概率就越高。归一化只放宽"排版"，不放宽"内容"：
-      //  · 去掉所有空白与 () （） 【】 ［］ ，、 ·
-      //  · 命中 0 个 ⇒ 报"找不到"；命中 ≥2 个 ⇒ 报"歧义"，**都不猜**。
-      //    （回传「MiniMax H3 短片」会同时撞上短片与图生视频两条，必须让它二选一）
+      final hit = _matchWorkflowRef(usable, workflowId, label);
+      if (hit.error != null) return MediaResolution(error: hit.error);
+      wf = hit.wf;
       if (wf == null) {
-        final norm = _refNorm(workflowId);
-        final hits = <MediaWorkflow>[];
-        if (norm.length >= _minFuzzyRef) {
-          for (final w in s.workflows) {
-            if (w.kind != kind) continue;
-            final wn = _refNorm(w.name), wi = _refNorm(w.id);
-            // 等值（排版差异）永远算；此外接受**前缀式截断**：真机 K90 上模型把
-            // 「MiniMax H3 图生视频（需入参图做首帧）」回传成「MiniMax H3 图生视频」，
-            // 丢掉的是整段括号补充语 —— 那是内容差异，归一化救不了，只有前缀能救。
-            // 代价是可能撞上多条（如「MiniMax H3 短片」两条都不像、也两条都像），
-            // 所以下面 hits.length>1 一律报歧义，且太短的输入直接不给进这一轮。
-            if (wn == norm || wi == norm ||
-                wn.startsWith(norm) || wi.startsWith(norm)) {
-              hits.add(w);
-            }
-          }
+        // 没中 → 先看是不是"其实命中了，只是那条被停用了"。这条报错比"找不到"
+        // 可执行得多：配方还在列表里，用户要的只是把它开回来。
+        final off = _matchWorkflowRef(
+            ofKind.where((w) => !w.enabled).toList(), workflowId, label);
+        if (off.wf != null) {
+          final alternatives = usable.map((w) => '「${w.name}」').join('、');
+          return MediaResolution(
+              error: '工作流「${off.wf!.name}」已被停用'
+                  '（左栏「媒体后端」→ 工作流 → 该条右侧 ⋮ → 启用这条）'
+                  '${alternatives.isEmpty ? '' : '，或改用：$alternatives'}');
         }
-        if (hits.length == 1) {
-          wf = hits.single;
-        } else if (hits.length > 1) {
-          return MediaResolution(error: '工作流「$workflowId」在 $label 类里同时像 '
-              '${hits.map((w) => '「${w.name}」').join('、')}，不敢替我挑。'
-              '请从这些**完整名字**里原样抄一个回来重试：'
-              '${hits.map((w) => w.name).join('、')}');
-        }
-      }
-      if (wf == null) {
-        final names = s.workflows
-            .where((w) => w.kind == kind)
-            .map((w) => w.name)
-            .join('、');
+        // 歧义（同时像好几条停用的）照原样报歧义，别降级成"找不到"。
+        if (off.error != null) return MediaResolution(error: off.error);
+        final names = usable.map((w) => w.name).join('、');
         return MediaResolution(
             error: '找不到工作流「$workflowId」（$label 类可用：'
             '${names.isEmpty ? '无，去媒体后端面板新建' : names}）。'
             '注意要**原样照抄**上面引号里的完整名字，别自己截断或改写。');
       }
     } else {
-      // 自动选配方：**能提交的优先于空壳**。
+      if (usable.isEmpty && ofKind.isNotEmpty) {
+        return MediaResolution(
+            error: '$label的 ${ofKind.length} 条工作流都被停用了'
+                '（${ofKind.map((w) => '「${w.name}」').join('、')}）：'
+                '左栏「媒体后端」→ 工作流 → 该条右侧 ⋮ → 启用这条');
+      }
+      // 自动选配方：**该介质的 default 排最前**（用户手工设的默认就是他要的那条），
+      // 同档内**能提交的优先于空壳**。
       // 出厂播种的"出图/配乐/短片·默认"是**没有节点图的占位**（我们刻意不随包发
       // 模板 —— 没有一份能通用到别人机器上的图），它们同样标着 isDefault。若按
       // 列表顺序"第一条默认先赢"，用户好不容易贴好 JSON 的真配方会被空壳抢掉，
       // 表现为"配了半天还是提示没有节点图"。同档内保持原顺序（先到先得）。
-      final same = s.workflows.where((w) => w.kind == kind).toList();
-      final defaults = same.where((w) => w.isDefault).toList();
-      final pool = defaults.isNotEmpty ? defaults : same;
+      // 现在还有第二条出路：那条空壳默认可以被**停用**，停用的不进池子，真配方自然顶上。
+      final defaults = usable.where((w) => w.isDefault).toList();
+      final pool = defaults.isNotEmpty ? defaults : usable;
 
       // **专精后端优先**（用户定的架构：图+视频=ComfyUI，音乐=ACE-Step）。
       // 为什么必须显式表达这件事：配方自己不带物种，物种在它挂的后端上。用户把
@@ -234,7 +222,9 @@ class MediaDispatcher {
                 '${names.isEmpty ? '无' : names}；左栏「媒体后端」面板核对名称）');
       }
       if (!backend.enabled) {
-        return MediaResolution(error: '后端「${backend.name}」已被停用（面板里打开开关）');
+        return MediaResolution(
+            error: '后端「${backend.name}」已被停用'
+                '（左栏「媒体后端」→ 该后端右侧 ⋮ → 启用这台）');
       }
       if (!backend.supports(kind)) {
         return MediaResolution(
@@ -256,7 +246,7 @@ class MediaDispatcher {
           if (!pinned.enabled) {
             return MediaResolution(
                 error: '工作流「${wf.name}」绑定的后端「${pinned.name}」已被停用'
-                    '（媒体后端面板 → 该后端 → 打开开关，或把该工作流的'
+                    '（媒体后端面板 → 该后端右侧 ⋮ → 启用这台，或把该工作流的'
                     '「使用后端」改成别台）');
           }
           if (!pinned.supports(kind)) {
@@ -276,6 +266,18 @@ class MediaDispatcher {
         candidates.sort((a, b) => _kindRank(a.kind) - _kindRank(b.kind));
       }
       if (candidates.isEmpty) {
+        // "支持该介质的后端全被停用" 与 "根本没勾能力" 是两件事，得分开报：
+        // 前者只需把开关打开，后者得去勾能力或新建后端。混成一句"没有后端支持"
+        // 会让人去翻能力勾选，而真正的原因是他昨天把那台 ComfyUI 关了。
+        final off = s.backends
+            .where((b) => !b.enabled && b.supports(kind))
+            .map((b) => '「${b.name}」')
+            .join('、');
+        if (off.isNotEmpty) {
+          return MediaResolution(
+              error: '支持$label的后端都被停用了（$off）：左栏「媒体后端」→'
+                  ' 该后端右侧 ⋮ → 启用这台');
+        }
         final declared = s.backends
             .where((b) => b.enabled)
             .map((b) => '${b.name}(${b.supports(kind) ? '支持' : '不支持'})')
@@ -309,6 +311,45 @@ class MediaDispatcher {
     final x = a.trim(), y = b.trim();
     if (x.isEmpty || y.isEmpty) return false;
     return x == y || x.toLowerCase() == y.toLowerCase();
+  }
+
+  /// 在 [pool]（**调用方已按介质与启用状态筛过**）里按 id 或名字找一条工作流。
+  ///
+  /// 返回 `(wf, error)`：命中唯一 ⇒ wf 非空；命中多条歧义 ⇒ error 非空；
+  /// 一条没中 ⇒ 两者都空，由调用方决定是报"找不到"还是报"那条被停用了"。
+  /// 从 resolve 里抽出来只为一件事：显式指定的引用要在**启用的**与**停用的**两个
+  /// 池子里各跑一遍同一套规则，否则"被停用"会被误报成"找不到"。
+  static ({MediaWorkflow? wf, String? error}) _matchWorkflowRef(
+      List<MediaWorkflow> pool, String ref, String label) {
+    for (final w in pool) {
+      if (_sameRef(w.id, ref) || _sameRef(w.name, ref)) {
+        return (wf: w, error: null); // 先命中先赢：同介质重名本就是配置问题，不猜
+      }
+    }
+    final norm = _refNorm(ref);
+    if (norm.length < _minFuzzyRef) return (wf: null, error: null);
+    final hits = <MediaWorkflow>[];
+    for (final w in pool) {
+      final wn = _refNorm(w.name), wi = _refNorm(w.id);
+      // 等值（排版差异）永远算；此外接受**前缀式截断**（丢掉整段括号补充语属于
+      // 内容差异，归一化救不了，只有前缀能救）。代价是可能撞上多条，所以下面
+      // hits.length>1 一律报歧义，且太短的输入直接不给进这一轮。
+      if (wn == norm || wi == norm ||
+          wn.startsWith(norm) || wi.startsWith(norm)) {
+        hits.add(w);
+      }
+    }
+    if (hits.length == 1) return (wf: hits.single, error: null);
+    if (hits.length > 1) {
+      return (
+        wf: null,
+        error: '工作流「$ref」在 $label 类里同时像 '
+            '${hits.map((w) => '「${w.name}」').join('、')}，不敢替我挑。'
+            '请从这些**完整名字**里原样抄一个回来重试：'
+            '${hits.map((w) => w.name).join('、')}'
+      );
+    }
+    return (wf: null, error: null);
   }
 
   /// 前缀宽容的最小长度：短于这个数（如模型只回传「MiniMax」）就当没写，
