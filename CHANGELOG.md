@@ -8,6 +8,44 @@
 
 ## [Unreleased]
 
+### Added
+
+- **媒体生成智能体（图 / 音乐 / 视频）**：三层结构 —— 语义工具
+  `generate_image`/`generate_music`/`generate_video`（模型只见意图，不接触节点图）→
+  具名工作流 `argBindings`/`fallbackBindings`/`presets`（绑到 `节点id.输入名`，
+  **不做单位换算**）→ 后端 `comfyui`（节点图真提交 `/prompt`）/ `acestep`（X-THEATER）/
+  `unsloth`·`generic`（请求体预设型）。图与视频走 ComfyUI、音乐走 ACE-Step。
+  入口：聊天页左栏「媒体后端（图/乐/视频）」图标（「会话」下方，唯一入口，设置页无对应 Tab）；
+  斜杠命令 `/图`·`/图片`·`/image`、`/乐`·`/音乐`·`/music`、`/视`·`/视频`·`/video`
+  直连品类并支持 `--flag`（按 token 长度降序匹配，避免 `/图片` 被 `/图` 抢走首字；
+  光杆 `/图` 不劫持）。装机可用 `Download/TongYi-Lite/tongyilite_media_config.json`
+  预配（按内容摘要去重，同一份只应用一次）。
+- **视频像素预算**（`lib/models/video_budget.dart`）：单卡 16G 上等待时间基本由像素量
+  决定（5060 Ti 实测 768×512 ≈ 246 s、1216×832 ≈ 812 s），默认预算 ≈0.42MP，超预算
+  **只向下**吸附到档位、尺寸对齐 16 倍数、`width`/`height` **必须成对收**（只收一个会
+  把宽图压扁），且**改过必须告知**（原值/新值/原因/调整出口），预算内不多嘴；
+  哨兵 0 = 关闭（大显存机器）。真机验证：模型要 1216×832 → 实际写入 384×256 并如实回执。
+- **应用内视频播放**（`lib/widgets/video_preview.dart`）：卡片内联播放 + 全屏；
+  `initialize()` 可能永久挂起 ⇒ `kVideoInitBudget` 超时降级到系统播放器，重复挂载去重。
+- **装机带图把手 `sendOnStartImage`**：MIUI 相册在无障碍树里是空 `content-desc`、
+  输入法吃 Enter，"上传图问模型"此前只能肉眼点；预配校验路径存在后替用户附图，
+  走的仍是用户那条 `_sendMessage`（含视觉门禁与消息投影）。
+
+### Fixed
+
+- **「上传图片提示当前模型不支持视觉」**：端点实测支持视觉（vLLM 回包
+  `multimodal_tokens.image=988`），真因是 `visionCapable` 声明位默认 false 且用户无从
+  从此处纠正。三处修：① `apiModel` 合并原先**无条件覆盖** `incoming.visionCapable`
+  （`fromJson` 对缺失键取 false）⇒ 推一份没写该键的装机文件会**静默关掉用户勾过的
+  「支持视觉」**（`thinkingEffort`/`thinkingFamily` 同病），改 `containsKey` 才覆盖；
+  ② 只读警告改为就地 `SnackBarAction('开启视觉')`（与设置页同一份数据、同一写者）；
+  ③ 措辞如实化：「未声明「<名字>」支持视觉…（只是没勾开关，不代表模型不行）」。
+- **视频时长帧数换算错误**：`MiniMaxH3ImageToVideo.length` 官方 `min=5 step=17`，
+  5 秒应填 **124 帧**，原先教的 125 不在 17k+5 网格上、会被节点向上吸成 141
+  （实测播成 5.875 s）。现按官方网格给出 124 与「精确 5.0 s ⇒ `length=124` +
+  `CreateVideo.fps=24.8`」。**规矩**：任何"教模型怎么填数"的文案必须从 `/prompt`
+  校验回包或节点定义抄，不许自己推公式。
+
 ### Removed
 
 - **NPU 线（三 U 混合架构实验线）收线归档**：App 域 QNN/HTP `deviceCreate` 判死（SELinux 0x36b1，
