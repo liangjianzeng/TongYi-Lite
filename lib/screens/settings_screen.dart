@@ -109,7 +109,10 @@ import '../services/media_dispatcher.dart'
         mediaKindOfCapability,
         parseComfyuiWorkflow,
         detectComfyuiBindings,
-        validateComfyuiBindings;
+        validateComfyuiBindings,
+        // 面板重排（2026-12-02）在 media_gen.dart 里引用了它，却没补进这个 show 表：
+        // media_gen 是 part of 本文件，符号必须由宿主 import 供给，否则整棵设置树编译不过。
+        kComfyuiDefaultPortLabel;
 import '../services/acestep_gen_service.dart'
     show AceStepGenService, kAceStepDefaultPort;
 import '../services/comfyui_gen_service.dart' show ComfyuiGenService;

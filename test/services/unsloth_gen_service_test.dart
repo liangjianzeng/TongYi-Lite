@@ -218,6 +218,7 @@ MediaWorkflow _workflow(
   MediaKind kind, {
   Map<String, dynamic>? presets,
   String name = '默认档',
+  Map<String, List<List<String>>> argBindings = const {},
 }) =>
     MediaWorkflow(
       id: 'w_${mediaKindName(kind)}',
@@ -226,6 +227,7 @@ MediaWorkflow _workflow(
       kind: kind,
       isDefault: true,
       presets: presets ?? const {},
+      argBindings: argBindings,
     );
 
 /// 12+ 字节的假产物（够魔数嗅探）。
@@ -1282,6 +1284,57 @@ void main() {
         ),
         throwsA(_isMediaErr(MediaGenErrorKind.workflow, '输入图片不存在')),
       );
+    });
+ 
+    // 对称性守卫（2026-12-02）：ComfyUI 侧"工作流绑了 image 槽却没给图"是**抛错**的
+    // （旧行为只塞一句 warning 就照发，用户和模型都看不出来出的是纯文生图）。
+    // Unsloth 侧过去没这条 —— 绑了槽照样发 `image` 之外的字段，静默出一张新图。
+    test('绑了 image 槽的工作流缺入参图 → 抛错，绝不静默退化纯文生图', () async {
+      final ad = _FakeAdapter({
+        'POST /v1/images/generations': [_Reply.ok({'data': [{'b64_json': _b64(_pngBytes())}]})],
+      });
+      final wfEdit = _workflow(
+        MediaKind.image,
+        name: 'Qwen 图生图改图',
+        argBindings: const {
+          'prompt': [
+            ['0', 'prompt']
+          ],
+          'image': [
+            ['0', 'image']
+          ],
+        },
+      );
+      await expectLater(
+        _gen(_svc(ad), kind: MediaKind.image, backend: _backend(),
+            workflow: wfEdit, prompt: '把她改成笑'),
+        throwsA(_isMediaErr(MediaGenErrorKind.workflow, '需要入参图')),
+        reason: '用户说"改图"却拿回一张无关的新图，是最难自查的一类错',
+      );
+      expect(ad.calls, isEmpty, reason: '既然要抛错，就必须**一个请求都不发**');
+    });
+
+    test('同样的工作流给了图就正常发（守卫不误伤正向路径）', () async {
+      final img = File('${tmp.path}/in.png')..writeAsBytesSync(_pngBytes());
+      final ad = _FakeAdapter({
+        'POST /v1/images/generations': [_Reply.ok({'data': [{'b64_json': _b64(_pngBytes())}]})],
+      });
+      final wfEdit = _workflow(
+        MediaKind.image,
+        argBindings: const {
+          'image': [
+            ['0', 'image']
+          ],
+        },
+      );
+      final r = await _svc(ad).generate(
+        backend: _backend(),
+        workflow: wfEdit,
+        kind: MediaKind.image,
+        args: MediaGenArgs(prompt: 'x', inputImagePaths: [img.path]),
+      );
+      expect(r.paths, hasLength(1));
+      expect(ad.last('POST', '/v1/images/generations').body['image'], _b64(_pngBytes()));
     });
   });
 
