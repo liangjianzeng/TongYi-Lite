@@ -310,7 +310,18 @@ class MediaWorkflow {
   final MediaKind kind;
 
   /// 同 (kind) 只允许一条 default；解析层负责去重（保留首条）。
+  ///
+  /// **默认配方 = 该介质选型的第一优先**（调度器只在 enabled 的池子里认它，
+  /// 见 media_dispatcher.resolve 的优先级注释）。
   final bool isDefault;
+
+  /// 停用开关，**默认开**。
+  ///
+  /// 关掉 = 这条配方不参与选型，但**配置一个字都不动**：节点图、参数绑定、预设
+  /// 全留着。用户"今天别再用那个假后端"不需要删配方、更不需要重贴 10 万字符的
+  /// JSON —— 这正是它比"删除"灵活的地方，也是后端那边早就有 [MediaBackend.enabled]
+  /// 之后工作流必须补齐的对称件（只有后端能关时，想绕开一条烂配方只能删或改绑）。
+  final bool enabled;
 
   /// ComfyUI：`{"6":{"class_type":"CLIPTextEncode","inputs":{"text":"..."}}}`。
   /// Unsloth/generic：null（或一份可提交的默认请求体，走 [presets]）。
@@ -338,6 +349,7 @@ class MediaWorkflow {
     required this.backendId,
     required this.kind,
     this.isDefault = false,
+    this.enabled = true,
     this.workflowJson,
     this.argBindings = const {},
     this.presets = const {},
@@ -360,6 +372,7 @@ class MediaWorkflow {
     String? backendId,
     MediaKind? kind,
     bool? isDefault,
+    bool? enabled,
     Map<String, dynamic>? workflowJson,
     Map<String, List<List<String>>>? argBindings,
     Map<String, dynamic>? presets,
@@ -373,6 +386,7 @@ class MediaWorkflow {
         backendId: backendId ?? this.backendId,
         kind: kind ?? this.kind,
         isDefault: isDefault ?? this.isDefault,
+        enabled: enabled ?? this.enabled,
         workflowJson:
             clearWorkflowJson ? null : (workflowJson ?? this.workflowJson),
         argBindings: argBindings ?? this.argBindings,
@@ -387,6 +401,7 @@ class MediaWorkflow {
         'backendId': backendId,
         'kind': kind.name,
         'isDefault': isDefault,
+        'enabled': enabled,
         'workflowJson': workflowJson,
         'argBindings': {
           for (final e in argBindings.entries)
@@ -404,6 +419,9 @@ class MediaWorkflow {
       backendId: json['backendId'] as String? ?? '',
       kind: mediaKindFromName(json['kind'] as String?) ?? MediaKind.image,
       isDefault: json['isDefault'] as bool? ?? false,
+      // 缺键 = 启用：老配置（本字段之前落盘的）一律保持"照旧能用"，
+      // 绝不能因为升级把用户配好的配方静默停掉（那就等于凭空删了配方）。
+      enabled: json['enabled'] as bool? ?? true,
       workflowJson: json['workflowJson'] is Map
           ? Map<String, dynamic>.from(json['workflowJson'] as Map)
           : null,

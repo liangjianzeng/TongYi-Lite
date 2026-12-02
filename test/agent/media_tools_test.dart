@@ -81,12 +81,13 @@ MediaBackend _backend() => const MediaBackend(
       ],
     );
 
-MediaWorkflow _wf(MediaKind kind) => MediaWorkflow(
+MediaWorkflow _wf(MediaKind kind, {bool enabled = true}) => MediaWorkflow(
       id: 'wf_${mediaKindName(kind)}_default',
       name: '默认${mediaKindLabel(kind)}',
       backendId: 'comfyui_default',
       kind: kind,
       isDefault: true,
+      enabled: enabled,
     );
 
 MediaGenResult _result(MediaKind kind,
@@ -173,6 +174,28 @@ void main() {
       final img = _tool(tools, 'generate_image').description;
       expect(img, contains('默认图片'));
       expect(img, isNot(contains('默认音乐')), reason: '只列同介质的配方');
+    });
+
+    test('被停用的配方不进 description（列出来就是怂恿模型去点一条注定报错的路）', () {
+      final tools = createMediaTools(
+        dispatcher: _FakeDispatcher(),
+        catalog: () => [
+          MediaWorkflow(
+            id: 'wf_off',
+            name: '今天不想用它',
+            backendId: 'comfyui_default',
+            kind: MediaKind.image,
+            isDefault: true,
+            enabled: false,
+          ),
+          _wf(MediaKind.image),
+        ],
+      );
+      final img = _tool(tools, 'generate_image').description;
+      expect(img, contains('默认图片'), reason: '启用的那条照旧要列出来');
+      expect(img, isNot(contains('今天不想用它')),
+          reason: '报错文案长在调度器里，模型照着"可选"点一条被停用的配方，'
+              '只会把一句中文错原样转告用户 —— 清单必须只报启用的');
     });
   });
 

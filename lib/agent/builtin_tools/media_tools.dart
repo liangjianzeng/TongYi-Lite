@@ -166,8 +166,10 @@ ToolDefinition _mediaTool({
         '把路径告诉用户，并把 seed 复述一遍（用户可能要复现）。');
   if (catalog != null) {
     try {
+      // 只列**启用**的配方：把被用户停用的那条写进"可选工作流"，等于怂恿模型去点
+      // 一条注定报错的路径（报错还长在调度器里，模型只会照抄一句中文给用户）。
       final names = catalog()
-          .where((w) => w.kind == kind)
+          .where((w) => w.kind == kind && w.enabled)
           .map((w) => '${w.name}${w.isDefault ? '(默认)' : ''}')
           .join('、');
       if (names.isNotEmpty) {

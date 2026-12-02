@@ -49,7 +49,13 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
   AppLifecycleListener? _lifecycle;
 
   SettingsNotifier(this._service) : super(const InferenceSettings()) {
-    _load();
+    // 只触发**一次**加载：这里访问 `late final _loadedFuture` 就是启动它，之后的
+    // mutator 与 [ensureLoaded] 等到的是同一个 future。
+    // 以前这行写的是 `_load()`，于是构造一次、`_loadedFuture` 再触发一次 —— 两份
+    // 加载并赛跑，谁的 `await` 后落地谁盖 state。后果有两层：① 测试里"先写后读"
+    // 会被后完成的那次 load 抹回出厂值（媒体面板的 widget 测试就是这么变成空列表的）；
+    // ② 加载里带一次 `migrateSshSecrets` 的**写副作用**，双跑等于并发搬密钥。
+    unawaited(_loadedFuture);
     _attachLifecycleFlush();
   }
 
@@ -375,8 +381,13 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
       list.add(workflow);
     }
     if (workflow.isDefault) {
+      // 清掉同介质的旧默认。`i` 是"同 id 那条"的下标，新增时为 -1、条目其实落在
+      // 列表末尾 —— 以前直接用 `j != i` 判定，`i == -1` 时条件对**自己**也成立，
+      // 于是"新建一条勾了'设为默认'的配方"会被自己把自己 demote 掉（装机预配带
+      // default 的配方同样中招），表现为"存完它并不是默认、跑的还是旧那条"。
+      final self = i >= 0 ? i : list.length - 1;
       for (var j = 0; j < list.length; j++) {
-        if (j != i &&
+        if (j != self &&
             list[j].kind == workflow.kind &&
             list[j].isDefault) {
           list[j] = list[j].copyWith(isDefault: false);
@@ -397,6 +408,10 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
   }
 
   /// 把某工作流设为其介质的唯一默认。
+  ///
+  /// 顺手把它**启用**：点"设为该介质的默认"的人要的就是"以后就靠它跑"，
+  /// 一条同时被停用的默认配方是自相矛盾的状态（调度器只认启用的，它会谁的活都
+  /// 抢不到，用户看到的就是"设了默认怎么没反应"）。要停用请先在 ⋮ 里关，别设默认。
   Future<void> setDefaultMediaWorkflow(String id) async {
     await _loadedFuture;
     final target =
@@ -405,13 +420,28 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
     final list = <MediaWorkflow>[];
     for (final w in state.mediaWorkflows) {
       if (w.id == id) {
-        list.add(w.copyWith(isDefault: true));
+        list.add(w.copyWith(isDefault: true, enabled: true));
       } else if (w.kind == target.first.kind && w.isDefault) {
         list.add(w.copyWith(isDefault: false));
       } else {
         list.add(w);
       }
     }
+    state = state.copyWith(mediaWorkflows: list);
+    await _persist();
+  }
+
+  /// 单条工作流的启用/停用（**默认启用**，见 [MediaWorkflow.enabled]）。
+  ///
+  /// 与后端那条 `enabled` 对称：关掉 = 不参与选型与口令认领，配置原样留着。
+  /// 这是"临时绕开一条烂配方"的正确姿势，删除是错的（节点图 10 万字符，删了要重贴）。
+  Future<void> setMediaWorkflowEnabled(String id, bool enabled) async {
+    await _loadedFuture;
+    final list = List<MediaWorkflow>.of(state.mediaWorkflows);
+    final i = list.indexWhere((w) => w.id == id);
+    if (i < 0) return;
+    if (list[i].enabled == enabled) return; // 无变化不写盘（省一次 SharedPreferences）
+    list[i] = list[i].copyWith(enabled: enabled);
     state = state.copyWith(mediaWorkflows: list);
     await _persist();
   }

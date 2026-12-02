@@ -348,16 +348,22 @@ class MediaGenSettingsBody extends ConsumerWidget {
         ? (w.workflowJson == null ? 'API 端点' : '未绑参数')
         : '绑定 ${w.argBindings.length} 参数';
     final meta = <String>[
+      if (!w.enabled) '已停用',
       backend?.name ?? '后端已删',
       bound,
       if (w.presets.isNotEmpty) '预设 ${w.presets.length}',
       if (w.outputNodeIds.isNotEmpty) '产物 ${w.outputNodeIds.join(',')}',
     ].join('  ·  ');
-    final warn = backend == null
-        ? '所指后端已删除，进编辑重新指定'
-        : (!backend.enabled
-            ? '后端已停用，这条跑不起来'
-            : (backend.effectiveBaseUrl.isEmpty ? '后端未填地址，这条跑不起来' : null));
+    // 停用条**不再报"跑不起来"**：那三句（后端已删/已停用/未填地址）是说给
+    // "本该能跑却跑不了"的配方的，一条被有意关掉的配方不需要红字催办，
+    // 摘要里的「已停用」已经说完了。图标转灰 + 整行压暗足以表达状态。
+    final warn = w.enabled
+        ? (backend == null
+            ? '所指后端已删除，进编辑重新指定'
+            : (!backend.enabled
+                ? '后端已停用，这条跑不起来'
+                : (backend.effectiveBaseUrl.isEmpty ? '后端未填地址，这条跑不起来' : null)))
+        : null;
 
     return _ItemRow(
       icon: switch (w.kind) {
@@ -365,10 +371,16 @@ class MediaGenSettingsBody extends ConsumerWidget {
         MediaKind.music => Icons.music_note_outlined,
         MediaKind.video => Icons.videocam_outlined,
       },
-      iconColor: warn == null
-          ? Theme.of(context).colorScheme.primary
-          : Colors.orange.shade700,
-      starred: w.isDefault,
+      iconColor: !w.enabled
+          ? Colors.grey.shade400
+          : (warn == null
+              ? Theme.of(context).colorScheme.primary
+              : Colors.orange.shade700),
+      dim: !w.enabled,
+      // 星标 = "这条会被自动选中"，与停用互斥；关掉的配方即便仍占着 isDefault
+      // 也不该亮星（provider 里"设为默认"会顺带启用，所以这个组合只在手工停用
+      // 一条默认配方时出现）。
+      starred: w.isDefault && w.enabled,
       title: w.name,
       meta: meta,
       warn: warn,
@@ -376,6 +388,12 @@ class MediaGenSettingsBody extends ConsumerWidget {
       trailing: _MoreMenu(
         tooltip: '${w.name} 的操作',
         items: [
+          _MenuAction(
+              'toggle',
+              w.enabled ? '停用这条' : '启用这条',
+              w.enabled
+                  ? Icons.toggle_off_outlined
+                  : Icons.toggle_on_outlined),
           if (!w.isDefault)
             _MenuAction('default', '设为该介质的默认', Icons.star_outline),
           _MenuAction('edit', '编辑', Icons.edit_outlined),
@@ -383,6 +401,10 @@ class MediaGenSettingsBody extends ConsumerWidget {
         ],
         onSelected: (v) async {
           switch (v) {
+            case 'toggle':
+              await ref
+                  .read(settingsProvider.notifier)
+                  .setMediaWorkflowEnabled(w.id, !w.enabled);
             case 'default':
               await ref
                   .read(settingsProvider.notifier)
@@ -1001,6 +1023,7 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
   late MediaKind _kind;
   late String _backendId;
   late bool _isDefault;
+  late bool _enabled;
   String _parseNote = '';
   Map<String, dynamic>? _graph;
   Map<String, List<List<String>>> _bindings = {};
@@ -1042,6 +1065,7 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
                 orElse: () => widget.backends.first)
             .id);
     _isDefault = e?.isDefault ?? false;
+    _enabled = e?.enabled ?? true; // 新建 = 默认启用（用户没理由为"建一条先用不上"的配方买单）
     _bindings = Map.of(e?.argBindings ?? const {});
     if (_json.text.isNotEmpty) _reparse(silent: true);
   }
@@ -1177,9 +1201,22 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 dense: true,
+                title: const Text('启用该工作流', style: TextStyle(fontSize: 13)),
+                value: _enabled,
+                onChanged: (v) => setState(() => _enabled = v),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
                 title: const Text('设为该介质的默认', style: TextStyle(fontSize: 13)),
                 value: _isDefault,
-                onChanged: (v) => setState(() => _isDefault = v),
+                // 设默认即"以后就靠它跑" ⇒ 顺带打开启用开关（调度器只认启用的默认，
+                // 一条关着的默认谁的活都抢不到，用户只会看到"设了默认没反应"）。
+                // 这里同步翻开关是为了**别骗眼睛**：让两个开关显示成保存后的真状态。
+                onChanged: (v) => setState(() {
+                  _isDefault = v;
+                  if (v) _enabled = true;
+                }),
               ),
               if (comfyui) ...[
                 TextField(
@@ -1283,6 +1320,11 @@ class _WorkflowDialogState extends ConsumerState<_WorkflowDialog> {
               backendId: _backendId,
               kind: _kind,
               isDefault: _isDefault,
+              // 不拿 isDefault 反推 enabled，也不拿 enabled 反抹 isDefault：
+              // "停用那条占位默认、让真配方顶上，回头再开回来还是默认"是这功能最值钱的
+              // 用法（出厂播种的 出图/配乐/短片·默认 就是空壳，正该被这样按下去）。
+              // 调度器只看启用的池子，所以"默认但停用"是安全的临让位，不是矛盾态。
+              enabled: _enabled,
               workflowJson: comfyui ? _graph : null,
               argBindings: _bindings,
               presets: _parsePresets(),
