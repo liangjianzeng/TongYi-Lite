@@ -1299,17 +1299,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         SlotOutlet(slotId: 'app.rail', registry: registry),
       ],
       bottomChildren: [
-        // 设置页入口。**此前全 App 只有一处能进设置页**：模型加载失败弹窗里的
-        // 「前往设置」——正常使用不触发那个弹窗，等于用户没有设置页可进，
-        // 而产品要求恰恰是"设置上可以主动配置后端/模型"（2026-12-01 补）。
-        RailIconButton(
-          item: RailItem(
-              panelKey: 'settings',
-              icon: Icons.settings_outlined,
-              tooltip: '设置',
-              onTap: () => Navigator.push(context,
-                  MaterialPageRoute(builder: (_) => const SettingsScreen()))),
-        ),
+        // 设置页入口原在栏底（齿轮图标，2026-12-01 补），2026-12-02 用户判为
+        // "老 UI" 撤下 —— 入口搬进「更多 → 更多入口」，**不许两处都没有**：
+        // 全 App 另一个设置页入口是"模型加载失败弹窗"里的「前往设置」，
+        // 正常使用永远碰不到，删光等于把设置页变成孤岛。
         RailIconButton(
           item: RailItem(
               panelKey: 'more',
@@ -1820,6 +1813,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             _railSection('语音'),
             const VoiceSettingsBody(),
             _railSection('更多入口'),
+            // 设置页入口（2026-12-02 从栏底齿轮搬来，见 bottomChildren 处注释）。
+            // 这是正常使用路径下全 App **唯一**的设置页入口，删它 = 设置页孤岛。
+            _railRow(
+                icon: Icons.settings_outlined,
+                title: '设置',
+                subtitle: '模型 · 后端 · API 密钥 · 语音',
+                onTap: () => Navigator.push(context,
+                    MaterialPageRoute(builder: (_) => const SettingsScreen()))),
             _railRow(
                 icon: Icons.info_outline,
                 title: '关于',
@@ -2613,13 +2614,27 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                   // SizedBox(width: 2)，其余零间距贴死，看起来就是"间距不一"。
                   _buildContextUsageRing(),
                   PluginInputIcon.gap,
-                  _buildQuickActions(),
-                  _buildImageKey(),
-                  PluginInputIcon.gap,
-                  _buildMusicKey(),
-                  PluginInputIcon.gap,
-                  _buildVideoKey(),
-                  const Spacer(),
+                  // 中段是这一排里**唯一变长**的部分：快捷带 0–6 个图标由用户在
+                  // 「更多 → 快捷设置」里开关，最坏 6+3 个键。以前整排裸 Row，
+                  // 用户开多一个图标就整体溢出、发送键被顶出屏外（2026-12-02 报）。
+                  // 现在：可变中段横向滚动，左端（+/环）与右端（麦/发送）钉死 ——
+                  // **键位再多，发送永远在右下角**，溢出去的只是可滚出来的图标。
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildQuickActions(),
+                          _buildImageKey(),
+                          PluginInputIcon.gap,
+                          _buildMusicKey(),
+                          PluginInputIcon.gap,
+                          _buildVideoKey(),
+                        ],
+                      ),
+                    ),
+                  ),
                   if (!isGenerating) ...[_buildMicKey(), PluginInputIcon.gap],
                   _buildSendKey(isGenerating),
                 ],
@@ -2795,7 +2810,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         };
     return Row(mainAxisSize: MainAxisSize.min, children: [
       for (final (id, icon, label) in _quickActionCatalog)
-        if (enabled.contains(id))
+        if (enabled.contains(id)) ...[
           IconButton(
             // 紧凑是刻意的（默认 40/48 太占一行，2026-10-25 定案），但**紧凑不等于
             // 各抄一套**：这里曾是 VisualDensity(-4,-2) + 30dp + iconSize 19，与同排
@@ -2828,6 +2843,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               _openRail(id);
             },
           ),
+          // 带内键与键之间也要有统一间距：以前这些 IconButton 肩并肩零间距，
+          // 同排的图/乐/视键之间却有 gap —— 一开快捷带就"间隔不一"（同源于
+          // 2026-12-02 用户报的那排问题，两处一起治）。
+          PluginInputIcon.gap,
+        ],
     ]);
   }
 
