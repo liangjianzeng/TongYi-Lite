@@ -520,6 +520,10 @@ struct InferenceEngine {
     // 自渲染空 think 块），chatml 回退路不注入开启器 → 偏离训练分布 → 乱码
     // （真机 fuxi 2026-11-09 实锤，与 ling-garble 同症）。
     bool is_nanbeige_model = false;
+    // [minicpm5-garble 2026-12-04] 同症同修族第四例：MiniCPM5-15B-A2.5B 内嵌
+    // jinja（含 thinking 控制）必须走 jinja 路；chatml 裸渲染偏离训练分布
+    // （真机 K40 实锤：首 token 后空 piece/碎片乱码早停；host CLI --jinja 干净）。
+    bool is_minicpm5_model = false;
     int  n_draft_max = 1;   // how many tokens the MTP head drafts per step (upper bound).
                             // 2026-11-08 定案 2→1（机主裁决，不再真机 AB）：手机端
                             // GPU 解码 compute-bound（740 ornith 308ms/tok vs ~70ms
@@ -677,15 +681,23 @@ struct InferenceEngine {
                                   // 未测），保守同待遇——只保留 LOOKAHEAD_PREFETCH。
                                   || strstr(moe_manifest, "ptq1_0") != nullptr
                                   || strstr(moe_manifest, "PTQ1_0") != nullptr;
+            // [minicpm5-garble 2026-12-05 K40 二分定罪] DECODE_WINDOW=8 在
+            // minicpm5_moe 上单独开 → 空回答（0 tok），与 lookahead/prefetch
+            // 叠加 → 碎片乱码；同 S12 q3_K 窗口错槽判例。该架构关窗口走纯
+            // lookahead 配方（S13）；LOOKAHEAD_PREFETCH=8 保留（二分：LL=8 与
+            // LL=8+PR=6 两种组合均干净）。
+            const bool minicpm5_experts = strstr(moe_manifest, "minicpm5") != nullptr;
             if (!getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH")) {
                 setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH", "8", 1);
-                if (q3k_experts) {
-                    // DECODE_WINDOW 的窗口打包在 q3_K 上错槽（S12 定罪）——禁用；
-                    // PREFETCH_READ 是 lookahead 的读深参数，随 DECODE_WINDOW 一起
-                    // 回退默认（S13 配方=纯 lookahead，已验净）。
-                    LOGI("split-MoE decode prefetch: q3_K experts -> DECODE_WINDOW "
-                         "disabled (window packing miserves q3_K slots, S12 verdict); "
-                         "LOOKAHEAD_PREFETCH=8 kept");
+                if (q3k_experts || minicpm5_experts) {
+                    // DECODE_WINDOW 的窗口打包在 q3_K 上错槽（S12 定罪）/ minicpm5
+                    // 真机二分定罪（2026-12-05 K40）——禁用；PREFETCH_READ 是
+                    // lookahead 的读深参数，随 DECODE_WINDOW 一起回退默认
+                    // （S13 配方=纯 lookahead，已验净）。
+                    LOGI("split-MoE decode prefetch: %s experts -> DECODE_WINDOW "
+                         "disabled (window packing miserves slots; S12 q3_K / "
+                         "minicpm5 K40 bisect 2026-12-05); LOOKAHEAD_PREFETCH=8 kept",
+                         minicpm5_experts && !q3k_experts ? "minicpm5" : "q3_K");
                 } else {
                     setenv("LLAMA_MOE_DECODE_WINDOW", "8", 1);
                     setenv("LLAMA_MOE_PREFETCH_READ", "6", 1);
@@ -982,6 +994,9 @@ struct InferenceEngine {
             // 必须走 jinja 路（见成员声明处注释）。
             is_nanbeige_model = arch_len > 0 &&
                 std::strcmp(arch_buf, "nanbeige") == 0;
+            // [minicpm5-garble 2026-12-04] 判据族同族第四例，见成员声明注释。
+            is_minicpm5_model = arch_len > 0 &&
+                std::strcmp(arch_buf, "minicpm5_moe") == 0;
             // 2026-10-30 真机判卷（740/830 双机，ledger dllm-CLOVER-APP-D/E）：
             // draft-self + 熵接受在 Clover-35B 上 100% 假接受（高熵行阈值
             // min(ratio, delta*e^-H)→0，草稿不与目标 argmax 对表，mask 块
@@ -2371,7 +2386,8 @@ struct InferenceEngine {
                 // [nanbeige-garble 2026-11-09] nanbeige4.x 与 ling 同症同修：
                 // 内嵌模板（ChatML 外壳 + think 开启器 + 工具协议）必须由
                 // jinja 求值，chatml 裸渲染 → 乱码（真机 fuxi 实锤）。
-                if ((is_clover_model || emb_is_bailing || is_nanbeige_model) && emb_tmpl_gate) {
+                if ((is_clover_model || emb_is_bailing || is_nanbeige_model ||
+                     is_minicpm5_model) && emb_tmpl_gate) {
                     common_chat_templates_inputs cinputs;
                     for (const auto & m : chat_vec) {
                         common_chat_msg msg;
@@ -2406,6 +2422,20 @@ struct InferenceEngine {
                 if (!jinja_rendered) {
                     formatted_prompt =
                         apply_chat_template_grown(chat_vec, true, "gen");
+                }
+
+                // [minicpm5-garble 2026-12-04 探针] 打印渲染后 prompt 全文（截 512），
+                // 供 host llama-cli -p 逐字节复现，隔离「模板渲染」与「设备侧
+                // 计算/专家流式」两类根因；只读日志，不影响推理。
+                {
+                    std::string probe = formatted_prompt;
+                    if (probe.size() > 512) probe = probe.substr(0, 512);
+                    for (auto & ch : probe) {
+                        if (ch == '\n') ch = '|';
+                        if (ch == '\r') ch = '~';
+                    }
+                    LOGI("[tmpl-probe] rendered(%zu chars): [%s]",
+                         formatted_prompt.size(), probe.c_str());
                 }
 
                 // Bailing V3（Ling 3.x）：生成提示以 "<think>" 结尾（模板
