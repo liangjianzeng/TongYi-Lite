@@ -2521,6 +2521,25 @@ struct llama_model_lfm2moe : public llama_model_base {
 };
 
 
+// MiniCPM5-15B-A2.5B (minicpm5_moe): sparse MoE text model — 28 blocks (1 dense
+// lead), 160 routed experts top-16 + 1 shared expert per layer, sigmoid attention
+// gate (wqkv_gate), biased router (ffn_exp_probs_b), expert_weights_norm/scale.
+// Routed experts go through the split-MoE slot runtime when a moe_experts_path
+// is configured (in-place full-gguf preadv or packed bins), same as lfm2moe /
+// qwen35moe / clover-moe.
+struct llama_model_minicpm5_moe : public llama_model_base {
+    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llama_model & model, const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+
 struct llama_model_lfm3 : public llama_model_base {
     llama_model_lfm3(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
