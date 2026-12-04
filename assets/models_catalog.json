@@ -804,6 +804,144 @@
       }
     },
     {
+      "id": "minicpm5-15b-a2.5b-iq3_xxs",
+      "familyId": "minicpm5-15b-a2.5b",
+      "familyName": "MiniCPM5 15B-A2.5B",
+      "quantLabel": "IQ3_XXS",
+      "quantRank": 0,
+      "name": "MiniCPM5 15B-A2.5B (IQ3_XXS 热专家 MoE)",
+      "type": "text",
+      "mirrors": [
+        {
+          "url": "https://modelscope.cn/models/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/master/MiniCPM5-15B-A2.5B-IQ3_XXS.gguf",
+          "source": "modelscope"
+        },
+        {
+          "url": "https://hf-mirror.com/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-IQ3_XXS.gguf",
+          "source": "hf-mirror"
+        },
+        {
+          "url": "https://huggingface.co/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-IQ3_XXS.gguf",
+          "source": "huggingface"
+        }
+      ],
+      "sizeGB": 6.85,
+      "sizeMBDisplay": "6.85 GB",
+      "recommended": true,
+      "minRamMB": 5120,
+      "sha256Hash": "d1c85b62a84e34333f595562514a25910b4e4a13d63f6c21bf483ea2e2c7515a",
+      "tags": [
+        "推荐",
+        "MoE 高效",
+        "热专家",
+        "需开启智能MoE加载",
+        "K40已验收·I/O bound慢"
+      ],
+      "splitMoe": {
+        "inplaceFullGguf": true,
+        "slotBytesAllLayersMB": 32.95,
+        "expertsBytesMB": 5271.2
+      },
+      "agentCapabilities": {
+        "nativeToolCall": false,
+        "maxContextTokens": 524288,
+        "recommendedNctx": 16384,
+        "mtpSupported": false
+      }
+    },
+    {
+      "id": "minicpm5-15b-a2.5b-iq4_xs",
+      "familyId": "minicpm5-15b-a2.5b",
+      "familyName": "MiniCPM5 15B-A2.5B",
+      "quantLabel": "IQ4_XS",
+      "quantRank": 1,
+      "name": "MiniCPM5 15B-A2.5B (IQ4_XS 热专家 MoE)",
+      "type": "text",
+      "mirrors": [
+        {
+          "url": "https://modelscope.cn/models/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/master/MiniCPM5-15B-A2.5B-IQ4_XS.gguf",
+          "source": "modelscope"
+        },
+        {
+          "url": "https://hf-mirror.com/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-IQ4_XS.gguf",
+          "source": "hf-mirror"
+        },
+        {
+          "url": "https://huggingface.co/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-IQ4_XS.gguf",
+          "source": "huggingface"
+        }
+      ],
+      "sizeGB": 8.63,
+      "sizeMBDisplay": "8.63 GB",
+      "recommended": false,
+      "minRamMB": 6144,
+      "sha256Hash": "4419482e9db71bd039420acef4249937321e772ab299e8a1e30e30a44b1ed290",
+      "tags": [
+        "MoE 高效",
+        "热专家",
+        "需开启智能MoE加载",
+        "限高端旗舰",
+        "待真机验收"
+      ],
+      "splitMoe": {
+        "inplaceFullGguf": true,
+        "slotBytesAllLayersMB": 43.03,
+        "expertsBytesMB": 6885.0
+      },
+      "agentCapabilities": {
+        "nativeToolCall": false,
+        "maxContextTokens": 524288,
+        "recommendedNctx": 16384,
+        "mtpSupported": false
+      }
+    },
+    {
+      "id": "minicpm5-15b-a2.5b-q4_k_m",
+      "familyId": "minicpm5-15b-a2.5b",
+      "familyName": "MiniCPM5 15B-A2.5B",
+      "quantLabel": "Q4_K_M",
+      "quantRank": 2,
+      "name": "MiniCPM5 15B-A2.5B (Q4_K_M 热专家 MoE)",
+      "type": "text",
+      "mirrors": [
+        {
+          "url": "https://modelscope.cn/models/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/master/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+          "source": "modelscope"
+        },
+        {
+          "url": "https://hf-mirror.com/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+          "source": "hf-mirror"
+        },
+        {
+          "url": "https://huggingface.co/bartowski/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+          "source": "huggingface"
+        }
+      ],
+      "sizeGB": 9.78,
+      "sizeMBDisplay": "9.78 GB",
+      "recommended": false,
+      "minRamMB": 6144,
+      "sha256Hash": "ccf8adba767a0a9ab9314379fb6f0d73ccb099e65491879b9f7386a7f6100b27",
+      "tags": [
+        "MoE 高效",
+        "热专家",
+        "需开启智能MoE加载",
+        "限高端旗舰",
+        "待真机验收"
+      ],
+      "splitMoe": {
+        "inplaceFullGguf": true,
+        "slotBytesAllLayersMB": 49.13,
+        "expertsBytesMB": 7861.2
+      },
+      "agentCapabilities": {
+        "nativeToolCall": false,
+        "maxContextTokens": 524288,
+        "recommendedNctx": 16384,
+        "mtpSupported": false
+      }
+    },
+    {
       "id": "minicpm-v4.7-35b-a3b-les",
       "name": "MiniCPM-V 4.7 35B-A3B (拆分 MoE 智能加载)",
       "type": "vision",
