@@ -167,8 +167,9 @@ class MediaProvisioning {
           buf.write(' apiModel(跳过:${e['id'] ?? '?'}:$err)');
           continue;
         }
-        if (incoming.id.isEmpty || incoming.baseUrl.isEmpty || incoming.model.isEmpty) {
-          buf.write(' apiModel(跳过:缺id/baseUrl/model)');
+        // model 允许留空 = 跟随端点（与设置面板同语义）；id/baseUrl 仍必填。
+        if (incoming.id.isEmpty || incoming.baseUrl.isEmpty) {
+          buf.write(' apiModel(跳过:缺id/baseUrl)');
           continue;
         }
         // 用 readSettings() 而不是直读 notifier.state：后者是 visibleForTesting/protected，
@@ -192,7 +193,9 @@ class MediaProvisioning {
             name: old.name.isEmpty ? incoming.name : old.name,
             baseUrl: incoming.baseUrl,
             apiKey: incoming.apiKey,
-            model: incoming.model,
+            // model 同可选能力位：写了才覆盖（空串=显式声明"跟随端点"也照写）；
+            // 没写则保留用户已填的名字，装机文件不夺。
+            model: e.containsKey('model') ? incoming.model : old.model,
             temperature:
                 e.containsKey('temperature') ? incoming.temperature : old.temperature,
             maxTokens:

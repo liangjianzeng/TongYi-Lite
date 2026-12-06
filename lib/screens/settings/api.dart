@@ -278,7 +278,9 @@ class _ApiModelDialogState extends ConsumerState<_ApiModelDialog> {
     final name = _name.text.trim();
     final baseUrl = _baseUrl.text.trim();
     final model = _model.text.trim();
-    if (name.isEmpty || baseUrl.isEmpty || model.isEmpty) return null;
+    // 模型名允许留空 = 跟随端点（GET /models 当前提供的模型），见
+    // openai_service.dart 的模型解析；显式填写则原样使用。
+    if (name.isEmpty || baseUrl.isEmpty) return null;
     return ApiModelConfig(
       id: widget.existing?.id ?? Uuid().v4(),
       name: name,
@@ -356,8 +358,8 @@ class _ApiModelDialogState extends ConsumerState<_ApiModelDialog> {
           TextField(
             controller: _model,
             decoration: const InputDecoration(
-              labelText: '模型名 *',
-              hintText: 'gpt-4o / qwen2.5-7b-instruct',
+              labelText: '模型名（留空=跟随端点）',
+              hintText: '留空自动用端点提供的模型；或显式指定 gpt-4o 等',
             ),
           ),
           TextField(

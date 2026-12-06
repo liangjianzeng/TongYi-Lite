@@ -11,9 +11,9 @@
 
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/api_model.dart';
 import '../models/chat_message.dart';
@@ -94,6 +94,67 @@ class OpenAiService {
       'Content-Type': 'application/json',
       if (apiKey.isNotEmpty) 'Authorization': 'Bearer $apiKey',
     };
+  }
+
+  /// 归一化 `/models` 端点：baseUrl 去尾斜杠；已带 `/chat/completions` 时
+  /// 先截断再拼 `/models`（与 [fetchContextWindow] 同一口径）。
+  static String normalizeModelsUrl(String baseUrl) {
+    var url = baseUrl.trim();
+    while (url.endsWith('/')) {
+      url = url.substring(0, url.length - 1);
+    }
+    if (url.endsWith('/chat/completions')) {
+      url = url.substring(0, url.length - '/chat/completions'.length);
+    }
+    return '$url/models';
+  }
+
+  /// 从端点错误文案里解析「可用别名」列表（模型名失效时的自愈依据）。
+  ///
+  /// vLLM / llama.cpp server 在模型名不存在时回 404，响应体形如
+  /// `The model `qwen38-fp4` does not exist. Valid aliases: qwen4-35b-nvfp4.`
+  /// —— 别名列表是**端点自己宣告的当前激活模型**，比写死在配置里的名字
+  /// 可靠：服务端换 served-model-name 后配置会过期，端点宣告不会。
+  /// 解析不到（其他 404、官方 OpenAI 等）返回空列表，调用方按原错误抛出。
+  static List<String> servedAliasesFromError(String detail) {
+    final m = RegExp(r'Valid aliases:\s*(.+)', caseSensitive: false)
+        .firstMatch(detail);
+    if (m == null) return const [];
+    return m
+        .group(1)!
+        .split(RegExp(r'[,;\s]+'))
+        // 剥两端引号/反引号与句尾句号（vLLM 文案 "Valid aliases: x." 的句号
+        // 属于句子，不属于模型名）。
+        .map((s) => s.replaceAll(RegExp(r"""^[`"']|[`"'.]+$"""), ''))
+        .where((s) => s.isNotEmpty)
+        .toList();
+  }
+
+  /// 拉取端点当前提供的模型 id 列表（`GET /models` 的 `data[].id`）。
+  ///
+  /// 供 [ApiModelConfig.model] 留空（= 跟随端点）时使用；请求失败/非 200/
+  /// 无 data 一律返回空列表，由调用方报可读错误。
+  Future<List<String>> listServedModelIds(ApiModelConfig config) async {
+    try {
+      final resp = await _dio.get<Map<String, dynamic>>(
+        normalizeModelsUrl(config.baseUrl),
+        options: Options(
+          responseType: ResponseType.json,
+          headers: _headers(config.apiKey),
+        ),
+      );
+      if (resp.statusCode != 200) return const [];
+      final list = resp.data?['data'];
+      if (list is! List) return const [];
+      return list
+          .whereType<Map<String, dynamic>>()
+          .map((e) => e['id'])
+          .whereType<String>()
+          .where((id) => id.isNotEmpty)
+          .toList();
+    } catch (_) {
+      return const [];
+    }
   }
 
   /// 发起流式 chat/completions，返回增量文本流（与本地接口同形）。
@@ -296,8 +357,26 @@ class OpenAiService {
     _cancelToken = CancelToken();
 
     final url = normalizeChatUrl(config.baseUrl);
+
+    // 模型名解析：留空 = 跟随端点（GET /models 取当前提供的模型）。
+    // 写死的名字会在服务端换 served-model-name 后过期（2026-12-06 K90 实锤：
+    // 8090 从 qwen38-fp4 容器切到 qwen4-35b-nvfp4，旧配置整轮 404）。
+    var modelName = config.model.trim();
+    if (modelName.isEmpty) {
+      final ids = await listServedModelIds(config);
+      if (ids.isEmpty) {
+        throw OpenAiHttpException(
+          message: '模型名留空（跟随端点），但 ${config.baseUrl} 的 /models '
+              '没返回任何可用模型；请检查 baseUrl 或改填具体模型名',
+        );
+      }
+      modelName = ids.first;
+      debugPrint('[OpenAi] 模型名留空 → 跟随端点提供: $modelName'
+          '${ids.length > 1 ? '（端点提供多个: ${ids.join(', ')}，取第一个）' : ''}');
+    }
+
     final body = <String, dynamic>{
-      'model': config.model,
+      'model': modelName,
       'messages': messages,
       'stream': true,
       // OpenAI 兼容标准：要求末块回 usage（prompt_tokens 等）。vLLM/SGLang 等
@@ -331,11 +410,27 @@ class OpenAiService {
       final status = e.response?.statusCode;
       final optionalFieldStatus = status == 400 || status == 404 || status == 422;
       final detail = optionalFieldStatus ? await _describeApiError(e) : '';
+      // 404 且端点自报「Valid aliases」→ 配置里的模型名已过期（服务端换了
+      // served-model-name），按端点宣告的别名重试一次，不把死名字甩给用户。
+      final aliases =
+          status == 404 ? servedAliasesFromError(detail) : const <String>[];
       // 端点不认可选字段（stream_options / 思考参数）→ 去掉再试一次：
       // 宁可丢 usage、丢思考档位，也不能让整个请求失败。
       final retryBody =
           optionalFieldStatus ? bodyWithoutRejectedFields(body, detail) : null;
-      if (retryBody != null) {
+      if (aliases.isNotEmpty && aliases.first != body['model']) {
+        debugPrint('[OpenAi] 模型 ${body['model']} 已不存在 → 按端点宣告改用 '
+            '${aliases.first} 重试一次');
+        try {
+          response = await post(Map<String, dynamic>.from(body)
+            ..['model'] = aliases.first);
+        } on DioException catch (e2) {
+          throw OpenAiHttpException(
+            statusCode: e2.response?.statusCode,
+            message: await _describeApiError(e2),
+          );
+        }
+      } else if (retryBody != null) {
         try {
           response = await post(retryBody);
         } on DioException catch (e2) {
@@ -415,8 +510,17 @@ class OpenAiService {
   /// 返回 null 表示成功；否则返回可读中文错误信息。
   Future<String?> testConnection(ApiModelConfig config) async {
     final url = normalizeChatUrl(config.baseUrl);
+    // 与聊天路径同一口径：模型名留空 = 跟随端点提供的模型。
+    var modelName = config.model.trim();
+    if (modelName.isEmpty) {
+      final ids = await listServedModelIds(config);
+      if (ids.isEmpty) {
+        return '模型名留空（跟随端点），但端点 /models 未返回任何可用模型';
+      }
+      modelName = ids.first;
+    }
     final body = <String, dynamic>{
-      'model': config.model,
+      'model': modelName,
       'messages': [
         {'role': 'user', 'content': 'ping'},
       ],
@@ -441,6 +545,29 @@ class OpenAiService {
       }
       return '响应缺少 choices';
     } on DioException catch (e) {
+      // 404 + 端点自报别名 → 配置名过期，按别名重试一次（与聊天路径同语义）。
+      if (e.type == DioExceptionType.badResponse &&
+          e.response?.statusCode == 404) {
+        final detail = await _describeApiError(e);
+        final aliases = servedAliasesFromError(detail);
+        if (aliases.isNotEmpty && aliases.first != modelName) {
+          try {
+            final retry = await _dio.post<Map<String, dynamic>>(
+              url,
+              data: Map<String, dynamic>.from(body)..['model'] = aliases.first,
+              options: Options(
+                responseType: ResponseType.json,
+                headers: _headers(config.apiKey),
+              ),
+            );
+            if (retry.statusCode == 200) return null;
+            return 'HTTP ${retry.statusCode}';
+          } on DioException catch (e2) {
+            return _friendlyDioError(e2);
+          }
+        }
+        return detail;
+      }
       return _friendlyDioError(e);
     }
   }
