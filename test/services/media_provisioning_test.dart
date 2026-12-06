@@ -367,6 +367,59 @@ void main() {
     n.dispose();
   });
 
+  test('apiModel 没写 model 键 → 用户已填的模型名不被夺走', () async {
+    final n = await notifier();
+    await n.ensureLoaded();
+    await n.addApiModel(const ApiModelConfig(
+      id: 'm_api',
+      name: 'n',
+      baseUrl: 'http://旧地址:1/v1',
+      apiKey: '',
+      model: '旧模型',
+    ));
+    await putConfig(downloadRoot, {
+      'apiModel': [
+        {
+          'id': 'm_api',
+          'name': '装机给的名字',
+          'baseUrl': 'http://127.0.0.1:8090/v1',
+          'apiKey': '',
+          // 故意不写 model 键：连接地址更新，模型名归用户。
+          'activate': true
+        }
+      ]
+    });
+    final r = await MediaProvisioning.applyOnce(n, readSettings: () => n.state);
+    expect(r, contains('apiModel×1'));
+    final m = n.state.apiModels.firstWhere((e) => e.id == 'm_api');
+    expect(m.baseUrl, 'http://127.0.0.1:8090/v1');
+    expect(m.model, '旧模型', reason: '没写 model 键就不许把用户已填的名字抹成空');
+    n.dispose();
+  });
+
+  test('model 显式空串 = 跟随端点，不按坏条目跳过', () async {
+    await putConfig(downloadRoot, {
+      'apiModel': [
+        {
+          'id': 'm_api',
+          'name': '跟随端点',
+          'baseUrl': 'http://127.0.0.1:8090/v1',
+          'apiKey': '',
+          'model': '',
+          'activate': true
+        }
+      ]
+    });
+    final n = await notifier();
+    await n.ensureLoaded();
+    final r = await MediaProvisioning.applyOnce(n, readSettings: () => n.state);
+    expect(r, isNot(contains('跳过')), reason: '空串是"跟随端点"的显式声明，不是坏条目');
+    expect(r, contains('激活=m_api'));
+    final m = n.state.apiModels.firstWhere((e) => e.id == 'm_api');
+    expect(m.model, '');
+    n.dispose();
+  });
+
   test('apiModel 写坏只跳过该条，不炸启动也不影响其它配置', () async {
     await putConfig(downloadRoot, {
       'apiModel': [
