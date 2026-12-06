@@ -328,6 +328,9 @@ class DownloadService {
     // ---- 自动重试循环：连接中断时保留已下载的 .tmp 并断点续传 ----
     for (int attempt = 1; attempt <= _maxAttempts; attempt++) {
       final cancelToken = CancelToken();
+      // [dl-stall 2026-12-05 K90] 重试循环原先无入口日志，卡死时无法区分
+      // 「在第几轮熬超时」；补一行。
+      debugPrint('[DownloadService] ${model.id} attempt $attempt/$_maxAttempts');
       _activeDownloads[model.id] = _ActiveDownload(task: task, cancelToken: cancelToken);
 
       try {
@@ -335,6 +338,11 @@ class DownloadService {
         // 若磁盘已有部分 .tmp 且长度 > 0，则必须选支持 Range 的镜像才能续传；
         // 没有这样的镜像时退回「整段重下」并丢弃旧 .tmp。
         final hasPartial = await tempFile.exists() && (await tempFile.length()) > 0;
+
+        // [dl-stall 2026-12-05 K90] 镜像探测阶段可见：原先探测期间 UI 停在
+        // 「主模型 0%」像卡死；现在显式标阶段名。
+        task.stage = '镜像探测';
+        onProgress(task);
 
         _UrlInfo? urlInfo;
         bool supportsRange = false;
@@ -372,6 +380,9 @@ class DownloadService {
         if (urlInfo == null) {
           throw DownloadException('所有镜像当前不可达，请检查网络后重试。');
         }
+        // 探测结束、进入传输：阶段名切回主模型。
+        task.stage = '主模型';
+        onProgress(task);
 
         // Step 2: 已有残留且达到估算大小？哈希（配置了的话）相符才提升为最终文件。
         // 哈希不符 = 损坏/旧版本残留，删除整段重下——此前这里直接 rename，
@@ -429,6 +440,10 @@ class DownloadService {
             urlInfo.url,
             options: Options(
               responseType: ResponseType.stream,
+              // [dl-stall 2026-12-05 K90] 主 GET 的 connect 原先跟全局 3min：
+              // 探测过的镜像若重定向到挂起的 CDN 仍会静默卡死；收敛 60s，
+              // 失败走重试循环重新探测镜像。
+              connectTimeout: const Duration(seconds: 60),
               receiveTimeout: const Duration(hours: 2),
             ),
             cancelToken: cancelToken,
@@ -782,11 +797,18 @@ class DownloadService {
   /// Range 支持，避免像旧实现那样用 GET + ResponseType.bytes 把整个多 GB
   /// 文件拉进内存只为读响应头（Bonsai 27B 等大模型会直接 OOM）。
   Future<_UrlInfo?> _resolveUrl(List<MirrorEntry> mirrors, {bool requireRange = false}) async {
-    for (final mirror in mirrors) {
-      final info = await _probeMirror(mirror);
+    // [dl-stall 2026-12-05 K90] 串行探测改并行：死镜像（connect 挂起）原先
+    // 一个吃满 connectTimeout 才轮下一个，UI 长时间 0% 假死；并行各取 1 字节
+    // 后仍按 catalog 优先级取第一个满足条件的镜像，语义不变、墙钟从 O(N×timeout)
+    // 收敛到 O(timeout)。
+    final results = await Future.wait(
+      mirrors.map((m) => _probeMirror(m)),
+    );
+    for (int i = 0; i < mirrors.length; i++) {
+      final info = results[i];
       if (info == null) continue;
       if (requireRange && !info.supportsRange) {
-        debugPrint('[DownloadService] Mirror ${mirror.source} reachable but no Range support, skipping');
+        debugPrint('[DownloadService] Mirror ${mirrors[i].source} reachable but no Range support, skipping');
         continue;
       }
       return info;
@@ -803,6 +825,12 @@ class DownloadService {
         options: Options(
           responseType: ResponseType.stream,
           headers: {'Range': 'bytes=0-0'},
+          // [dl-stall 2026-12-05 K90 定罪] 探针 connect 原先跟 dio 全局
+          // connectTimeout=3min：镜像 TCP connect 挂起（丢包而非 reject，
+          // 设备 VPN 路径对 hf-mirror/huggingface 常见）时单个镜像静默吃
+          // 满 3 分钟，UI 表现为主模型 0% 卡死 7-20 分钟。探测只取 1 字节，
+          // 10s connect 足够；真慢的镜像会被 _resolveUrl 的并行探测兜住。
+          connectTimeout: const Duration(seconds: 10),
           receiveTimeout: const Duration(seconds: 20),
         ),
       );
