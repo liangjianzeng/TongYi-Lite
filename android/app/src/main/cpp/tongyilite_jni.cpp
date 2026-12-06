@@ -653,6 +653,15 @@ struct InferenceEngine {
         // manifest 存在且 bank > 0 时启用专家 slot 动态加载：主 gguf 只含
         // dense 权重（专家被剥离），路由专家在运行时按 top-k preadv 读入
         // slot 窗口。moe_bank = 每层 prefill 槽位容量（>= n_expert_used）。
+        // [k40-bank-sweep 2026-12-05] 诊断覆写口：in-place 形态在 Dart 层
+        // 旁路手动 bank 覆写（model_provider），bank 扫描实验需要显式旋钮；
+        // 仅 env 显式设置时生效，生产路径零影响。
+        if (const char * eb = getenv("LLAMA_MOE_BANK")) {
+            if (eb[0] >= '0' && eb[0] <= '9') {
+                moe_bank = atoi(eb);
+                LOGI("split-MoE: LLAMA_MOE_BANK override -> %d", moe_bank);
+            }
+        }
         const bool split_moe = moe_manifest && moe_manifest[0] != '\0' && moe_bank > 0;
         if (split_moe) {
             model_params.moe_experts_path = moe_manifest;

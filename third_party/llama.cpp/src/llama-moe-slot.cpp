@@ -259,8 +259,23 @@ struct lookahead_expert_prefetch {
             want = kMaxDepth;
         }
         if (want > 0 && !window_expected && n_slots < 2 * want + 8) {
-            moe_log("lookahead-prefetch: off, bank %d too small for depth %d", (int) n_slots, (int) want);
-            want = 0;
+            // [k90-pf 2026-12-05] 旧行为直接 off：K90 bank=19（预算公式被 16K
+            // ctx KV + 系统预留挤瘦）< 2*8+8 → 预读全关、专家读全同步 miss。
+            // 改为把 depth 压到 bank 装得下；cache 区（= bank − 2*depth）必须
+            // 容得下 prefill 单图 unique（top-k；K40 实测 bank16+depth4 →
+            // cache 8 → 「requires more than 8 unique experts」直接 throw）。
+            // 下限取 16（minicpm5 top-k，全队最大保守值）：bank16→depth0（与
+            // 旧行为同）、bank20→2、bank24→4、bank32→8（K40 现行为不变）。
+            const int32_t clamped = (n_slots - 16) / 2;
+            if (clamped >= 2 && clamped < want) {
+                moe_log("lookahead-prefetch: bank %d < 2*%d+8, depth clamped %d->%d",
+                        (int) n_slots, (int) want, (int) want, (int) clamped);
+                want = clamped;
+            } else if (clamped < 2) {
+                moe_log("lookahead-prefetch: off, bank %d too small for depth %d",
+                        (int) n_slots, (int) want);
+                want = 0;
+            }
         }
         const int32_t cur = enabled ? depth : 0;
         if (want == cur && (want == 0 || th.joinable())) {
@@ -700,6 +715,11 @@ struct llama_moe_slot_runtime::impl {
         int n = 0;
         std::vector<pending_install> * list = nullptr;
         layer_state * st = nullptr;
+        // [k40-async-defer 2026-12-05] 延后读必须跟随**本阶段**的绑定集：窗口模式
+        // 读 dec_bindings，非窗口读 prefill 绑定。旧代码硬编码 true（窗口），因为
+        // 延后读原先只在窗口模式开；门控放开后非窗口进来 dec_bindings 为空 →
+        // n=0 → "invalid MoE packed family count" throw → 空回答（K40 实测定罪）。
+        bool window = false;
         std::vector<std::thread> ths;
         std::mutex exc_mtx;
         std::exception_ptr exc;
@@ -1110,7 +1130,7 @@ struct llama_moe_slot_runtime::impl {
     ///   * 读线程不持任何层锁 —— phase A 发线程时持有 st.mutex，不会死锁。
     /// 图序保证同一层不会有两个批次同时在飞（trigger 在本层 MoE 块内 join），
     /// spawn 前仍防御性 join 一次。
-    void spawn_deferred_reads(int layer, layer_state & st) {
+    void spawn_deferred_reads(int layer, layer_state & st, bool window) {
         auto & list = deferred[(size_t) layer];
         auto & batch = defer_batches[(size_t) layer];
         // 防御：上一个批次若因任何原因没被 trigger 消费，先收干净再开新的。
@@ -1124,6 +1144,7 @@ struct llama_moe_slot_runtime::impl {
         batch.n = (int) list.size();
         batch.list = &list;
         batch.st = &st;
+        batch.window = window;
         {
             std::lock_guard<std::mutex> lk(batch.exc_mtx);
             batch.exc = nullptr;
@@ -1144,7 +1165,7 @@ struct llama_moe_slot_runtime::impl {
                 break;
             }
             try {
-                read_expert_directv(st, list[(size_t) k].expert, list[(size_t) k].slot, true);
+                read_expert_directv(st, list[(size_t) k].expert, list[(size_t) k].slot, batch.window);
             } catch (...) {
                 std::lock_guard<std::mutex> lk(batch.exc_mtx);
                 if (!batch.exc) {
@@ -3007,6 +3028,11 @@ void llama_moe_slot_runtime::process(
     pimpl->was_window = window_mode;
 
     if (pimpl->shared_bank && !window_mode) {
+        // [moe-cache 2026-12-05 revert] 曾尝试改成「仅阶段边界清」让缓存跨 token
+        // 存活——**错误**：moe_groups 的 prefill 槽区是跨层共享池（同量化组的层
+        // alias 同一块 base，见 minicpm5-moe.cpp 后处理），层 A 的缓存槽会被层 B
+        // 的安装覆盖，存活缓存会读到别层权重。跨 token 缓存的正解是窗口模式
+        // （每层独立 decode 窗口），其错槽 bug 另案修。
         llama_moe_slot_runtime::impl::clear_layer_cache(state);
     }
     std::vector<int32_t> experts;
@@ -3140,7 +3166,14 @@ void llama_moe_slot_runtime::process(
     const int32_t split_eff  = pimpl->split_value();
     const int32_t split_at   = n_used_row - split_eff;
     // split_eff == n_used_row（全延后）时 split_at == 0：所有名次的 miss 都延后。
-    const bool defer_by_rank = window_mode && split_eff > 0;
+    // [k40-async-defer 2026-12-05] 旧门 `window_mode &&` 把异步延后读锁死在窗口
+    // 模式；minicpm5 窗口被错槽 bug 禁着 → 永远同步读：pread 串行堵在 CPU gather
+    // split 里（实测 376ms/token），且每层 GPU→CPU→GPU 切换全同步（54 split/token
+    // 的串行税）。放开到非窗口：split_eff 与图侧切点同源（matmul_split() 同一
+    // env），图切点是运行期条件的超集（trigger 对空 defer_list 是 no-op），条件
+    // 天然一致；defer 槽位标 kSlotPending，淘汰/预读都不碰，跨层安全（图序串行，
+    // 本层 trigger join 之后下一层才分配）。默认 env=0 行为不变。
+    const bool defer_by_rank = split_eff > 0;
 
     for (size_t pos = 0; pos < count; ++pos) {
         const int32_t expert = experts[pos];
@@ -3228,7 +3261,7 @@ void llama_moe_slot_runtime::process(
     // 层锁，安全；写的是 kSlotPending 槽位，无人会动。
     if (!defer_list.empty() && moe_defer_async()) {
         const int64_t t_spawn = now_ns();
-        pimpl->spawn_deferred_reads(layer, state);
+        pimpl->spawn_deferred_reads(layer, state, window_mode);
         pimpl->defer_spawn_ns.fetch_add(now_ns() - t_spawn, std::memory_order_relaxed);
     }
 
