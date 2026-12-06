@@ -47,6 +47,11 @@ namespace {
 // CPU↔GPU 切换 + 图调度（split_dbg 钉死）。提速的唯一杠杆是减少切换/把 gather 移出图，
 // 而不是读盘或换显存。IO 线程数仍是可调参数（LLAMA_MOE_IO_THREADS，默认 4），
 // 但对 decode 墙钟影响已测得趋近于零。
+//
+// [k40-hosttiming 2026-12-06] GGML_OPENCL_HOST_TIMING=1 独立佐证：OpenCL 提交循环
+// host_ms≈2-4ms/call、churn_ms=0、52 kernels/call 均 µs 级 → CPU 提交与 GPU 计算都
+// 不是成本。1.5s 落在 54 次后端切换的**同步等待**（clFinish 类，不计入 submit loop）。
+// 结论不变且更强：消掉图内 CPU gather（id→slot 上 GPU + preadv 移出图）是唯一杠杆。
 constexpr int kMoeSsdIoThreadsDefault = 4;
 
 static int moe_ssd_io_threads() {
