@@ -429,8 +429,12 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
                     '自动(MemAvailable ${memAvailMb}MB, 预算 ${budgetMb.round()}MB, '
                     'slot/层 ${bpeLayerMb.toStringAsFixed(2)}MB × ${geo.layers}层, 上限256)';
               } else {
-                // in-place 形态（slotBytesAllLayers 口径）保守沿用旧公式。
-                final bankCap = slotMb <= 4 ? 256 : 32;
+                // in-place 形态（slotBytesAllLayers 口径）沿用旧公式。
+                // [k90-bank 2026-12-05] 上限 32→64：K90（16G/Adreno 830）按预算
+                // 公式可驻留 ~68 槽，旧上限 32 把热专家池砍半、UFS miss 翻倍
+                // （split_dbg/cl 日志定罪 I/O bound）。小内存机预算公式自会
+                // 压回低档（K40 ~10 槽），不受影响。
+                final bankCap = slotMb <= 4 ? 256 : 64;
                 autoBank = (0.8 * budgetMb / slotMb).floor().clamp(8, bankCap);
                 bankLog =
                     '自动(MemAvailable ${memAvailMb}MB, 预算 ${budgetMb.round()}MB, slot ${slotMb.toStringAsFixed(1)}MB, 上限$bankCap)';

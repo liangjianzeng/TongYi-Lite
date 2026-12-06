@@ -372,6 +372,27 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                 LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
+        // [minicpm5-prefetch 2026-12-05] LES 式 lookahead 预读：qwen35moe.cpp 已有
+        // 的挂点，minicpm5 移植时漏接 set_lookahead_pred → lookahead_pred 恒 null →
+        // arm() 永不发 → 预读 worker 空转（实测 pfpredict=0 pfread=0），decode 每
+        // token 全量冷读 527MB。补接：本层 FFN 输入 hidden 过**下一层** router 取
+        // top-k 作预测，提前一层发 UFS 读。守卫与 qwen35moe 同源（单 token 或
+        // decode 阶段），且下一层须是 MoE 层。
+        if (moe_slots && moe_slots->lookahead_prefetch_enabled() &&
+            (ubatch.n_tokens == 1 || moe_decode_phase) &&
+            (int) il + 1 < n_layer &&
+            (uint32_t) il + 1 >= hparams.n_layer_dense_lead &&
+            model.layers[il + 1].ffn_gate_inp != nullptr) {
+            ggml_tensor * prefetch_router_logits =
+                build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur);
+            cb(prefetch_router_logits, "prefetch_router_logits", il);
+            ggml_tensor * lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(
+                ctx0, prefetch_router_logits, moe_slots->lookahead_prefetch_depth()));
+            cb(lookahead_next, "prefetch_topk", il);
+            ggml_build_forward_expand(gf, lookahead_next);
+            moe_slots->set_lookahead_pred(lookahead_next);
+        }
+
         // MoE or dense FFN
         if ((uint32_t) il >= hparams.n_layer_dense_lead) {
             ggml_tensor * moe_out = build_moe_ffn(cur,
