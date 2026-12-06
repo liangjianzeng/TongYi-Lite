@@ -39,11 +39,14 @@
 namespace {
 // Parallel pread threads per layer wave.
 //
-// This path is bandwidth-bound (measured: on-device decode time tracks total bytes
-// read, not critical-path bytes), so whether the storage can serve more concurrent
-// reads decides whether raising this helps at all. It is a tunable rather than a
-// constant so it can be swept on device without a rebuild -- set
-// LLAMA_MOE_IO_THREADS. Defaults to 4, the value all earlier measurements used.
+// [k40-diag 2026-12-06] 更正：早先以为本路径 bandwidth-bound（decode 时间随读量走），
+// 但 K40 真机 A/B 推翻——LLAMA_MOE_SKIP_READ=2（完全不读盘）decode 仍 ~0.7 tok/s，
+// 与正常读盘（~0.65-0.7 tok/s）持平；LLAMA_MOE_BANK_GPU=1（槽位改 GPU FGSVM）也无提速。
+// 即 I/O 带宽、显存位置都不在关键路径上。1.5s/token 几乎全是**结构开销**：
+// 每 MoE 层 GPU(attn+router)→CPU(ffn_moe_slots gather)→GPU(mul) 的 54 次/ token
+// CPU↔GPU 切换 + 图调度（split_dbg 钉死）。提速的唯一杠杆是减少切换/把 gather 移出图，
+// 而不是读盘或换显存。IO 线程数仍是可调参数（LLAMA_MOE_IO_THREADS，默认 4），
+// 但对 decode 墙钟影响已测得趋近于零。
 constexpr int kMoeSsdIoThreadsDefault = 4;
 
 static int moe_ssd_io_threads() {
