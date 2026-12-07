@@ -190,6 +190,13 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
             // MoE layers
             layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), { n_embd, n_expert }, 0);
             layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias", i), { n_expert }, 0);
+            // [P4 2026-12-07] LES 训练预测器（官方 LCO 件自带，标准件可选）：
+            // 与 ffn_gate_inp 同形 [n_embd, n_expert]；只进预取路径不进计算图
+            // 主路 -> 输出不变。TENSOR_NOT_REQUIRED：无预测器的件照常跑。
+            layer.ffn_gate_inp_pred = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_PRED, "weight", i), { n_embd, n_expert }, TENSOR_NOT_REQUIRED);
+            // [P3 2026-12-07] LCO 件自带的 _prev 是训练态张量，推理图不用：
+            // 显式声明 SKIP（同 exaone4 MTP 惯例），让 done_getting_tensors 计数对齐。
+            create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_PRED_PREV, "weight", i), { n_embd, n_expert }, TENSOR_NOT_REQUIRED | TENSOR_SKIP);
 
             // routed experts (slot tensors when split-moe is on)
             layer.ffn_gate_exps = create_routed_exps(LLM_TENSOR_FFN_GATE_EXPS, i, { n_embd, n_ff_exp, n_expert }, 0);
@@ -397,8 +404,20 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
             (int) il + 1 < n_layer &&
             (uint32_t) il + 1 >= hparams.n_layer_dense_lead &&
             model.layers[il + 1].ffn_gate_inp != nullptr) {
-            ggml_tensor * prefetch_router_logits =
-                build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur);
+            // [P4 2026-12-07] 有训练预测器就用它做跨层预测源（官方实测预取命中
+            // +11%）；无则回落 本层 hidden × 下一层 router 的启发式。两路都只
+            // 决定预取集合，计算仍走模型自身路由 -> 输出不变。
+            // LLAMA_MOE_USE_PREDICTOR=0：强制回退启发式路由预测，供输出不变性
+            // A/B 自测（预测器只改预取集合，两臂 greedy 输出应逐 token 相同）。
+            const bool use_pred = [] {
+                const char * e = std::getenv("LLAMA_MOE_USE_PREDICTOR");
+                return !(e && e[0] == '0');
+            }();
+            ggml_tensor * prefetch_router =
+                (use_pred && model.layers[il + 1].ffn_gate_inp_pred != nullptr)
+                    ? model.layers[il + 1].ffn_gate_inp_pred
+                    : model.layers[il + 1].ffn_gate_inp;
+            ggml_tensor * prefetch_router_logits = build_lora_mm(prefetch_router, cur);
             cb(prefetch_router_logits, "prefetch_router_logits", il);
             ggml_tensor * lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(
                 ctx0, prefetch_router_logits, moe_slots->lookahead_prefetch_depth()));

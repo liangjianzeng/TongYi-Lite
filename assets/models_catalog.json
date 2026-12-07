@@ -850,6 +850,37 @@
       }
     },
     {
+      "id": "minicpm5-15b-a2.5b-q3gud-std",
+      "familyId": "minicpm5-15b-a2.5b",
+      "familyName": "MiniCPM5 15B-A2.5B",
+      "quantLabel": "Q3_gud-std",
+      "quantRank": 3,
+      "name": "MiniCPM5 15B-A2.5B (Q3_gud LCO de-pack 标准件)",
+      "type": "text",
+      "mirrors": [],
+      "sizeGB": 6.82,
+      "sizeMBDisplay": "6.82 GB",
+      "recommended": false,
+      "minRamMB": 5120,
+      "sha256Hash": "0e697c334f5c516f46526e0aa6b99c0488c8b4bfa3fdd45818261ac59f45c43b",
+      "tags": [
+        "官方 de-pack",
+        "本地件",
+        "K40 已验收"
+      ],
+      "splitMoe": {
+        "inplaceFullGguf": true,
+        "slotBytesAllLayersMB": 32.95,
+        "expertsBytesMB": 5271.2
+      },
+      "agentCapabilities": {
+        "nativeToolCall": false,
+        "maxContextTokens": 524288,
+        "recommendedNctx": 16384,
+        "mtpSupported": false
+      }
+    },
+    {
       "id": "minicpm5-15b-a2.5b-iq4_xs",
       "familyId": "minicpm5-15b-a2.5b",
       "familyName": "MiniCPM5 15B-A2.5B",

@@ -9,10 +9,11 @@ void main() {
   test('目录可加载且含新增智能体模型', () async {
     final models = await ModelCatalog.load();
 
-    // 目录随发版增删模型（当前 42 个：27 个存量（含 4d8a4b8a 的 MiniCPM5 三档
-    // 热专家）+ Ornith 6 档 + Nanbeige 9 档，含本机预置的 Clover 实验条目）；
+    // 目录随发版增删模型（当前 43 个：28 个存量（含 4d8a4b8a 的 MiniCPM5 三档
+    // 热专家 + 2026-12-07 的 Q3_gud LCO de-pack 标准件）+ Ornith 6 档 +
+    // Nanbeige 9 档，含本机预置的 Clover 实验条目）；
     // 数量变动时同步本断言防误删。
-    expect(models.length, 42);
+    expect(models.length, 43);
 
     // Spark-X2.6-4B（2026-10-30 替换 X2.5）：架构与 X2.5 逐字相同，官方 GGUF
     // general.architecture = spark2_5，本仓 llama.cpp（b11267 ≥ 官方门槛 b10828）

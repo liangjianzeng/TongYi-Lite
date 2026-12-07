@@ -45,6 +45,7 @@
 // gguf API + ggml type traits (dequant helpers kept for general use).
 #include "ggml.h"
 #include "gguf.h"
+#include "ggml-opencl.h"   // [moe-cap-gate 2026-12-07] ggml_backend_opencl_moe_supported
 
 // mtmd — llama.cpp mainline vision/multimodal library (mmproj + image encoding)
 #include "mtmd.h"
@@ -54,8 +55,39 @@
 static void reportLoadingLog(const char *message);
 static void reportSpecLog(const char *fmt, ...);
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+// [moe-cap-gate 2026-12-07] 当前模型是否 MoE（专家模型）：
+//  - 带 split-MoE manifest -> 是（manifest 只为 MoE 模型生成）；
+//  - 否则只读 GGUF header（no_alloc，不碰张量数据）扫 ffn_*_exps /
+//    moe_exps 张量名。dense 模型返回 false，门禁不触发。
+static bool model_is_moe_experts(const char * model_path, const char * manifest_path) {
+    if (manifest_path && manifest_path[0] != '\0') {
+        return true;
+    }
+    if (model_path == nullptr) {
+        return false;
+    }
+    struct gguf_init_params params = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    struct gguf_context * ctx = gguf_init_from_file(model_path, params);
+    if (ctx == nullptr) {
+        return false;
+    }
+    bool moe = false;
+    const int64_t n = gguf_get_n_tensors(ctx);
+    for (int64_t i = 0; i < n && !moe; i++) {
+        const char * name = gguf_get_tensor_name(ctx, i);
+        if (name != nullptr && (strstr(name, "ffn_gate_exps") != nullptr ||
+                                strstr(name, "ffn_up_exps") != nullptr ||
+                                strstr(name, "ffn_down_exps") != nullptr ||
+                                strstr(name, "moe_exps") != nullptr)) {
+            moe = true;
+        }
+    }
+    gguf_free(ctx);
+    return moe;
+}
 
 // ============================================================================
 // GPU detection
@@ -821,6 +853,24 @@ struct InferenceEngine {
             reportLoadingLog("已关闭 GPU 加速，使用 CPU 推理");
         }
 
+        // [moe-cap-gate 2026-12-07] MoE 能力门禁：OpenCL batched/dense MoE 内核
+        // 在 Adreno A7X 之前代际准入门默认关（tongyi_route_table moe_admission_gate
+        // gen_a6x_default_off），iq3_xxs 一类量化更连 batched 内核都没有。放 GPU
+        // 分支 = MoE 层沉 CPU 岛 = 逐层 CPU↔GPU 同步税。K40 四形态实证
+        // （2026-12-07 同 GGUF）：Form A 槽库 0.66 t/s / TTFT 644s，Form D
+        // GPU-dense+标准图 736 tok prefill >400s 无首 token；纯 CPU 标准图 Form C
+        // TTFT 79s / 4.9 t/s，端到端约 8 倍。能力门禁：MoE 模型 + OpenCL 将被
+        // 选中 + 设备不支持 MoE-on-GPU -> 自动落纯 CPU 标准图，不在产品里留
+        // 半 GPU 半 CPU 形态。Vulkan 分支无实证数据，不设闸。
+        if (effective_gpu_layers > 0 && opencl_ok && backend != "cpu" &&
+            (backend == "opencl" || backend == "auto") &&
+            model_is_moe_experts(model_path, moe_manifest) &&
+            !ggml_backend_opencl_moe_supported(opencl_dev)) {
+            LOGW("MoE cap gate: OpenCL device cannot run MoE expert GEMM -> pure CPU standard graph");
+            reportLoadingLog("本机 GPU 无法加速 MoE 专家，自动改用 CPU 标准图（实测快约 8 倍）");
+            effective_gpu_layers = 0;
+        }
+
         // [cpu-moe-branch 2026-12-07] 引擎按 GPU 状态分支推理逻辑：纯 CPU
         // （用户关 / 强制 cpu / 后端回落）走标准图——专家 mmap 常驻 + 官方
         // CPU mul_mat_id 内核；GPU 分支保留 split-MoE 槽库。同机实证
@@ -848,7 +898,7 @@ struct InferenceEngine {
         // the "Vulkan selected yet 10x slower" mystery. Pinning the device
         // makes the UI setting actually control which backend owns the model.
         ggml_backend_dev_t chosen_dev = nullptr;
-        if (enable_gpu && backend != "cpu") {
+        if (enable_gpu && backend != "cpu" && effective_gpu_layers > 0) {
             if (backend == "vulkan") {
                 chosen_dev = vulkan_dev;
             } else if (backend == "opencl") {
@@ -3248,7 +3298,14 @@ struct InferenceEngine {
             // at llama-sampler.cpp:870 and aborts the process (SIGABRT) in debug
             // builds (verified via tombstone + disassembly). Seed from time so
             // successive generations differ.
-            llama_sampler_chain_add(smpl_chain, llama_sampler_init_dist((uint32_t)llama_time_us()));
+            // [P4 2026-12-07] TONGYI_SEED=<n>: 固定 RNG 种子（默认仍随时间）。
+            // 用途：输出不变性 A/B 自测（预测器开/关两臂同种子同 prompt，
+            // 逐 token 比对）；非性能旋钮，默认行为不变。
+            const char * seed_env = getenv("TONGYI_SEED");
+            const uint32_t seed = (seed_env && seed_env[0] != '\0')
+                ? (uint32_t)strtoul(seed_env, nullptr, 10)
+                : (uint32_t)llama_time_us();
+            llama_sampler_chain_add(smpl_chain, llama_sampler_init_dist(seed));
 
             // Token most recently decoded (for the safe sampler's logits
             // recovery re-decode): last prompt token before the first
