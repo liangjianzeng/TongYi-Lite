@@ -853,20 +853,29 @@
       "id": "minicpm5-15b-a2.5b-q3gud-std",
       "familyId": "minicpm5-15b-a2.5b",
       "familyName": "MiniCPM5 15B-A2.5B",
-      "quantLabel": "Q3_gud-std",
+      "quantLabel": "Q3_gud-LCO",
       "quantRank": 3,
-      "name": "MiniCPM5 15B-A2.5B (Q3_gud LCO de-pack 标准件)",
+      "name": "MiniCPM5 15B-A2.5B (Q3_gud LCO 官方量化)",
       "type": "text",
-      "mirrors": [],
+      "mirrors": [
+        {
+          "url": "https://modelscope.cn/models/OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF/resolve/master/MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf",
+          "source": "modelscope"
+        },
+        {
+          "url": "https://hf-mirror.com/openbmb/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF/resolve/main/MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf",
+          "source": "hf-mirror"
+        }
+      ],
       "sizeGB": 6.82,
       "sizeMBDisplay": "6.82 GB",
       "recommended": false,
       "minRamMB": 5120,
-      "sha256Hash": "0e697c334f5c516f46526e0aa6b99c0488c8b4bfa3fdd45818261ac59f45c43b",
+      "sha256Hash": "eaf2ebe86871055a18785b2dc2ab57879db6da36bf6d01bf0a5742aef5870e17",
       "tags": [
-        "官方 de-pack",
-        "本地件",
-        "K40 已验收"
+        "官方 LCO 量化",
+        "应用内可下载",
+        "K40 de-pack 标准件已验收"
       ],
       "splitMoe": {
         "inplaceFullGguf": true,
