@@ -41,8 +41,8 @@ class _TestPathProvider extends PathProviderPlatform {
   Future<String?> getApplicationDocumentsPath() async => p.join(root, 'documents');
   @override
   Future<String?> getExternalStoragePath() async => p.join(root, 'external');
-  @override
-  Future<String?> getExternalStorageDirectoryPath() async => p.join(root, 'external');
+  // getExternalStorageDirectoryPath：当前 path_provider_platform_interface 版本
+  // 已无此方法（analyze: override_on_non_overriding_member），死代码删除。
   @override
   Future<String?> getTemporaryPath() async => root;
 }

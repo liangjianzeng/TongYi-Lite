@@ -10,7 +10,6 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tongyi_lite/models/media_backend.dart';
 import 'package:tongyi_lite/services/media_dispatcher.dart';
 
 void main() {
