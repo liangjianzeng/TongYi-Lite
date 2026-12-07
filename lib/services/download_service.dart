@@ -48,6 +48,12 @@ class DownloadService {
   final Map<String, _ActiveDownload> _activeDownloads = {};
   final Map<String, DateTime> _lastProgressTime = {};
 
+  /// [dl-dup 2026-12-08 K90] 单循环门：同一模型在同一进程内最多只允许一个
+  /// 下载循环在跑。历史事故：两个循环并发写同一 .tmp，字节叠加超过文件真实
+  /// 长度（69-71MB），sha 校验永不过。状态守卫有窗口期，此门是方法入口的
+  /// 最后防线。
+  final Set<String> _activeLoops = {};
+
   /// 单次下载允许的最大自动重试次数（含首次）。网络抖动/连接被 CDN 中途
   /// 关闭时，会自动断点续传重试，不必用户手动点「重试」。
   static const int _maxAttempts = 8;
@@ -64,9 +70,12 @@ class DownloadService {
     final sameModel = _activeDownloads[model.id];
     if (sameModel != null) {
       // Already tracked for this model: ignore a duplicate start while it is
-      // still downloading; clear a stale (paused/completed) entry so a resume
-      // or retry can proceed without tripping the capacity guard.
-      if (sameModel.task.state == DownloadState.downloading) return;
+      // still downloading or verifying; clear a stale (paused/completed) entry
+      // so a resume or retry can proceed without tripping the capacity guard.
+      // [dl-dup 2026-12-08] verifying 也必须拦：sha 校验要跑几分钟，窗口期
+      // 内任何重复触发会放行第二个循环，双写手叠加超长（事故根因）。
+      if (sameModel.task.state == DownloadState.downloading ||
+          sameModel.task.state == DownloadState.verifying) return;
       _activeDownloads.remove(model.id);
     }
     if (_activeDownloads.length >= maxConcurrentDownloads) {
@@ -325,6 +334,13 @@ class DownloadService {
   Future<void> _runDownloadLoop(ModelConfig model, DownloadTask task, _DownloadTarget target, File tempFile,
       File finalFile, void Function(DownloadTask) onProgress, Duration progressInterval,
       {int baseBytes = 0}) async {
+    // [dl-dup 2026-12-08 K90] 单循环门：同一模型第二个并发循环直接拒绝
+    // （状态守卫有窗口期，这里是最后防线）。
+    if (!_activeLoops.add(model.id)) {
+      debugPrint('[DownloadService] ${model.id} loop already active, duplicate start ignored');
+      return;
+    }
+    try {
     // ---- 自动重试循环：连接中断时保留已下载的 .tmp 并断点续传 ----
     for (int attempt = 1; attempt <= _maxAttempts; attempt++) {
       final cancelToken = CancelToken();
@@ -332,6 +348,19 @@ class DownloadService {
       // 「在第几轮熬超时」；补一行。
       debugPrint('[DownloadService] ${model.id} attempt $attempt/$_maxAttempts');
       _activeDownloads[model.id] = _ActiveDownload(task: task, cancelToken: cancelToken);
+
+      // [dl-stall 2026-12-08 K90] 流空闲看门狗：>90s 无数据视为死流（CDN
+      // 边缘断连/系统后台断网），主动取消走续传重试，不再干熬 2h
+      // receiveTimeout。
+      bool stallCancelled = false;
+      DateTime lastByte = DateTime.now();
+      final idleWatchdog = Timer.periodic(const Duration(seconds: 30), (_) {
+        if (!cancelToken.isCancelled &&
+            DateTime.now().difference(lastByte) > const Duration(seconds: 90)) {
+          stallCancelled = true;
+          cancelToken.cancel('idle-stall');
+        }
+      });
 
       try {
         // Step 1: 解析镜像（是否支持 HTTP Range）。
@@ -433,6 +462,7 @@ class DownloadService {
             cancelToken,
             onProgress,
             progressInterval,
+            () => lastByte = DateTime.now(),
           );
         } else {
           if (task.totalBytes == 0) task.totalBytes = target.sizeBytes;
@@ -472,6 +502,7 @@ class DownloadService {
           try {
             await for (final chunk in body.stream) {
               if (cancelToken.isCancelled) break;
+              lastByte = DateTime.now();
               await raf.writeFrom(chunk);
               received += chunk.length;
               task.downloadedBytes = baseBytes + received;
@@ -492,6 +523,16 @@ class DownloadService {
           if (headerTotal != null && headerTotal > 0 && received < headerTotal) {
             throw DownloadException(
               '下载不完整（${_formatBytes(received)}/${_formatBytes(headerTotal)}），自动续传重试',
+            );
+          }
+          // [dl-dup 2026-12-08 K90] 超长 = 并发写污染，文件必坏：丢弃 .tmp
+          // 让重试循环整段干净重下。
+          if (headerTotal != null && headerTotal > 0 && received > headerTotal) {
+            try {
+              await tempFile.delete();
+            } catch (_) {}
+            throw DownloadException(
+              '写入超长（${_formatBytes(received)}/${_formatBytes(headerTotal)}），文件已丢弃，自动重试',
             );
           }
 
@@ -536,6 +577,17 @@ class DownloadService {
       } on DioException catch (e) {
         // 用户暂停/取消：保留 .tmp 以便后续续传，直接退出（不标记为失败）。
         if (CancelToken.isCancel(e) || cancelToken.isCancelled) {
+          // [dl-stall 2026-12-08 K90] 看门狗取消的死流：不退出，走续传重试
+          // （.tmp 保留）；用户暂停/取消才正常退出。
+          if (stallCancelled &&
+              task.state != DownloadState.paused &&
+              attempt < _maxAttempts) {
+            debugPrint('[DownloadService] ${model.id} stream stalled (no data 90s), '
+                'auto-resume retry (attempt $attempt/$_maxAttempts)');
+            await Future.delayed(const Duration(seconds: 3));
+            if (task.state == DownloadState.paused) return;
+            continue;
+          }
           return;
         }
         if (attempt < _maxAttempts) {
@@ -570,7 +622,12 @@ class DownloadService {
         }
         await _fail(task, _cleanErrorMessage(e.toString()), model.id, deletePartial: true);
         onProgress(task);
+      } finally {
+        idleWatchdog.cancel();
       }
+    }
+    } finally {
+      _activeLoops.remove(model.id);
     }
   }
 
@@ -676,6 +733,7 @@ class DownloadService {
     CancelToken cancelToken,
     void Function(DownloadTask) onProgress,
     Duration progressInterval,
+    void Function()? onChunk,
   ) async {
     final response = await _dio.get<ResponseBody>(
       url,
@@ -696,29 +754,40 @@ class DownloadService {
     final headerTotal = int.tryParse(headerTotalStr ?? '');
     final expectedTotal = (isPartial && headerTotal != null) ? (start + headerTotal) : headerTotal;
     final raf = file.openSync(mode: isPartial ? FileMode.append : FileMode.write);
+    int received = isPartial ? start : 0;
     try {
-      int received = isPartial ? start : 0;
       if (!isPartial) task.downloadedBytes = 0;
       await for (final chunk in body.stream) {
         if (cancelToken.isCancelled) break;
+        onChunk?.call();
         await raf.writeFrom(chunk);
         received += chunk.length;
         task.downloadedBytes = received;
         if (task.totalBytes == 0) task.totalBytes = total;
         _emitProgress(task, progressInterval, onProgress);
       }
-      // 完整度校验：服务器给出 Content-Length 但实际字节不足 → 流被静默截断。
-      // 不提升为最终文件，抛异常走重试/清理路径，避免残缺文件被当「已缓存」。
-      if (expectedTotal != null && expectedTotal > 0 && received < expectedTotal) {
-        throw DownloadException(
-          '续传不完整（${_formatBytes(received)}/${_formatBytes(expectedTotal)}），自动续传重试',
-        );
-      }
-      // 续传结束后用实际累计字节数作为 totalBytes，与 downloadedBytes 一致。
-      task.totalBytes = received;
     } finally {
       await raf.close();
     }
+    // [dl-dup 2026-12-08 K90] 超长 = 并发写污染，文件必坏：丢弃 .tmp 让重试
+    // 循环整段干净重下（raf 关闭后再删）。
+    if (expectedTotal != null && expectedTotal > 0 && received > expectedTotal) {
+      try {
+        await file.delete();
+      } catch (_) {}
+      throw DownloadException(
+        '续传写入超长（${_formatBytes(received)}/${_formatBytes(expectedTotal)}），文件已丢弃，自动重试',
+      );
+    }
+    // 完整度校验：服务器给出 Content-Length 但实际字节数不足 → 流被静默截断。
+    // 不提升为最终文件，抛异常走重试/清理路径，避免残缺文件被当「已缓存」。
+    if (expectedTotal != null && expectedTotal > 0 && received < expectedTotal) {
+      throw DownloadException(
+        '续传不完整（${_formatBytes(received)}/${_formatBytes(expectedTotal)}），自动续传重试',
+      );
+    }
+    // 续传结束后用实际累计字节数作为 totalBytes，与 downloadedBytes 一致。
+    task.totalBytes = received;
   }
 
   void _emitProgress(

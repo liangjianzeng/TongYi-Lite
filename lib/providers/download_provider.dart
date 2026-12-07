@@ -90,9 +90,13 @@ class DownloadNotifier extends StateNotifier<Map<String, DownloadTask>> {
   Future<void> startDownload(ModelConfig model) async {
     final existing = state[model.id];
     if (existing != null && existing.state == DownloadState.completed) return;
-    // Don't restart a download that is already active (downloading/paused) here.
+    // Don't restart a download that is already active (downloading/verifying/
+    // paused) here. [dl-dup 2026-12-08 K90] verifying 也必须拦：sha 校验要跑
+    // 几分钟，窗口期内重复触发会放行第二个循环，双循环并发写同一 .tmp
+    // （超长 tmp 事故根因）。
     if (existing != null &&
         (existing.state == DownloadState.downloading ||
+         existing.state == DownloadState.verifying ||
          existing.state == DownloadState.paused)) {
       return;
     }
