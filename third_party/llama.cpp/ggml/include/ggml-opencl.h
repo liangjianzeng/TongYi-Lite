@@ -54,6 +54,10 @@ GGML_BACKEND_API void ggml_cl_svm_memcpy_async(void * dst_svm, const void * src_
 //               (SVMMemcpy host->FGSVM crashes the 740 libCB submission thread)
 //   0           legacy preadv-writes-SVM + SVMMemcpy + SVM-pointer pack (A/B only)
 GGML_BACKEND_API int ggml_cl_svm_upload_mode(void);
+// [moe-cap-gate 2026-12-07] 能力查询：该 OpenCL 设备能否在 GPU 上跑 MoE 专家
+// GEMM（镜像 moe_admission_gate 默认姿态：Adreno A7X 之前代际准入默认关）。
+// jni 装载前用它把「GPU 跑不了 MoE」的模型自动落纯 CPU 标准图。
+GGML_BACKEND_API bool ggml_backend_opencl_moe_supported(ggml_backend_dev_t dev);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_opencl_reg(void);
 

@@ -22562,6 +22562,40 @@ int ggml_cl_svm_upload_mode(void) {
     return 0;
 }
 
+// [moe-cap-gate 2026-12-07] 能力查询：该 OpenCL 设备能否在 GPU 上跑 MoE 专家
+// GEMM。镜像 moe_admission_gate（tongyi_route_table.cpp）的默认姿态：Adreno
+// A7X 之前代际 MoE 内核准入默认关（gen_a6x_default_off），iq3_xxs 一类量化
+// 更连 batched 内核都没有。K40 四形态实证 2026-12-07：MoE 走 GPU 分支 = 专家
+// 层沉 CPU 岛 = 逐层 CPU↔GPU 同步税（Form D 736 tok prefill >400s 无首 token），
+// 纯 CPU 标准图端到端约 8 倍。非 Adreno 设备不设闸（返回 true）。
+bool ggml_backend_opencl_moe_supported(ggml_backend_dev_t dev) {
+    if (dev == nullptr || dev->iface.get_name != ggml_backend_opencl_device_get_name) {
+        return false;   // 非 OpenCL 设备：本查询不认领
+    }
+    ggml_backend_opencl_context * backend_ctx = ggml_cl_init(dev);
+    if (backend_ctx == nullptr) {
+        return true;    // 判不了就不设闸（fail-open，避免误伤桌面等设备）
+    }
+    if (backend_ctx->gpu_family != GPU_FAMILY::ADRENO) {
+        return true;    // 非 Adreno：MoE 内核覆盖另论，不在本闸范围
+    }
+    // 诊断覆写：GGML_OPENCL_MOE_FORCE_A7X=1 强制 A7X 准入姿态（与后端侧同名
+    // env 同源），供老代际设备跑槽库形态做输出不变性自测；出货路径不受影响。
+    if (const char * e = getenv("GGML_OPENCL_MOE_FORCE_A7X"); e && e[0] == '1') {
+        return true;
+    }
+    switch (backend_ctx->adreno_gen) {
+        case ADRENO_GPU_GEN::A7X:
+        case ADRENO_GPU_GEN::A8X:
+        case ADRENO_GPU_GEN::X1E:
+        case ADRENO_GPU_GEN::X2E:
+            return true;
+        default:
+            // A6X / ADRENO_UNKNOWN：准入门默认关（K40 = Adreno 650 = A6X）
+            return false;
+    }
+}
+
 void ggml_cl_moe_q3k_ensure_planes(struct ggml_tensor * soa) {
     if (soa == nullptr || soa->buffer == nullptr || soa->extra != nullptr) {
         return;
