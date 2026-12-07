@@ -662,8 +662,8 @@ struct InferenceEngine {
                 LOGI("split-MoE: LLAMA_MOE_BANK override -> %d", moe_bank);
             }
         }
-        const bool split_moe = moe_manifest && moe_manifest[0] != '\0' && moe_bank > 0;
-        if (split_moe) {
+        const bool split_moe_wanted = moe_manifest && moe_manifest[0] != '\0' && moe_bank > 0;
+        if (split_moe_wanted) {
             model_params.moe_experts_path = moe_manifest;
             model_params.moe_slot_bank    = moe_bank;
             // ---- decode 预取配方（2026-10-16，830 App 2.9 vs harness 8.46 根因修复）----
@@ -723,7 +723,6 @@ struct InferenceEngine {
                 LOGI("split-MoE prefetch envs already present, not overriding");
             }
             LOGI("split-MoE enabled: manifest=%s bank=%d", moe_manifest, moe_bank);
-            reportLoadingLog("智能 MoE 加载: 开启 ✓（专家按需流式读入 + 解码预取，dense 常驻）");
         }
 
         // GPU offloading policy (driven by the UI toggle + layer setting):
@@ -821,6 +820,22 @@ struct InferenceEngine {
             LOGI("GPU acceleration disabled by user -> pure CPU");
             reportLoadingLog("已关闭 GPU 加速，使用 CPU 推理");
         }
+
+        // [cpu-moe-branch 2026-12-07] 引擎按 GPU 状态分支推理逻辑：纯 CPU
+        // （用户关 / 强制 cpu / 后端回落）走标准图——专家 mmap 常驻 + 官方
+        // CPU mul_mat_id 内核；GPU 分支保留 split-MoE 槽库。同机实证
+        // （K40 2026-12-07 同 GGUF）：官方 CPU-only tg 1.30 t/s / pp 2.81 t/s，
+        // 槽库栈 decode 0.2-0.7 t/s——纯 CPU 下槽库是负资产，标准图是正解。
+        const bool split_moe = split_moe_wanted && effective_gpu_layers > 0;
+        if (split_moe_wanted && !split_moe) {
+            model_params.moe_experts_path = nullptr;
+            model_params.moe_slot_bank = 0;
+            LOGI("split-MoE: pure-CPU run -> standard graph (experts mmap-resident + CPU kernels)");
+            reportLoadingLog("CPU 推理：标准 MoE 图（专家 mmap 常驻 + CPU 内核）");
+        } else if (split_moe) {
+            reportLoadingLog("智能 MoE 加载: 开启 ✓（专家按需流式读入 + 解码预取，dense 常驻）");
+        }
+
         // Pin the chosen device explicitly via model_params.devices.
         // CRITICAL: without this, llama.cpp's default device selection applies
         // an iGPU de-dup workaround (llama.cpp src/llama.cpp ~line 260) that
