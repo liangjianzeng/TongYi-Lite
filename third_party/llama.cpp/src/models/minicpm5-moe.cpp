@@ -88,6 +88,15 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
     };
     const int64_t prefill_cap = moe_slot ? moe_slot_bank_size() : 0;
 
+    // [layer-isolated 2026-12-07] 每层独占槽切片：shared base 只作分配容器，
+    // 每层视图落在自己的 [j*prefill_cap, (j+1)*prefill_cap) 段内；跨层覆盖消失，
+    // 运行时缓存得以跨 token 存活（LLAMA_MOE_LAYER_ISOLATED=1）。
+    // 与 decode 窗口互斥（dec 窗口偏移假设共享布局）。
+    const bool iso = moe_slot && !dec_enabled && [] {
+        const char * e = std::getenv("LLAMA_MOE_LAYER_ISOLATED");
+        return e && *e && *e != '0';
+    }();
+
     const llm_tensor fam_ids[3] = {
         LLM_TENSOR_FFN_GATE_EXPS, LLM_TENSOR_FFN_UP_EXPS, LLM_TENSOR_FFN_DOWN_EXPS,
     };
@@ -113,7 +122,8 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
                     group_total += width_of(il);
                 }
                 group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                    dec_enabled ? (prefill_cap + group_total) : prefill_cap;
+                    dec_enabled ? (prefill_cap + group_total)
+                    : (iso ? (int64_t) kv.second.size() * prefill_cap : prefill_cap);
             }
         }
     }
@@ -248,6 +258,10 @@ void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
                     ggml_tensor * t = layers[members[j]].*fams[fi].pf;
                     if (t) {
                         ml.alias_expert_slot_tensor(t, base);
+                        if (iso) {
+                            // 移到本层独占切片（字节偏移），不再与 leader 共享 [0, prefill_cap)
+                            t->view_offs = (size_t) j * prefill_cap * (size_t) e->bytes_per_expert;
+                        }
                     }
                 }
 

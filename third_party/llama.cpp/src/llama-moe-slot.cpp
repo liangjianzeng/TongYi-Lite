@@ -537,6 +537,20 @@ struct llama_moe_slot_runtime::impl {
     bool wire_failed = false;
     ggml_backend_buffer_t wire_buf = nullptr;
     size_t wire_seg = 0;
+    // [k40-fullgpu 2026-12-06] LLAMA_MOE_GPU_SLOTMAP=1 全GPU方案：expert->slot 反查表
+    // 放普通 OpenCL 缓冲，图内 id->slot 用 GPU get_rows（消 CPU gather 节点 => 零切换）。
+    // 每 token 首层填全表、每层逐段 tensor_set 上传（不用未使用 tensor，避免 sched 断言）。
+    bool inv_failed = false;
+    ggml_backend_buffer_t inv_buf = nullptr;
+    size_t inv_total = 0;
+    int inv_first = -1;
+    std::vector<int32_t> inv_stage;
+    // [k40-fullgpu 2026-12-07] 持久反查表张量：模型加载期建一次（inv_ctx 持有结构体、
+    // inv_buf 持有数据），跨 4 次建图复用，get_rows 直接引用——对齐「权重张量」的成熟形态
+    // （外来 ctx + 已分配 buffer + 图内引用），避开每-build 造 leaf 的图状态破坏。
+    // 数据每 token 由 prefetch 侧刷新（见 update_gpu_slotmap），图结构不动。
+    ggml_context * inv_ctx = nullptr;
+    std::vector<ggml_tensor *> inv_tabs;  // [layer] -> 持久 [1, n_exp] I32 表；稠密层为 null
     struct binding {
         ggml_tensor * tensor = nullptr;
         const llama_moe_experts_entry * entry = nullptr;
@@ -868,6 +882,28 @@ struct llama_moe_slot_runtime::impl {
             if (layer.enabled && !layer.pack_ok && layer.pack_seg) {
                 n_pack_seg++;
             }
+        }
+        iso_mode = [] {
+            const char * e = std::getenv("LLAMA_MOE_LAYER_ISOLATED");
+            return e && *e && *e != '0';
+        }();
+        if (iso_mode) {
+            // [iso-race-fix 2026-12-07] iso × lookahead prefetch 竞态：iso 缓存
+            // 跨 token 存活后，预读 worker 的「认领 kSlotPending → 写盘 → 发布」
+            // 窗口与 GPU 读槽交错，K40 实证 iso=1+pf=8 三次跑乱码（乱码点
+            // token 1/12/25 不定）、iso=1+pf=0 与 iso=0+pf=8 均正确。iso 的
+            // 跨 token 缓存本就使 miss 稀少，预读边际收益小——正确性优先，
+            // iso 开启时强制 lookahead prefetch 归零（在 lookahead.init 之前
+            // 改 env，单一事实源；iso 与 decode 窗口互斥，模型侧 c+K 窗口
+            // 张量在 iso 下不消费，尺寸分歧无害）。
+            if (const char * pf = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH");
+                    pf && pf[0] != '\0' && pf[0] != '0') {
+                setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH", "0", 1);
+                moe_log("layer-isolated: forcing lookahead prefetch off（iso×prefetch 竞态，"
+                        "K40 2026-12-07 乱码归因：iso1+pf8 乱 / iso1+pf0 对 / iso0+pf8 对）");
+            }
+            moe_log("layer-isolated: on（每层独占 %d 槽切片；每步 clear 关，prefill→decode 边界清一次）",
+                    (int) n_slots);
         }
         moe_log("init pack=%s pack_layers=%d/%d bank=%d bankgpu=%s shared=%s experts=%d io_threads=%d stride0=%zu preadv=on park_window=%s",
             n_pack_ok == n_enabled && n_enabled > 0 ? "on" : (n_pack_ok > 0 ? "partial" : (n_pack_seg > 0 ? "seg" : "off")),
@@ -1513,6 +1549,11 @@ struct llama_moe_slot_runtime::impl {
 
     ~impl() {
         if (wire_buf) { ggml_backend_buffer_free(wire_buf); wire_buf = nullptr; }
+        // 先释放持久反查表结构体（inv_ctx arena），再释放其数据缓冲；ggml_free 不碰
+        // buffer（buffer 独立引用计数），无 double-free。
+        if (inv_ctx) { ggml_free(inv_ctx); inv_ctx = nullptr; }
+        inv_tabs.clear();
+        if (inv_buf) { ggml_backend_buffer_free(inv_buf); inv_buf = nullptr; }
         // 兜底：正常路径上 trigger 节点（process_deferred）已把每层批次 join 掉，
         // 这里只防「异常退出图执行」的极端情况 —— 线程体捕获 `this`，析构前必须收干净。
         for (auto & b : defer_batches) {
@@ -2503,6 +2544,12 @@ struct llama_moe_slot_runtime::impl {
     int n_enabled = 0;
     int n_pack_ok = 0;
     bool shared_bank = false;
+
+    /// [layer-isolated 2026-12-07] 每层独占槽切片（minicpm5 post-pass 按层分发
+    /// view_offs）：跨层覆盖消失后跳过每步 clear_layer_cache，缓存跨 token 存活；
+    /// 仅在 prefill→decode 相位边界清一次。LLAMA_MOE_LAYER_ISOLATED=1。
+    bool iso_mode = false;
+    bool last_phase_prefill = false;
     // 按层 decode 缓存：每层分到 [layer*W, (layer+1)*W) 一段私有 slot 窗口，
     // 窗口内 LRU 跨 token 保留。prefill 不用窗口（一层要用 100+ 专家，装不下 W），
     // 仍然是「整块 bank + 每层清空」。
@@ -2899,6 +2946,106 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
     if (!uses_layer(layer)) {
         return expert_ids;
     }
+    // [k40-fullgpu 2026-12-06] 全GPU方案：id->slot 改 GPU get_rows，反查表在普通
+    // OpenCL 缓冲。首层每 token 填全表，每层把本层段 tensor_set 上传，图内零 CPU 节点。
+    static const bool gpu_slotmap = []() {
+        const char * e = std::getenv("LLAMA_MOE_GPU_SLOTMAP");
+        return e && e[0] == '1';
+    }();
+    if (gpu_slotmap) {
+        auto & st = pimpl->layers[(size_t) layer];
+        const int64_t n_exp = (int64_t) st.expert_to_slot.size();
+        // GPU get_rows 反查仅 decode（n_tokens==1）且 I32 ids。prefill n_tokens>1 时
+        // get_rows 断言 a->ne[2]==b->ne[1] 要求表带 token 维，反查表无 token 维 -> 回退 CPU。
+        const bool gpu_ok = expert_ids != nullptr && expert_ids->ne[1] == 1 &&
+                            expert_ids->type == GGML_TYPE_I32;
+        if (n_exp > 0 && gpu_ok) {
+            const size_t seg = ((size_t) n_exp * sizeof(int32_t) + 255) / 256 * 256;
+            const size_t nlay = pimpl->layers.size();
+            const size_t seg_i = seg / sizeof(int32_t);
+            if (pimpl->inv_buf == nullptr && !pimpl->inv_failed) {
+                ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                ggml_backend_buffer_type_t bt = dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
+                if (bt != nullptr) {
+                    ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(bt, nlay * seg);
+                    if (b != nullptr) { pimpl->inv_buf = b; pimpl->inv_total = nlay * seg; }
+                    else { pimpl->inv_failed = true; }
+                } else { pimpl->inv_failed = true; }
+            }
+            if (pimpl->inv_buf != nullptr) {
+                if (pimpl->inv_first < 0) {
+                    for (size_t i = 0; i < nlay; ++i) {
+                        if (pimpl->layers[i].enabled) { pimpl->inv_first = (int) i; break; }
+                    }
+                    if (pimpl->inv_first < 0) { pimpl->inv_first = layer; }
+                }
+                if (layer == pimpl->inv_first) {
+                    pimpl->inv_stage.assign(nlay * seg_i, 0);
+                    for (size_t i = 0; i < nlay; ++i) {
+                        auto & si = pimpl->layers[i];
+                        // 稠密层 expert_to_slot 为空（init 时 continue 跳过），不解引用。
+                        if (si.expert_to_slot.empty()) { continue; }
+                        int32_t * dst = pimpl->inv_stage.data() + i * seg_i;
+                        std::lock_guard<std::mutex> lk(si.mutex);
+                        const int64_t m = std::min<int64_t>(n_exp, (int64_t) si.expert_to_slot.size());
+                        for (int64_t e = 0; e < m; ++e) {
+                            dst[e] = si.expert_to_slot[(size_t) e] >= 0 ? si.expert_to_slot[(size_t) e] : 0;
+                        }
+                    }
+                    // [k40-fullgpu] 持久反查表张量：一次建好（no_alloc ctx 放结构体，数据
+                    // alloc 进 inv_buf 各层段），跨 4 次建图复用，get_rows 直接引用——对齐
+                    // 权重张量成熟形态，避开每-build 造 leaf 破坏图状态。稠密层无表（null）。
+                    if (pimpl->inv_ctx == nullptr) {
+                        ggml_init_params params = {
+                            /*.mem_size   =*/ (nlay + 4) * ggml_tensor_overhead() + 512,
+                            /*.mem_buffer =*/ NULL,
+                            /*.no_alloc   =*/ true,
+                        };
+                        pimpl->inv_ctx = ggml_init(params);
+                    }
+                    if (pimpl->inv_ctx != nullptr && pimpl->inv_tabs.empty()) {
+                        char * ib = (char *) ggml_backend_buffer_get_base(pimpl->inv_buf);
+                        pimpl->inv_tabs.assign(nlay, nullptr);
+                        if (ib != nullptr) {
+                            for (size_t i = 0; i < nlay; ++i) {
+                                auto & si = pimpl->layers[i];
+                                if (si.expert_to_slot.empty()) { continue; }
+                                ggml_tensor * t = ggml_new_tensor_2d(pimpl->inv_ctx, GGML_TYPE_I32,
+                                    1, (int64_t) si.expert_to_slot.size());
+                                if (t == nullptr) { continue; }
+                                if (ggml_backend_tensor_alloc(pimpl->inv_buf, t, ib + i * seg)
+                                        != GGML_STATUS_SUCCESS) {
+                                    t = nullptr;
+                                }
+                                pimpl->inv_tabs[i] = t;
+                            }
+                        }
+                    }
+                }
+                // 用持久表（不再每-build 造 leaf）。数据每次建图从 inv_stage 刷新；每 token
+                // 的活刷新走 update_gpu_slotmap（下一步实现），图结构不变。
+                ggml_tensor * tab = ((size_t) layer < pimpl->inv_tabs.size())
+                    ? pimpl->inv_tabs[(size_t) layer] : nullptr;
+                char * inv_base = (char *) ggml_backend_buffer_get_base(pimpl->inv_buf);
+                if (tab != nullptr && inv_base != nullptr && expert_ids != nullptr &&
+                    !pimpl->inv_stage.empty()) {
+                    // 表为 [1, n_exp]：ne0=1（行长），ne1=n_exp（被索引维）。get_rows 的 i32
+                    // kernel 按 src0 + r*nb01 取行，nb01=ne0*4=4 -> inv_stage[expert_id]。
+                    ggml_backend_tensor_set(tab, pimpl->inv_stage.data() + (size_t) layer * seg_i,
+                                            0, (size_t) n_exp * sizeof(int32_t));
+                    ggml_tensor * rows = ggml_get_rows(ctx, tab, expert_ids);
+                    if (rows != nullptr) {
+                        ggml_tensor * out2 = ggml_reshape_2d(ctx, rows,
+                            expert_ids->ne[0], expert_ids->ne[1]);
+                        if (out2 != nullptr) {
+                            ggml_set_name(out2, "ffn_moe_slots_gpu");
+                            return out2;
+                        }
+                    }
+                }
+            }
+        }
+    }
     ggml_tensor * pred = pimpl->lookahead_pending;
     pimpl->lookahead_pending = nullptr;
     ggml_tensor * out = (pimpl->lookahead.enabled && pred)
@@ -3035,12 +3182,20 @@ void llama_moe_slot_runtime::process(
     // 清空，跨轮复用无从谈起（实测那样会让窗口命中率归零）。
     pimpl->was_window = window_mode;
 
-    if (pimpl->shared_bank && !window_mode) {
+    if (pimpl->iso_mode && !window_mode) {
+        // [layer-isolated 2026-12-07] 每层独占切片 → 跨层覆盖不存在，缓存跨 token
+        // 存活正是本模式的全部意义。只在 prefill→decode 相位边界清一次（prefill
+        // 时代的映射指向旧数据，作废）。
+        if (pimpl->last_phase_prefill && expert_ids->ne[1] <= 1) {
+            llama_moe_slot_runtime::impl::clear_layer_cache(state);
+        }
+    } else if (pimpl->shared_bank && !window_mode) {
         // [moe-cache 2026-12-05 revert] 曾尝试改成「仅阶段边界清」让缓存跨 token
         // 存活——**错误**：moe_groups 的 prefill 槽区是跨层共享池（同量化组的层
         // alias 同一块 base，见 minicpm5-moe.cpp 后处理），层 A 的缓存槽会被层 B
         // 的安装覆盖，存活缓存会读到别层权重。跨 token 缓存的正解是窗口模式
-        // （每层独立 decode 窗口），其错槽 bug 另案修。
+        // （每层独立 decode 窗口），其错槽 bug 另案修。iso 模式（每层独占切片）
+        // 从根上消除覆盖后，上面的分支接管。
         llama_moe_slot_runtime::impl::clear_layer_cache(state);
     }
     std::vector<int32_t> experts;
@@ -3437,6 +3592,8 @@ void llama_moe_slot_runtime::process(
         pimpl->write_i32_ids(slot_ids, slots);
         pimpl->writeids_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
     }
+
+    pimpl->last_phase_prefill = expert_ids->ne[1] > 1;
 }
 
 /// A2 的 phase B：把 phase A 里被延后的缺失专家读进来，并发布到窗口。
