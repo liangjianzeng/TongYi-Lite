@@ -134,6 +134,17 @@
   测试把 About 页引擎串钉到 `third_party/llama.cpp/CMakeLists.txt` 的 `LLAMA_VERSION`
   （`version_consistency_test.dart` 新节——换树漏同步直接红）；JNI 日志横幅
   `BUILD 20261016 V0.3.3` 同批更新为 `BUILD 20261209 V0.4.0`（同为陈旧串，纯日志）。
+- **幽灵模型防御（2026-12-09 小米13 事故，用户当场发现）**：设备设置里
+  `defaultModelId` 为历史残留（测试时代 `minicpm5-2b-q4k`——模型目录从未有过此
+  id，磁盘孤儿文件却存在）→ 启动自动加载只查文件存在性、不查目录成员，孤儿模型
+  每次开屏被静默加载占住内存；切换确认框显示裸 id（用户在模型列表找不到它，
+  误认为「加载了列表里没有的模型」），而确认框取消路径静默中止零日志，只能靠
+  「日志缺席」反推。四处最小防御：① auto-load 前校验 `defaultModelId` 目录成员
+  身份，孤儿 id 跳过 + 留痕日志（`home_screen`）；② `currentModelName` 目录查
+  不到时显示「未知目录模型（id）」而非裸 id（`model_provider`）；③ `loadModel`
+  引擎忙拒绝路径补日志；④ 切换确认框取消路径补日志（`model_management`）。
+  设备侧同步清理：小米13 孤儿文件删除（sha256 `4e8c75df…` 与目录任何档位不
+  匹配，无法改名挽救，释放 1.5GB）+ 默认模型改由用户 UI 星标重设。
 
 ### 验证（四门收口——2026-12-09 单轮实机测试，全门通过）
 

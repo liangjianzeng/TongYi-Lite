@@ -28,6 +28,7 @@ import '../services/model_storage_service.dart';
 import '../providers/shared_providers.dart';
 import '../providers/context_usage_provider.dart' show contextUsageProvider;
 import '../models/agent_persona.dart' show AgentPersona, kStandardPersonaId;
+import '../models/model_catalog.dart';
 import '../agent/goal/goal_store.dart'
     show GoalStore, GoalState, GoalStatus, PlanStepStatus;
 import '../agent/dev/dev.dart'
@@ -292,6 +293,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       await InferenceService().initialize();
     } catch (e) {
       debugPrint('[Home] InferenceService init failed, skipping auto-load: $e');
+      return;
+    }
+
+    // 目录校验：defaultModelId 可能是历史残留（如测试时代的 id）指向「孤儿
+    // 缓存」——文件在、但模型目录里没有这一行，界面上不可见也无法管理；静默
+    // 自动加载会让幽灵模型占住内存（切换确认框/状态栏冒出裸 id，用户在列表
+    // 里找不到这个模型——2026-12-09 小米13 事故）。孤儿 id：跳过 + 留痕，
+    // 由用户到模型管理页重设默认。
+    final catalog = await loadModelCatalog();
+    if (!catalog.any((m) => m.id == defaultId)) {
+      debugPrint('[Home] defaultModelId=$defaultId 不在模型目录（孤儿缓存），'
+          '跳过自动加载；请到模型管理页重设默认模型');
       return;
     }
 
