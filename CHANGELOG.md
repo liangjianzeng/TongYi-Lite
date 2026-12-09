@@ -96,6 +96,45 @@
 
 ---
 
+## [0.4.0] — 2026-12-09（versionCode 37）
+
+### Changed
+
+- **llama.cpp fork 基线升级 v0.9.0 → v1.1.1**（`third_party/llama.cpp`，上游锚点
+  `cd959bae9` → `1579b02545`；P1 树级换基 3243 文件 + P2 三方合并（`git merge-file --diff3`）
+  116 文件 + P3/P4 适配）：
+  - **API 漂移适配（P4 编译门）**：`build_moe_ffn` 双重载对齐 v1.1.1（21→18 / 26→23 参，删
+    `up/gate/down_exps_s` 死参数——全树 94 个模型调用点中 argc 16-18 者均按 v1.1.1 语义在这
+    三位传 `selected_experts_in/post_exp_norm/post_exp_norm_eps`，无一调用方传 `_s`）；fork
+    `build_lora_mm_id` 保留实现（plain `ggml_mul_mat_id` + 手动 w_s 缩放路径，shipping 恒
+    nullptr 行为不变），签名恢复 `w_s/slots` 默认值——纯上游 3 参调用点（granite-switch /
+    k2-horizon）直通过；minicpm5-moe `build_ffn` ×2 调用点 14→11 参（v1.1.1 删 up/gate/down_s，
+    原实参均 nullptr，语义等价）；minicpm5-moe `build_attn` 12→11 参（v1.1.1 attn_kv 重载删
+    `wo_s`）；clover-moe k/v 头数不匹配 repeat 块随上游迁移**整块删除**——`fused_gdn_ar/ch`
+    机制 v1.1.1 已整体移除（cparams 成员 + probe resolve 均消失），上游自己的 clover-moe /
+    qwen35 / clef 同区域全部删块，`build_recurrent_attn`（delta-net-base）在 v1.1.1 GDN op 层
+    原生处理头数不匹配（P5 对拍验证点：clover/qwen35 prefill × num_k_heads≠num_v_heads；
+    回退方案 = qwen3next 无门控条件 repeat 模式）。
+  - **Vulkan 构建链修复（P4）**：v1.1.1 `ggml-vulkan` 真链 `SPIRV-Headers::SPIRV-Headers`
+    （v0.9.0 未链该 imported target，路径检查从未触发），Generate 期
+    `Imported target ... includes non-existent path` 命中组装脚本大写 `Include/` 与上游 config
+    声明 `${prefix}/include` 的小写错位——按 v1.1.1 官方出口在 app CMakeLists 设
+    `GGML_VULKAN_SPIRV_INCLUDE_DIR`，`tool/setup_vulkan_sdk.sh` 增补 `ln -sfn Include` 小写 symlink。
+  - **KleidiAI**：vendor v1.32.0 恰为 v1.1.1 要求版本，`FETCHCONTENT_SOURCE_DIR_KLEIDIAI`
+    覆盖机制不变。
+- **版本号 0.3.9+36 → 0.4.0+37**：三处同步（pubspec 单一真源 / About 页 `_appVersion` /
+  插件宿主 `kPluginHostAppVersion`），gradle 构建期派生不变，`test/meta/version_consistency_test.dart`
+  钉住（README 徽章 / 本文件最新节 / 版本表同批跟进）。
+
+### 验证（P4→P5 门，结果收尾补记）
+
+- 编译门（arm64-v8a debug native）：P4 构建日志归档（收尾时随决策记录入 docs/）。
+- 内核门 / 参数门 / 基准门 + K40（8b1e8747）/ K90 真机基线对拍（P5 单轮）：偏差 >±10% 阻断发版。
+- fork shipping 配置保持：LLAMA_MOE_BANK=32 / LOOKAHEAD_PREFETCH=8 / TONGYI_NO_PREFILL_WARMUP=1 /
+  GPU_SLOTMAP=0 / LOG_EVERY_STEP=1 / LAYER_ISOLATED=1；env 面零删减（P2 判例：env 开关必须原样存活）。
+
+---
+
 ## [0.3.9] — 2026-11-09（versionCode 32）
 
 ### 🖥️ 智能体对话区重构（UI 三期：C 快赢 / A 治本 / B 交互）

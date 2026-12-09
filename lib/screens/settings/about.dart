@@ -24,7 +24,7 @@ class _buildAboutTab extends StatelessWidget {
 // AGP 依赖，故不引插件动态读取，直接用此常量——代价是它需要人（或发版
 // 流程）手动跟上，由 test/meta/version_consistency_test.dart 钉住：
 // 忘了同步=红。（历史：0.3.8/0.3.9 两次发版这里都停在 0.3.7。）
-const _appVersion = '0.3.9';
+const _appVersion = '0.4.0';
 
 /// GitHub 项目主页地址（README 介绍与使用说明）。
 const _githubUrl = 'https://github.com/liangjianzeng/TongYi-Lite';

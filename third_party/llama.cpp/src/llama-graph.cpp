@@ -1895,13 +1895,17 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     n_embd_head_v    (hparams.n_embd_head_v()),
     n_embd_v_gqa     (hparams.n_embd_v_gqa()),
     n_expert         (hparams.n_expert),
-    // fork（保留）：warmup 时把 n_expert_used 扩到全量用于给 compute buffer 定尺寸 ——
-    // 但仅在全量专家权重路径下有意义。slot 模式（moe_slots 非空）下专家权重不进 compute
-    // buffer（独立 slot 张量），扩到全量反而让 warmup 去解析全部专家的 slot 映射，故保持
-    // 真实 top-k。上游 v1.1.1 改为逐层 n_expert_used(il) 限界（见 build_moe_ffn），与此
-    // 构造期扩展并存；RISK(P5)：slot 模式 warmup 尺寸需真机复核。
-    n_expert_used    (cparams.warmup && params.moe_slots == nullptr ? hparams.n_expert
-                      : hparams.n_expert_used()),
+    // [P4 2026-12-09 v1.1.1 升级决策] fork 原行为：
+    //   n_expert_used (cparams.warmup && params.moe_slots == nullptr ? hparams.n_expert
+    //                     : hparams.n_expert_used())
+    // （warmup 时扩到全量专家给 compute buffer 定尺寸）。v1.1.1 上游整体移除 warmup 机制
+    // （llama-cparams.h 成员 + set_warmup + DEPRECATED llama_set_warmup C API 全消失）；
+    // fork 基线 git grep 证实全树源码零 set_warmup 调用方（仅旧 probe 二进制命中），app
+    // JNI 亦不引用 → shipping 中 cparams.warmup 恒 false，该扩展从未生效，有效行为恒为
+    // hparams.n_expert_used()。故直接采 v1.1.1 同位行（行为同一）；MoE 图尺寸由
+    // build_moe_ffn 的逐层限界覆盖。TONGYI_NO_PREFILL_WARMUP 系 app 侧旋钮
+    // （tongyilite_jni.cpp:1678，控 app 自身 prefill warmup decode），与此无关，env 面零删减。
+    n_expert_used    (hparams.n_expert_used()),
     freq_base        (cparams.rope_freq_base),
     freq_scale       (cparams.rope_freq_scale),
     ext_factor       (cparams.yarn_ext_factor),
@@ -2530,9 +2534,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                  int   il,
          ggml_tensor * probs_in,
          ggml_tensor * gate_up_exps,
-         ggml_tensor * up_exps_s,
-         ggml_tensor * gate_exps_s,
-         ggml_tensor * down_exps_s,
+         // [P4 2026-12-09] 对齐 v1.1.1（21→18 参）：删 up/gate/down_exps_s（死参数，见头文件注）
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps) const {
@@ -2553,9 +2555,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs_in,
         gate_up_exps,
         /* gate_up_exps_b */ nullptr,
-        up_exps_s,
-        gate_exps_s,
-        down_exps_s,
         selected_experts_in,
         post_exp_norm,
         post_exp_norm_eps
@@ -2583,9 +2582,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * probs_in,
          ggml_tensor * gate_up_exps,
          ggml_tensor * gate_up_exps_b,
-         ggml_tensor * up_exps_s,
-         ggml_tensor * gate_exps_s,
-         ggml_tensor * down_exps_s,
+         // [P4 2026-12-09] 对齐 v1.1.1（26→23 参）：删 up/gate/down_exps_s；
+         // 下方 build_lora_mm_id 调用点的 w_s 实参随之改传 nullptr（shipping 恒 nullptr，行为不变）
          ggml_tensor * selected_experts_in,
          ggml_tensor * post_exp_norm,
                float   post_exp_norm_eps) const {
@@ -2815,12 +2813,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
-            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, seg_cur, ids_seg, up_exps_s, slots); // [n_ff*2, k, n_tokens]
+            // [P4] w_s 实参改 nullptr：up_exps_s 已随 v1.1.1 签名删除（shipping 恒 nullptr，行为不变）
+            ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, seg_cur, ids_seg, nullptr, slots); // [n_ff*2, k, n_tokens]
             cb(gate_up, "ffn_moe_gate_up", il);
-
-            if (up_exps_s) {
-                cb(gate_up, "ffn_moe_gate_up_scaled", il);
-            }
 
             if (gate_up_exps_b) {
                 gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids_seg);
@@ -2834,12 +2829,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
         } else {
             // separate gate and up path
-            up = build_lora_mm_id(up_exps, seg_cur, ids_seg, up_exps_s, slots); // [n_ff, k, n_tokens]
+            up = build_lora_mm_id(up_exps, seg_cur, ids_seg, nullptr, slots); // [n_ff, k, n_tokens]
             cb(up, "ffn_moe_up", il);
-
-            if (up_exps_s) {
-                cb(up, "ffn_moe_up_scaled", il);
-            }
 
             if (up_exps_b) {
                 up = ggml_add_id(ctx0, up, up_exps_b, ids_seg);
@@ -2847,14 +2838,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps) {
-                seg_cur = build_lora_mm_id(gate_exps, seg_cur, ids_seg, gate_exps_s, slots); // [n_ff, k, n_tokens]
+                seg_cur = build_lora_mm_id(gate_exps, seg_cur, ids_seg, nullptr, slots); // [n_ff, k, n_tokens]
                 cb(seg_cur, "ffn_moe_gate", il);
             } else {
                 seg_cur = up;
-            }
-
-            if (gate_exps_s) {
-                cb(seg_cur, "ffn_moe_gate_scaled", il);
             }
 
             if (gate_exps_b) {
@@ -2959,17 +2946,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 amax_src1 = build_amax_src1_f16(seg_cur);
                 src1_for_down = amax_src1.res;
             }
-            experts = build_lora_mm_id(down_exps, src1_for_down, ids_seg, down_exps_s, slots); // [n_embd, k, n_tokens]
+            experts = build_lora_mm_id(down_exps, src1_for_down, ids_seg, nullptr, slots); // [n_embd, k, n_tokens]
             cb(experts, "ffn_moe_down", il);
             if (amax_src1.scale_s) {
                 experts = ggml_mul(ctx0, experts, amax_src1.scale_s);
             }
         }
 
-        if (down_exps_s) {
-            cb(experts, "ffn_moe_down_scaled", il);
-        }
-
+        // [P4] 删 if (down_exps_s) 调试命名块（参数已随 v1.1.1 签名删除，死代码）
         if (down_exps_b) {
             experts = ggml_add_id(ctx0, experts, down_exps_b, ids_seg);
             cb(experts, "ffn_moe_down_biased", il);
@@ -3506,16 +3490,18 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // 判据用 k 的 ggml 类型而非 rows!=null：f16 缓存开 fused_kv_rows 时 rows 同样
     // 非空（rows 只是 FA 的流式 gather），误判会把 f16 模型的 decode 旁路性能腿掐死。
     // 量化 KV + kq_b（Q-bias）是图形层无法两立的组合，显式 ABORT 而非乱码。
+    // [P4] v1.1.1 把 mha 层 kq_b 参数改名 bias（语义同：KQ bias，见下方 bias_dense/kq_bias
+    // 应用块与 v1.1.1 "the KV values and the KQ bias are padded" 注），本 fork R-278c 块旧名同步。
     static const bool fa_decode_force = [] {
         const char * e = getenv("GGML_OPENCL_FA_DECODE");
         return e && e[0] == '1';
     }();
     const bool kv_quantized = ggml_is_quantized(k->type) || ggml_is_quantized(v->type);
-    if (kv_quantized && kq_b != nullptr) {
+    if (kv_quantized && bias != nullptr) {
         GGML_ABORT("build_attn_mha: quantized KV cache with KQ bias is unsupported "
                    "(non-FA path would read quantized bands as f16 -> garbage)");
     }
-    const bool use_flash_attn = (cparams.flash_attn || kv_quantized) && kq_b == nullptr &&
+    const bool use_flash_attn = (cparams.flash_attn || kv_quantized) && bias == nullptr &&
         (kq_mask->ne[1] > 1 || fa_decode_force || kv_quantized);
     if (!use_flash_attn) {
         kv_rows = nullptr;

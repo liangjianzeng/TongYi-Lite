@@ -1323,8 +1323,8 @@ struct llm_graph_context {
               ggml_tensor * w,   // ggml_tensor * as
               ggml_tensor * cur, // ggml_tensor * b
               ggml_tensor * ids,
-              ggml_tensor * w_s,
-              ggml_tensor * slots) const;
+              ggml_tensor * w_s   = nullptr, // [P4 2026-12-09] 恢复默认值：v0.9.0 上游本有；上游 v1.1.1 纯调用点
+              ggml_tensor * slots = nullptr) const; // （granite-switch/k2-horizon）只传 3 参；shipping 调用方恒 nullptr
 
     // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
     // keep both individual values and Q8 activation block sums within F16 range
@@ -1392,9 +1392,9 @@ struct llm_graph_context {
                      int   il,
              ggml_tensor * probs_in = nullptr,
              ggml_tensor * gate_up_exps = nullptr,
-             ggml_tensor * up_exps_s = nullptr,
-             ggml_tensor * gate_exps_s = nullptr,
-             ggml_tensor * down_exps_s = nullptr,
+             // [P4 2026-12-09] 对齐 v1.1.1（21→18 参）：删 up/gate/down_exps_s —— 全树 94 个模型调用点
+             // 中 argc 16-18 者均按 v1.1.1 语义在这三位传 selected_experts_in/post_exp_norm/eps，
+             // 无一调用方传 _s（死参数）；删除后位置兼容全部现存调用点。
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;
@@ -1420,9 +1420,7 @@ struct llm_graph_context {
              ggml_tensor * probs_in = nullptr,
              ggml_tensor * gate_up_exps = nullptr,
              ggml_tensor * gate_up_exps_b = nullptr,
-             ggml_tensor * up_exps_s = nullptr,
-             ggml_tensor * gate_exps_s = nullptr,
-             ggml_tensor * down_exps_s = nullptr,
+             // [P4 2026-12-09] 对齐 v1.1.1（26→23 参）：删 up/gate/down_exps_s（同重载 #1）
              ggml_tensor * selected_experts_in = nullptr,
              ggml_tensor * post_exp_norm = nullptr,
                    float   post_exp_norm_eps = 1e-5f) const;

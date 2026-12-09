@@ -161,6 +161,18 @@ if(DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "arm64-v8a")
     if(EXISTS "${_vk_sdk}/Lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake")
         set(SPIRV-Headers_DIR "${_vk_sdk}/Lib/cmake/SPIRV-Headers" CACHE PATH "" FORCE)
         message(STATUS "SPIRV-Headers_DIR -> ${SPIRV-Headers_DIR}")
+        # [v1.1.1 升级判例 2026-12-09] llama.cpp v1.1.1 起 ggml-vulkan/CMakeLists.txt
+        # target_link_libraries(... SPIRV-Headers::SPIRV-Headers)，CMake Generate 步
+        # 校验 imported target 的 INTERFACE_INCLUDE_DIRECTORIES 实存。而
+        # setup_vulkan_sdk.sh 组装的 SPIRV-HeadersConfig.cmake 声明
+        # ${prefix}/include（小写），SDK 布局却是 Include/（大写，LunarG 惯例）——
+        # 路径从未匹配过；v0.9.0 不 link 该 target 所以从未触发，v1.1.1 直接
+        # FATAL（"Imported target includes non-existent path"）。用 v1.1.1 官方
+        # 逃生舱 GGML_VULKAN_SPIRV_INCLUDE_DIR 覆盖为实存目录。SPIRV-Headers 是
+        # header-only 且 ggml-vulkan 源码实际不 include 它，目录内容无关紧要，
+        # 只需存在即过校验。
+        set(GGML_VULKAN_SPIRV_INCLUDE_DIR "${_vk_sdk}/Include" CACHE PATH "" FORCE)
+        message(STATUS "GGML_VULKAN_SPIRV_INCLUDE_DIR -> ${GGML_VULKAN_SPIRV_INCLUDE_DIR}")
     else()
         message(WARNING "SPIRV-HeadersConfig.cmake not found under ${_vk_sdk}")
     endif()
