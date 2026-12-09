@@ -369,7 +369,7 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) :
             cb(Kcur, "Kcur_rope", il);
 
             cur = build_attn(inp_attn,
-                    nullptr, nullptr, nullptr,  // wo applied manually after gating
+                    nullptr, nullptr,  // wo applied manually after gating；[P4] v1.1.1 attn_kv 重载删 wo_s（12→11 参）
                     Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
             cb(cur, "attn_out", il);
 
@@ -449,10 +449,11 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) :
 
             // shared expert
             if (hparams.n_expert_shared > 0) {
+                // [P4] v1.1.1 build_ffn 删 up/gate/down_s（14→11 参）；原 3 个 _s 实参均为 nullptr，语义等价
                 ggml_tensor * ffn_shexp = build_ffn(cur,
-                        model.layers[il].ffn_up_shexp,   nullptr, nullptr,
-                        model.layers[il].ffn_gate_shexp, nullptr, nullptr,
-                        model.layers[il].ffn_down_shexp, nullptr, nullptr,
+                        model.layers[il].ffn_up_shexp,   nullptr,
+                        model.layers[il].ffn_gate_shexp, nullptr,
+                        model.layers[il].ffn_down_shexp, nullptr,
                         nullptr,
                         LLM_FFN_SILU, LLM_FFN_PAR, il);
                 cb(ffn_shexp, "ffn_shexp", il);
@@ -465,9 +466,9 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) :
         } else {
             // dense layer
             cur = build_ffn(cur,
-                    model.layers[il].ffn_up,   nullptr, nullptr,
-                    model.layers[il].ffn_gate, nullptr, nullptr,
-                    model.layers[il].ffn_down, nullptr, nullptr,
+                    model.layers[il].ffn_up,   nullptr,
+                    model.layers[il].ffn_gate, nullptr,
+                    model.layers[il].ffn_down, nullptr,
                     nullptr,
                     LLM_FFN_SILU, LLM_FFN_PAR, il);
             cb(cur, "ffn_out", il);

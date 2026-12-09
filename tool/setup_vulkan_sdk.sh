@@ -52,6 +52,12 @@ chmod 755 "$SDK_DIR/Bin/glslc"
 cp -r x_libvulkan-dev/usr/include/vulkan "$SDK_DIR/Include/"
 cp -r x_spirv-headers/usr/include/spirv   "$SDK_DIR/Include/"
 cp -r x_spirv-headers/usr/share/cmake/SPIRV-Headers "$SDK_DIR/Lib/cmake/"
+# [v1.1.1 升级判例 2026-12-09] 上游 SPIRV-HeadersConfig.cmake 声明
+# ${prefix}/include（小写），SDK 布局是 Include/（大写，LunarG 惯例）。
+# v1.1.1 起 ggml-vulkan link SPIRV-Headers::SPIRV-Headers imported target，
+# CMake Generate 步校验路径实存 → 补小写 symlink 让 find_package 独立可用。
+# （cpp/CMakeLists.txt 侧另有 GGML_VULKAN_SPIRV_INCLUDE_DIR 逃生舱兜底。）
+ln -sfn Include "$SDK_DIR/include"
 
 # vk_video/ 编解码头：Vulkan 1.4 的 vulkan_core.h 会 #include "vk_video/..."，
 # 发行版没有独立 deb，从 KhronosGroup/Vulkan-Headers 官方仓库取对应版本。

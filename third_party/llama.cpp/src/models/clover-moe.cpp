@@ -762,14 +762,14 @@ ggml_tensor * llama_model_clover_moe::graph::build_layer_attn_linear(
         k_conv = build_clover_l2_norm(k_conv, prefill);
 
 
-        // if head keys and value keys are different, repeat to force tensors into matching shapes
-        // note: need explicit repeat only if we are not using the fused GDN.
-        if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch ||
-                (n_tokens != n_outputs))) {
-            GGML_ASSERT(num_v_heads % num_k_heads == 0);
-            q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
-            k_conv = ggml_repeat_4d(ctx0, k_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
-        }
+        // [v1.1.1 升级决策 2026-12-09 / P4] 删除 k/v 头数不匹配 repeat 块整体（含 fork 自加的
+        // 第三条件 n_tokens != n_outputs）。依据：(1) 上游 v1.1.1 整体移除 fused_gdn_ar/ch 机制
+        // （llama-cparams.h 成员 + llama-context.cpp 探测 resolve 均消失），本块依赖的门控已不存在；
+        // (2) 上游 v1.1.1 自己的 clover-moe/qwen35/clef 同区域全部删块 —— build_recurrent_attn
+        // （delta-net-base）路径在 v1.1.1 GDN op 层原生处理头数不匹配；(3) fork shipping 行为
+        // （fused=true 有效条件）仅 prefill 重复，v1.1.1 图层已不再区分 prefill/decode。
+        // P5 对拍重点：clover/qwen35 prefill 与 num_k_heads != num_v_heads 场景；若现偏差，
+        // 回退方案 = v1.1.1 qwen3next 模式（无门控条件 repeat，interleaved reshape 版）。
 
         cb(q_conv, "q_conv_predelta", il);
         cb(k_conv, "k_conv_predelta", il);

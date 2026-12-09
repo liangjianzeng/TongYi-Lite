@@ -10,6 +10,12 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 
+#include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+// [P4 2026-12-09] 上行 fork 原有 include 在 P2 合并采 v1.1.1 include 块时丢失，而本文件 fork
+// 重放的 dflash/dspark 实现块引用 llama_model_has_dspark_markov_head（声明 llama-ext.h:166、
+// 实现 llama-model.cpp:4798）→ speculative.cpp:1070 编译错。恢复原行。
+// 先例：同目录 common.cpp / fit.cpp 均保留此 include；本版未调 MTP staging API，声明同头共存无副作用。
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
