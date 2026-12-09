@@ -16,7 +16,7 @@ void main() {
     expect(models.length, 43);
 
     // Spark-X2.6-4B（2026-10-30 替换 X2.5）：架构与 X2.5 逐字相同，官方 GGUF
-    // general.architecture = spark2_5，本仓 llama.cpp（b11267 ≥ 官方门槛 b10828）
+    // general.architecture = spark2_5，本仓 llama.cpp（b12977 ≥ 官方门槛 b10828）
     // 原生支持，无需改引擎。
     final spark = models.firstWhere((m) => m.id == 'spark-x2.6-4b-q4_k_m');
     expect(spark.name, contains('Spark-X2.6 4B'));
