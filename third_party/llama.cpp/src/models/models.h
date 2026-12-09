@@ -2315,18 +2315,6 @@ struct llama_model_afmoe : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
-struct llama_model_minicpm5_moe : public llama_model_base {
-    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
-    void load_arch_hparams(llama_model_loader & ml) override;
-    void load_arch_tensors(llama_model_loader & ml) override;
-
-    struct graph : public llm_graph_context {
-        graph(const llm_graph_params & params);
-    };
-
-    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
-};
-
 struct llama_model_ergo : public llama_model_base {
     llama_model_ergo(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
@@ -2783,6 +2771,27 @@ struct llama_model_lfm2moe : public llama_model_base {
 
     template <bool iswa>
     using graph = llama_model_lfm2::graph<iswa>;
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
+// MiniCPM5-15B-A2.5B (minicpm5_moe): sparse MoE text model — 28 blocks (1 dense
+// lead), 160 routed experts top-16 + 1 shared expert per layer, sigmoid attention
+// gate (wqkv_gate), biased router (ffn_exp_probs_b), expert_weights_norm/scale.
+// Routed experts go through the split-MoE slot runtime when a moe_experts_path
+// is configured (in-place full-gguf preadv or packed bins), same as lfm2moe /
+// qwen35moe / clover-moe.
+struct llama_model_minicpm5_moe : public llama_model_base {
+    llama_model_minicpm5_moe(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        // [v1.1.1 适配 D2=a] params-only（对齐 clover/bailingmoe3/grovemoe）；
+        // fork 原 (model, params) 系 v0.9.0 无 model 成员时代产物，v1.1.1 llm_graph_context
+        // 自带 model 成员（*params.model 初始化），.cpp 体内 model.xxx 改引用该成员。
+        graph(const llm_graph_params & params);
+    };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
@@ -3311,12 +3320,20 @@ struct llama_model_clover_moe : public llama_model_base {
         ggml_tensor * build_layer_attn(llm_graph_input_attn_kv * inp_attn, ggml_tensor * cur, ggml_tensor * inp_pos, int il);
         ggml_tensor * build_layer_attn_linear(llm_graph_input_rs * inp, ggml_tensor * cur, int il);
         ggml_tensor * build_layer_ffn(ggml_tensor * cur, int il);
-        ggml_tensor * build_norm_gated(ggml_tensor * input, ggml_tensor * weights, ggml_tensor * gate, int il);
+        ggml_tensor * build_norm_gated(ggml_tensor * input, ggml_tensor * weights, ggml_tensor * gate);
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(ggml_tensor * input, int il);
+
+        ggml_tensor * build_clover(llm_graph_input_rs * inp, ggml_tensor * qkv, ggml_tensor * gate, int il);
+        ggml_tensor * build_clover_coreset(ggml_tensor * logits);
+        ggml_tensor * build_clover_l2_norm(ggml_tensor * cur, bool round);
+        ggml_tensor * build_clover_top_k(ggml_tensor * logits, int64_t k);
+
+        ggml_tensor * build_bf16_round(ggml_tensor * cur) const;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
 
 struct llama_model_mistral3 : public llama_model_base {
     llama_model_mistral3(const struct llama_model_params & params) : llama_model_base(params) {}

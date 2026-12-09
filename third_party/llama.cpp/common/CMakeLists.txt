@@ -70,6 +70,8 @@ add_library(${TARGET}
     chat-tts-norm.h
     chat.cpp
     chat.h
+    clover_block.cpp
+    clover_block.h
     common.cpp
     common.h
     console.cpp

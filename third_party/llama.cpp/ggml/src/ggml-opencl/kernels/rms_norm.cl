@@ -66,7 +66,7 @@ kernel void kernel_rms_norm(
 
     barrier(CLK_LOCAL_MEM_FENCE);
     // broadcast
-    for (uint i = get_local_size(0) / get_max_sub_group_size() / 2; i > 0; i /= 2) {
+    for (uint i = get_local_size(0) / get_sub_group_size() / 2; i > 0; i /= 2) {
        if (get_local_id(0) < i) {
            sum[get_local_id(0)] += sum[get_local_id(0) + i];
        }
@@ -134,11 +134,25 @@ kernel void kernel_rms_norm_mul(
     src1 = src1 + offset1;
     dst  = dst  + offsetd;
 
+    // [dspark 2026-10-18] One workgroup per row: i01 = get_group_id(0) indexes
+    // dst rows and y writes dst + i01*nb1. If the enqueue wrapper clamps local
+    // below nth (CL_DEVICE_MAX_WORK_ITEM_SIZES[0] < CL_KERNEL_WORK_GROUP_SIZE,
+    // e.g. 1024 vs 2048 on rusticl/FD740), the workgroup count exceeds ne01 and
+    // the surplus groups read src0 + i01*nb01 and write dst + i01*nb1 out of
+    // bounds. Make surplus groups no-ops.
+    if (get_group_id(0) >= (uint)ne01 || get_group_id(1) >= (uint)ne02 || get_group_id(2) >= (uint)ne03) {
+        return;
+    }
+
     // The size of sum is sizeof(float)*subgroup_size.
     // Each subgroup writes its partial sum to this array.
     // So the number of subgroups per workgroup for this kernel cannot exceed the subgroup size.
     // This is generally true -
     // for subgroup size 64, workgroup size should be less than 4096 (the max is usually 1024).
+    // [dspark 2026-10-18] A/B: original subgroup-0 zero fill restored (see
+    // git history for the in-bounds variant that coincided with a decode
+    // regression). NOTE: when the backend ignores qcom_reqd_sub_group_size
+    // and native sgs > 64, this writes past the 64-float local allocation.
     if (get_sub_group_id() == 0) {
         sum[get_sub_group_local_id()] = 0.0f;
     }
@@ -166,7 +180,7 @@ kernel void kernel_rms_norm_mul(
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    //for (uint i = get_local_size(0) / get_max_sub_group_size() / 2; i > 0; i /= 2) {
+    //for (uint i = get_local_size(0) / get_sub_group_size() / 2; i > 0; i /= 2) {
     //   if (get_local_id(0) < i) {
     //       sum[get_local_id(0)] += sum[get_local_id(0) + i];
     //   }
@@ -237,6 +251,15 @@ kernel void kernel_rms_norm_mul_add(
     src2 = src2 + offset2;
     dst  = dst  + offsetd;
 
+    // [dspark 2026-10-18] Row-per-group invariant guard, see kernel_rms_norm_mul.
+    if (get_group_id(0) >= (uint)ne01 || get_group_id(1) >= (uint)ne02 || get_group_id(2) >= (uint)ne03) {
+        return;
+    }
+
+    // [dspark 2026-10-18] A/B: original subgroup-0 zero fill restored (see
+    // git history for the in-bounds variant that coincided with a decode
+    // regression). NOTE: when the backend ignores qcom_reqd_sub_group_size
+    // and native sgs > 64, this writes past the 64-float local allocation.
     if (get_sub_group_id() == 0) {
         sum[get_sub_group_local_id()] = 0.0f;
     }
@@ -327,8 +350,17 @@ kernel void kernel_rms_norm_mul_add_scale(
     src3 = src3 + offset3;
     dst  = dst  + offsetd;
 
+    // [dspark 2026-10-18] Row-per-group invariant guard, see kernel_rms_norm_mul.
+    if (get_group_id(0) >= (uint)ne01 || get_group_id(1) >= (uint)ne02 || get_group_id(2) >= (uint)ne03) {
+        return;
+    }
+
     const float sc = *((global float *) src3);
 
+    // [dspark 2026-10-18] A/B: original subgroup-0 zero fill restored (see
+    // git history for the in-bounds variant that coincided with a decode
+    // regression). NOTE: when the backend ignores qcom_reqd_sub_group_size
+    // and native sgs > 64, this writes past the 64-float local allocation.
     if (get_sub_group_id() == 0) {
         sum[get_sub_group_local_id()] = 0.0f;
     }

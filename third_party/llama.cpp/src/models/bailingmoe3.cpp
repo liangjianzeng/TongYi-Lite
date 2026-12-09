@@ -1,7 +1,10 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 
 void llama_model_bailingmoe3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,      hparams.f_norm_rms_eps);
@@ -194,6 +197,90 @@ ggml_tensor * llama_model_bailingmoe3::graph::build_causal_conv1d(
     return ggml_reshape_4d(ctx0, out, head_dim, n_head, n_seq_tokens, n_seqs);
 }
 
+// ============================================================================
+// [tongyi A7.2/R-014 2026-10-26] G1 逐层巨核分支接线（env 门控，先例 =
+// llama-graph.cpp llm_moe_topk_fused_env / GGML_FUSED_MOE_TOPK:2383-2407）。
+//
+// ⚠️ 惰性骨架（接线时实查定案）：本文件 recr 层是 **KDA**（wq/wk/wv 三路投影 +
+// ssm_q/k/v_conv 三路卷积 + ssm_f_a/ssm_dt_b/ssm_a 逐元素门 gate =
+// kda_gate_lower_bound·sigmoid((f_a·x+dt_b)·a) + ssm_beta + ssm_g_a sigmoid 输出门
+// + ssm_o_norm + wo），而已落地的 ggml_g1_ssm_layer（ggml.h:2509 语义契约、
+// ggml.c:5546 builder、_probe/g1_probe 双栈对拍）是 **qwen3next GDN 形状**
+// （融合 ssm_in qkvz + ssm_beta_alpha[2·H_V] + 逐头 softplus(a+dt)·A 门 +
+// 单一 ssm_conv1d + silu(z) 输出门）。bailingmoe3 装载器（load_arch_tensors）
+// 从不创建 GDN 形状张量 ⇒ 下方门条件在现 GGUF 下恒假：恒走原 op 链，
+// **零行为变化**。待 G1 出 KDA 变体 op 或 ling GGUF/装载器重排成 GDN 布局后，
+// 在本骨架上补实参数映射即可（维度已做成从张量形状推导，不依赖 hparams）。
+// ============================================================================
+
+// env 只读一次 static 缓存；默认关（GGML_FUSED_G1_SSM=1 开）
+static bool bailingmoe3_g1_env() {
+    static const bool val = [] {
+        const char * e = getenv("GGML_FUSED_G1_SSM");
+        return e && e[0] == '1';
+    }();
+    return val;
+}
+
+// env 开但门条件不满足时的一次性原因说明（别刷屏）
+static void bailingmoe3_g1_skip_debug(const char * reason) {
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LLAMA_LOG_DEBUG("%s: G1 fused ssm layer declined (%s), using original op chain\n",
+                __func__, reason);
+    }
+}
+
+// 从 G1 契约张量形状反解 (S_K, H_K)：
+//   QKVZ_DIM = H_K*(2*S_K + 2*S_V*RF)、CC = 2*H_K*S_K + H_V*S_V，RF = H_V/H_K。
+// bailingmoe3 hparams 无 ssm_d_state/ssm_n_group/ssm_dt_rank（qwen3next 专属，
+// 本 arch 从不读取），维度只能由形状推导；解不出 = 张量组不符合 G1 契约 → 拒绝融合。
+
+// G1 门条件（全部满足才融合；env 关 = 静默走原链、不告警）。
+// n_seqs==1 是 op 形状契约所需（ggml_g1_ssm_layer 的 state/conv_state 均无 seq 维）。
+static bool bailingmoe3_g1_gate(const llama_layer & layer, int64_t n_tokens, int64_t n_seqs,
+        const char ** reason) {
+    if (!bailingmoe3_g1_env()) {
+        return false;   // env 关：静默
+    }
+    if (n_tokens != 1)                         { *reason = "decode only (n_tokens != 1)";   return false; }
+    if (n_seqs != 1)                           { *reason = "single-seq decode only (n_seqs != 1)"; return false; }
+    // [R-016/R-017] KDA 形状门：bailingmoe3 recr 层真实张量组（非 qwen3next GDN）
+    if (!layer.wq || !layer.wk || !layer.wv) {
+        *reason = "wq/wk/wv missing"; return false;
+    }
+    if (!layer.ssm_q_conv || !layer.ssm_k_conv || !layer.ssm_v_conv) {
+        *reason = "ssm_q/k/v_conv missing"; return false;
+    }
+    if (!layer.ssm_f_a || !layer.ssm_g_a || !layer.ssm_dt_b || !layer.ssm_a ||
+        !layer.ssm_beta || !layer.ssm_o_norm || !layer.wo) {
+        *reason = "kda gate/out tensors missing"; return false;
+    }
+    if (layer.wq->type != GGML_TYPE_Q4_0 || layer.wk->type != GGML_TYPE_Q4_0 ||
+        layer.wv->type != GGML_TYPE_Q4_0 || layer.wo->type != GGML_TYPE_Q4_0) {
+        *reason = "wq/wk/wv/wo != Q4_0"; return false;
+    }
+    if (layer.ssm_q_conv->type != GGML_TYPE_F32 || layer.ssm_k_conv->type != GGML_TYPE_F32 ||
+        layer.ssm_v_conv->type != GGML_TYPE_F32 || layer.ssm_f_a->type != GGML_TYPE_F32 ||
+        layer.ssm_g_a->type != GGML_TYPE_F32 || layer.ssm_dt_b->type != GGML_TYPE_F32 ||
+        layer.ssm_a->type != GGML_TYPE_F32 || layer.ssm_beta->type != GGML_TYPE_F32 ||
+        layer.ssm_o_norm->type != GGML_TYPE_F32) {
+        *reason = "kda aux tensors != F32"; return false;
+    }
+    // [R-021 真机定案] CPU_REPACK buffer type = 加载期权重已 4 块交织重排（nibble 序
+    // ≠ 规范 GGUF 块），G1 自写 q4_0 GEMV（CPU kda_in/kda_out）按块直读 = 垃圾。
+    // GPU buft（OpenCL 上传 = 规范 GGUF 字节）不受影响。CPU 融合路径需
+    // GGML_CPU_NO_REPACK=1（或上游关掉 repack buft）才有正确性。
+    for (const ggml_tensor * t : { layer.wq, layer.wk, layer.wv, layer.wo }) {
+        if (t->buffer &&
+            std::strcmp(ggml_backend_buft_name(ggml_backend_buffer_get_type(t->buffer)), "CPU_REPACK") == 0) {
+            *reason = "q4_0 weights on CPU_REPACK buft (load-time repacked)"; return false;
+        }
+    }
+    return true;
+}
+
 llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
@@ -235,46 +322,109 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
         if (hparams.is_recr(il)) {
             const auto * mctx_cur = inp_rs->mctx;
             ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
-            ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
+            // [tongyi A7.2/R-014] G1 巨核分支：env 门控，把线性注意力整层 op 链替换为
+            // 单个 ggml_g1_ssm_layer（decode n_tokens==1 / n_seqs==1 专用）。惰性骨架：
+            // 门条件在现 bailingmoe3/KDA GGUF 下恒假（见文件头 helpers 处说明），
+            // 恒走 else 原链；成功时 cur = f32 [N_EMBD]，等价于原链 wo 之后的 cur。
+            const char * g1_skip = nullptr;
+            ggml_tensor * g1_out = nullptr;
+            if (bailingmoe3_g1_gate(layer, n_tokens, n_seqs, &g1_skip)) {
+                // [R-017] KDA 两 op 路径（规格书 _probe/g1_probe/KDA_SPEC.md）
+                if (cparams.n_rs_seq != 0) {
+                    // 回滚 split 路径的 conv_state 多槽快照与内核单趟直写不等价
+                    g1_skip = "rs rollback splits unsupported (n_rs_seq != 0)";
+                } else {
+                    // [merge 注] v1.1.1：cache 头由 mctx 提供（fork v0.9.0 为局部 cache_head = mctx_cur->get_head()）
+                    const auto cache_head = mctx_cur->get_head();
+                    const int64_t g1_d     = layer.ssm_o_norm->ne[0];   // head_dim（KDA 方阵）
+                    const int64_t g1_h     = layer.ssm_a->ne[1];        // n_head
+                    const int64_t g1_inner = g1_d * g1_h;
+                    const int64_t g1_dc    = layer.ssm_q_conv->ne[0];
+                    const int64_t g1_cst   = (g1_dc - 1) * g1_inner;
+                    // conv_state：三槽连续 [3*(dc-1)*d_inner]（causal_conv1d :190 同款寻址，
+                    // n_seqs==1 → 单 cache_head 槽、slot 0 项）；内核内原地滚动（R-017）。
+                    // ⚠️ 激活前待办（R-016）：memory bookkeeping 与直写等价性真机复核。
+                    ggml_tensor * g1_conv_state = ggml_view_1d(ctx0, conv_states_all,
+                            3 * g1_cst,
+                            cache_head * 3 * g1_cst * ggml_element_size(conv_states_all));
+                    // state：照抄现 GDN 路径（build_rs → [d,d,H] 列主，GATED_DELTA_NET 契约）
+                    ggml_tensor * g1_states_all = mctx_cur->get_s_l(il);
+                    ggml_tensor * g1_state = build_rs(inp_rs, g1_states_all, hparams.n_embd_s(), n_seqs);
+                    g1_state = ggml_reshape_3d(ctx0, g1_state, g1_d, g1_d, g1_h);
 
-            ggml_tensor * q = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
-            ggml_tensor * k = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
-            ggml_tensor * v = build_causal_conv1d(
-                    inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+                    // [R-020 真机验收 2026-10-26] 装载器张量形状 → G1 契约形状：
+                    // conv 权重 GGUF 存 4D {d_conv,1,d_inner,1}（内存 = d_inner 行 × d_conv 连续，
+                    // 内核按 c*d_conv+w 读，reshape_2d 纯投影零拷贝）；ssm_a 存 {1,n_head}，
+                    // 契约要 1D {n_head}（同内存 reshape_1d）。
+                    ggml_tensor * g1_cq = ggml_reshape_2d(ctx0, layer.ssm_q_conv, g1_dc, g1_inner);
+                    ggml_tensor * g1_ck = ggml_reshape_2d(ctx0, layer.ssm_k_conv, g1_dc, g1_inner);
+                    ggml_tensor * g1_cv = ggml_reshape_2d(ctx0, layer.ssm_v_conv, g1_dc, g1_inner);
+                    ggml_tensor * g1_a  = ggml_reshape_1d(ctx0, layer.ssm_a, g1_h);
 
-            ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
-            gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
-            gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
-            ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
-            gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
-            gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
-            cb(gate, "kda_gate", il);
+                    ggml_tensor * g1_scratch = ggml_g1_kda_in(ctx0, cur,
+                            layer.wq, layer.wk, layer.wv,
+                            g1_cq, g1_ck, g1_cv,
+                            layer.ssm_beta, g1_conv_state,
+                            g1_d, g1_dc, hparams.f_norm_rms_eps);
+                    cb(g1_scratch, "g1_kda_in", il);
+                    g1_out = ggml_g1_kda_out(ctx0, g1_scratch, cur,
+                            layer.ssm_f_a, layer.ssm_g_a, layer.ssm_dt_b, g1_a,
+                            layer.ssm_o_norm, layer.wo, g1_state,
+                            hparams.f_norm_rms_eps, hparams.kda_gate_lower_bound);
+                }
+            }
+            if (g1_out) {
+                cur = g1_out;
+                cb(cur, "g1_ssm_layer", il);
+            } else {
+                if (g1_skip) {
+                    bailingmoe3_g1_skip_debug(g1_skip);
+                }
 
-            ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
-            beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
+                // [merge 注] v1.1.1 上游 KDA 链（替换 fork v0.9.0 原链：自由函数
+                // bailingmoe3_causal_conv1d 与 gf/cache_head/mem_size 入参已被上游重构为
+                // build_causal_conv1d 成员 + build_lora_mm 两参形式）
+                ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
 
-            q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
-            k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+                ggml_tensor * q = build_causal_conv1d(
+                        inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+                ggml_tensor * k = build_causal_conv1d(
+                        inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+                ggml_tensor * v = build_causal_conv1d(
+                        inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
+                        d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
 
-            ggml_tensor * states_all = mctx_cur->get_s_l(il);
-            ggml_tensor * state = build_rs(inp_rs, states_all, hparams.n_embd_s(), n_seqs);
-            state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
+                ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
+                gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
+                gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
+                ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
+                gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
+                gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
+                cb(gate, "kda_gate", il);
 
-            ggml_tensor * out = build_recurrent_attn(
-                    inp_rs, states_all, q, k, v, gate, beta, state, il);
+                ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
+                beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
 
-            ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
-            out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
-            out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
-            out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
-            out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));
-            cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, out, d_inner, n_tokens));
-            cb(cur, "kda_out", il);
+                q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
+                k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+
+                ggml_tensor * states_all = mctx_cur->get_s_l(il);
+                ggml_tensor * state = build_rs(inp_rs, states_all, hparams.n_embd_s(), n_seqs);
+                state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
+
+                ggml_tensor * out = build_recurrent_attn(
+                        inp_rs, states_all, q, k, v, gate, beta, state, il);
+
+                ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
+                out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
+                out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
+                out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
+                out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));
+                cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, out, d_inner, n_tokens));
+                cb(cur, "kda_out", il);
+            }
         } else {
             ggml_tensor * attn_input = cur;
             ggml_tensor * q_all;
