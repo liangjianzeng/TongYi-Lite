@@ -1,10 +1,5 @@
 #include "models.h"
-
-#include "ggml-backend.h"
-#include "ggml-opencl.h"   // [dspark M2] ggml_backend_opencl_svm_buft (GPU slot bank)
 #include "llama-memory-recurrent.h"
-#include "llama-moe-slot.h"
-#include "llama-moe-experts.h"
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
@@ -40,122 +35,6 @@ void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
 
 void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
-
-    // ---- split-moe: routed experts synthesized as slot tensors (MiniCPM-V4.7 layout) ----
-    // When an experts manifest is configured, the stripped -les gguf has no
-    // ffn_*_exps tensors; synthesize them from the manifest onto a host-
-    // addressable (CPU) buffer so llama-moe-slot's runtime preadv can feed them.
-    const bool moe_slot = moe_slot_bank_enabled();
-    ggml_backend_buffer_type_t moe_slot_buft = nullptr;
-    if (moe_slot) {
-        // [dspark M2] LLAMA_MOE_BANK_GPU=1: slot bank in OpenCL FGSVM memory.
-        // preadv still writes it directly (is_host == true); per-fill the
-        // raw->plane conversion kernel feeds the batched GPU MoE kernels.
-        // Fall back to CPU on any miss (no GPU dev / no FGSVM).
-        static const bool bank_gpu = [] {
-            const char * e = getenv("LLAMA_MOE_BANK_GPU");
-            return e && e[0] == '1';
-        }();
-        if (bank_gpu) {
-            ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-            if (gpu_dev) {
-                moe_slot_buft = ggml_backend_opencl_svm_buft(gpu_dev);
-            }
-            if (moe_slot_buft) {
-                LLAMA_LOG_INFO("%s: split-moe slot bank on GPU FGSVM (LLAMA_MOE_BANK_GPU=1)\n", __func__);
-            } else {
-                LLAMA_LOG_WARN("%s: LLAMA_MOE_BANK_GPU=1 but no FGSVM-capable OpenCL device — falling back to CPU bank\n", __func__);
-            }
-        }
-        if (!moe_slot_buft) {
-            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            GGML_ASSERT(cpu_dev && "split-moe requires a CPU device");
-            moe_slot_buft = ggml_backend_dev_buffer_type(cpu_dev);
-        }
-    }
-
-    // ---- split-moe grouping + decode windows --------------------------------
-    //
-    // One physical base per group (family x quant), members become views:
-    //   base: ne[2] = prefill capacity + sum(per-layer decode widths)
-    //     |- prefill view (shared in-group): offset 0, ne[2] = prefill capacity
-    //     |- decode view (per layer):        offset prefill_cap + sum(prev), ne[2] = c_il + K
-    //
-    // prefill and decode segments are physically separated: prefill only
-    // writes [0, prefill_cap), decode windows beyond that stay intact
-    // (prerequisite for idle-time prewarm).
-    const int64_t dec_c = moe_decode_window();
-    const int64_t k_pf = moe_prefetch_slots();
-    const std::vector<int32_t> layer_c = moe_layer_windows();   // index = MoE layer
-    const bool dec_enabled = dec_c > 0 && !layer_c.empty();
-    auto width_of = [&](int moe_idx) -> int64_t {
-        if (!dec_enabled || moe_idx < 0 || moe_idx >= (int) layer_c.size()) {
-            return 0;
-        }
-        return (int64_t) layer_c[(size_t) moe_idx] + k_pf;
-    };
-    const int64_t prefill_cap = moe_slot_bank_size();
-
-    const llm_tensor fam_ids[4] = {
-        LLM_TENSOR_FFN_GATE_UP_EXPS, LLM_TENSOR_FFN_GATE_EXPS,
-        LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
-    };
-    // family -> (bytes_per_expert -> layer indices, ascending)
-    std::map<size_t, std::vector<int>> moe_groups[4];
-    if (moe_slot) {
-        for (int il = 0; il < n_layer; ++il) {
-            for (int fi = 0; fi < 4; ++fi) {
-                const auto * e = moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
-                if (e) {
-                    moe_groups[fi][e->bytes_per_expert].push_back(il);
-                }
-            }
-        }
-    }
-    // group leader (the layer that really allocates) -> allocated slot count.
-    // non-leaders are created at prefill capacity, then rewritten as views.
-    std::map<std::string, int64_t> group_slots;
-    if (moe_slot) {
-        for (int fi = 0; fi < 4; ++fi) {
-            for (const auto & kv : moe_groups[fi]) {
-                int64_t group_total = 0;
-                for (int il : kv.second) {
-                    group_total += width_of(il);
-                }
-                group_slots[tn(fam_ids[fi], "weight", kv.second.front()).str()] =
-                    dec_enabled ? (prefill_cap + group_total) : prefill_cap;
-            }
-        }
-    }
-    auto slots_for = [&](const std::string & name) -> int64_t {
-        const auto it = group_slots.find(name);
-        return it == group_slots.end() ? prefill_cap : it->second;
-    };
-    auto create_routed_exps = [&](llm_tensor fam, int il, const std::initializer_list<int64_t> & dims, int flags) -> ggml_tensor * {
-        const std::string name = tn(fam, "weight", il).str();
-        if (!moe_slot) {
-            return create_tensor(tn(fam, "weight", il), dims, flags);
-        }
-        const auto * entry = moe_experts_entry(name.c_str());
-        ggml_tensor * tensor = nullptr;
-        if (entry) {
-            // synthesize at n_expert width, then retarget to the group's slot
-            // capacity (prefill_cap, or prefill_cap + per-layer decode windows)
-            tensor = ml.create_tensor_expert_alloc(hparams, moe_slot_buft, name, dims, entry->type);
-            if (ggml_nbytes(tensor) != entry->bytes_per_expert * (size_t) hparams.n_expert) {
-                throw std::runtime_error(format(
-                    "split-moe: expert tensor '%s' byte size mismatch: tensor=%zu manifest=%zu (check dims ordering)",
-                    name.c_str(), ggml_nbytes(tensor),
-                    entry->bytes_per_expert * (size_t) hparams.n_expert));
-            }
-            const int64_t slots = slots_for(name);
-            ml.virtualize_expert_tensor(tensor, hparams.n_expert, slots, entry->type, entry->bytes_per_expert);
-        } else if (!(flags & TENSOR_NOT_REQUIRED)) {
-            throw std::runtime_error(format(
-                "split-moe: routed tensor '%s' in neither the gguf nor the experts manifest", name.c_str()));
-        }
-        return tensor;
-    };
 
     const auto nf = nextn_flags(ml);
     const int trunk_flags = nf.trunk;
@@ -214,14 +93,8 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
 
         // Routed experts
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_routed_exps(LLM_TENSOR_FFN_DOWN_EXPS, il, { n_ff_exp, n_embd, n_expert }, flags);
-        if (moe_slot) {
-            // split-moe: gate/up are separate entries in the MiniCPM-V4.7 layout
-            layer.ffn_gate_exps = create_routed_exps(LLM_TENSOR_FFN_GATE_EXPS, il, { n_embd, n_ff_exp, n_expert }, flags);
-            layer.ffn_up_exps   = create_routed_exps(LLM_TENSOR_FFN_UP_EXPS,   il, { n_embd, n_ff_exp, n_expert }, flags);
-        } else {
-            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
-        }
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
 
         // Shared experts
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
@@ -271,118 +144,20 @@ void llama_model_qwen35moe::load_arch_tensors(llama_model_loader & ml) {
     for (int i = n_layer; i < n_layer_all; ++i) {
         load_block_mtp(i);
     }
-
-    // ---- split-moe grouping post-pass ---------------------------------------
-    //
-    // Names matter: the runtime binds expert tensors by name, so prefill views
-    // keep the original GGUF name; decode views get a `.dec` suffix that
-    // moe_experts_entry() strips before lookup.
-    if (moe_slot) {
-        struct fam_t {
-            ggml_tensor * llama_layer::* pf;
-            ggml_tensor * llama_layer::* pf_dec;
-        };
-        const fam_t fams[4] = {
-            { &llama_layer::ffn_gate_up_exps, &llama_layer::ffn_gate_up_exps_dec },
-            { &llama_layer::ffn_gate_exps,    &llama_layer::ffn_gate_exps_dec    },
-            { &llama_layer::ffn_up_exps,      &llama_layer::ffn_up_exps_dec      },
-            { &llama_layer::ffn_down_exps,    &llama_layer::ffn_down_exps_dec    },
-        };
-
-        size_t resident = 0;
-        int n_win = 0;
-        int n_grp = 0;
-
-        for (int fi = 0; fi < 4; ++fi) {
-            for (const auto & kv : moe_groups[fi]) {
-                const std::vector<int> & members = kv.second;
-                if (members.empty()) {
-                    continue;
-                }
-                const int first = members.front();
-                ggml_tensor * base = layers[first].*fams[fi].pf;
-                if (!base) {
-                    continue;
-                }
-                const auto * e = moe_experts_entry(ggml_get_name(base));
-                if (!e || e->bytes_per_expert == 0) {
-                    throw std::runtime_error(format(
-                        "MoE base '%s' has no usable experts entry", ggml_get_name(base)));
-                }
-                if (e->bytes_per_expert != kv.first) {
-                    throw std::runtime_error(format(
-                        "MoE group for '%s' has inconsistent expert bytes", ggml_get_name(base)));
-                }
-                resident += ggml_nbytes(base);
-                n_grp++;
-
-                // non-leader members become plain views of the base first —
-                // otherwise they would each really allocate their slot memory.
-                for (size_t j = 1; j < members.size(); ++j) {
-                    ggml_tensor * t = layers[members[j]].*fams[fi].pf;
-                    if (t) {
-                        ml.alias_expert_slot_tensor(t, base);
-                    }
-                }
-
-                // the leader IS the base (ne[2] may exceed prefill capacity):
-                // rename it `.base` and point the layer at a prefill window
-                // view instead.
-                for (size_t j = 0; j < members.size(); ++j) {
-                    auto & L = layers[members[j]];
-                    if (j == 0) {
-                        const std::string orig = ggml_get_name(base);
-                        ggml_set_name(base, (orig + ".base").c_str());
-                        L.*fams[fi].pf = ml.window_expert_slot_tensor(
-                            ml.expert_ctx_for_buft(hparams, moe_slot_buft),
-                            orig.c_str(), base, 0, prefill_cap, e->bytes_per_expert);
-                    }
-                    n_win++;
-                    if (dec_enabled) {
-                        // offset = after the prefill segment + widths of the
-                        // preceding members (per-layer widths may differ).
-                        // prefill segment is fixed at [0, prefill_cap).
-                        int64_t off = prefill_cap;
-                        for (size_t k2 = 0; k2 < j; ++k2) {
-                            off += width_of(members[k2]);
-                        }
-                        const int64_t wj = width_of(members[j]);
-                        if (wj > 0) {
-                            const std::string n2 = format("%s.dec", ggml_get_name(L.*fams[fi].pf));
-                            L.*fams[fi].pf_dec = ml.window_expert_slot_tensor(
-                                ml.expert_ctx_for_buft(hparams, moe_slot_buft),
-                                n2.c_str(), base, off, wj, e->bytes_per_expert);
-                        }
-                    }
-                }
-            }
-        }
-
-        LLAMA_LOG_INFO(
-            "%s: MoE bank %d groups (family x quant), %.2f MiB resident; %d prefill windows%s\n",
-            __func__, n_grp, resident / 1024.0 / 1024.0, n_win,
-            dec_enabled ? format(", %d decode windows (c=%d, per-layer widths %s)",
-                                 n_win, (int) dec_c,
-                                 getenv("LLAMA_MOE_LAYER_WINDOWS") ? "on" : "off").c_str()
-                        : " (no decode windows)");
-    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_qwen35moe::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
-        return std::make_unique<graph_mtp>(*this, params);
+        return std::make_unique<graph_mtp>(params);
     }
-    return std::make_unique<graph>(*this, params);
+    return std::make_unique<graph>(params);
 }
 
-llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_params & params) :
-    llm_build_delta_net_base(params), model(model) {
+llama_model_qwen35moe::graph::graph(const llm_graph_params & params) :
+    llm_build_delta_net_base(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
-
-    int sections[4];
-    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
@@ -413,7 +188,7 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
             // Full attention layer
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, sections, il);
+            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, il);
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
@@ -431,24 +206,6 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         // Post-attention norm
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
-
-        // LES-style lookahead prefetch: feed this layer's post-attn hidden into
-        // the NEXT layer's router to predict its top-k experts and start the
-        // UFS read one layer early. Decode single-token or verify small-batch
-        // (window phase); pred rows are unioned per row at runtime.
-        ggml_tensor * lookahead_next = nullptr;
-        if (moe_slots && moe_slots->lookahead_prefetch_enabled() &&
-            (ubatch.n_tokens == 1 || moe_decode_phase) &&
-            il + 1 < n_layer && model.layers[il + 1].ffn_gate_inp != nullptr) {
-            ggml_tensor * prefetch_router_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, attn_post_norm);
-            cb(prefetch_router_logits, "prefetch_router_logits", il);
-            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, moe_slots->lookahead_prefetch_depth()));
-            cb(lookahead_next, "prefetch_topk", il);
-            ggml_build_forward_expand(gf, lookahead_next);
-        }
-        if (moe_slots) {
-            moe_slots->set_lookahead_pred(lookahead_next);
-        }
 
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il);
@@ -480,7 +237,7 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
     res->t_embd = cur;
 
     // LM head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
@@ -492,11 +249,11 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35moe::graph::build_qkvz
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+    ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input);
     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
     cb(qkv_mixed, "linear_attn_qkv_mixed", il);
 
-    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input, model.layers[il].wqkv_gate_s);
+    ggml_tensor * z = build_lora_mm(model.layers[il].wqkv_gate, input);
     cb(z, "z", il);
 
     return { qkv_mixed, z };
@@ -517,7 +274,6 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int *                     sections,
         int                       il) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -558,17 +314,8 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
-    Qcur = ggml_rope_multi(
-            ctx0, Qcur, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow
-            );
-
-    Kcur = ggml_rope_multi(
-            ctx0, Kcur, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow
-            );
+    Qcur = build_rope(Qcur, inp_pos, il);
+    Kcur = build_rope(Kcur, inp_pos, il);
 
     cb(Qcur, "Qcur", il);
     cb(Kcur, "Kcur", il);
@@ -578,7 +325,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     cur = build_attn(inp,
-                nullptr, nullptr, nullptr,
+                nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "attn_pregate", il);
 
@@ -588,7 +335,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn(
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
     cb(cur, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur, model.layers[il].wo_s);
+    cur = build_lora_mm(model.layers[il].wo, cur);
     cb(cur, "attn_output", il);
 
     return cur;
@@ -617,14 +364,14 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     ggml_tensor * qkv_mixed = qkvz.first;
     ggml_tensor * z         = qkvz.second;
 
-    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur, model.layers[il].ssm_beta_s);
+    ggml_tensor * beta = build_lora_mm(model.layers[il].ssm_beta, cur);
     beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
     cb(beta, "beta", il);
 
     beta = ggml_sigmoid(ctx0, beta);
     cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur, model.layers[il].ssm_alpha_s);
+    ggml_tensor * alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
     alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     cb(alpha, "alpha", il);
 
@@ -695,14 +442,6 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     //k_conv = ggml_cont_4d(ctx0, k_conv, head_k_dim, num_k_heads, n_seq_tokens, n_seqs);
     //v_conv = ggml_cont_4d(ctx0, v_conv, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 
-    // if head keys and value keys are different, repeat to force tensors into matching shapes
-    // note: need explicit repeat only if we are not using the fused GDN.
-    if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
-        GGML_ASSERT(num_v_heads % num_k_heads == 0);
-        q_conv = ggml_repeat_4d(ctx0, q_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
-        k_conv = ggml_repeat_4d(ctx0, k_conv, head_k_dim, num_v_heads, n_seq_tokens, n_seqs);
-    }
-
     cb(q_conv, "q_conv_predelta", il);
     cb(k_conv, "k_conv_predelta", il);
     cb(v_conv, "v_conv_predelta", il);
@@ -719,7 +458,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
 
     // Output projection
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output, model.layers[il].ssm_out_s);
+    cur = build_lora_mm(model.layers[il].ssm_out, final_output);
     cb(cur, "linear_attn_out", il);
 
     return cur;
@@ -729,39 +468,27 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
     // Check if this is an MoE layer
     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
 
-    // MoE-SSD 阶段选张量：decode 用每层独立的窗口张量（base 上的 view），
-    // prefill 用共享窗口。两者 ne[2] 不同，所以必须由阶段决定，不能共用。
-    // decode_window 未开（P0）时 dec 视图为 null，恒走 base 张量。
-    const auto & L = model.layers[il];
-    ggml_tensor * p_up   = moe_decode_phase && L.ffn_up_exps_dec      ? L.ffn_up_exps_dec      : L.ffn_up_exps;
-    ggml_tensor * p_gate = moe_decode_phase && L.ffn_gate_exps_dec    ? L.ffn_gate_exps_dec    : L.ffn_gate_exps;
-    ggml_tensor * p_down = moe_decode_phase && L.ffn_down_exps_dec    ? L.ffn_down_exps_dec    : L.ffn_down_exps;
-    ggml_tensor * p_gu   = moe_decode_phase && L.ffn_gate_up_exps_dec ? L.ffn_gate_up_exps_dec : L.ffn_gate_up_exps;
-
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
-            p_up,
-            p_gate,
-            p_down,
+            model.layers[il].ffn_up_exps,
+            model.layers[il].ffn_gate_exps,
+            model.layers[il].ffn_down_exps,
             nullptr,
             n_expert, n_expert_used,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, p_gu,
-            model.layers[il].ffn_up_exps_s,
-            model.layers[il].ffn_gate_exps_s,
-            model.layers[il].ffn_down_exps_s);
+            nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
 
     // Add shared experts if present - following Qwen3Next reference implementation
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp =
             build_ffn(cur,
-                model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
-                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+                model.layers[il].ffn_up_shexp, NULL,
+                model.layers[il].ffn_gate_shexp, NULL,
+                model.layers[il].ffn_down_shexp, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "ffn_shexp", il);
@@ -791,7 +518,7 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
 }
 
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for Qwen3.5/3.6 MoE
-llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm_graph_params & params)
+llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
     GGML_ASSERT(hparams.n_layer_nextn > 0 && "QWEN35MOE MTP requires n_layer_nextn > 0");
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "QWEN35MOE MTP currently only supports a single MTP block");
@@ -806,9 +533,6 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     GGML_ASSERT(layer.nextn.enorm      && "MTP block missing nextn.enorm");
     GGML_ASSERT(layer.nextn.hnorm      && "MTP block missing nextn.hnorm");
     GGML_ASSERT(layer.ffn_gate_inp     && "MTP block missing ffn_gate_inp");
-
-    int sections[4];
-    std::copy(std::begin(hparams.rope_sections), std::begin(hparams.rope_sections) + 4, sections);
 
     // TODO: extract in a common llm_graph_context::build_inp_embd_h()
     auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
@@ -832,9 +556,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     }
     cb(tok_embd, "mtp_tok_embd", il);
 
-    inp->h = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd, n_tokens);
-    ggml_set_input(inp->h);
-    ggml_set_name(inp->h, "mtp_h_input");
+    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
 
     ggml_tensor * h_embd = inp->h;
 
@@ -854,7 +576,7 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     ggml_tensor * concat = ggml_concat(ctx0, e_norm, h_norm, /*dim=*/ 0);
     cb(concat, "mtp_concat", il);
 
-    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat, layer.nextn.eh_proj_s);
+    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, concat);
     cb(cur, "mtp_eh_proj", il);
 
     ggml_tensor * inpSA = cur;
@@ -892,23 +614,19 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
     cb(Vcur, "mtp_Vcur", il);
 
-    Qcur = ggml_rope_multi(ctx0, Qcur, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
-    Kcur = ggml_rope_multi(ctx0, Kcur, inp_pos, nullptr,
-            n_rot, sections, rope_type, n_ctx_orig, freq_base, freq_scale,
-            ext_factor, attn_factor, beta_fast, beta_slow);
+    Qcur = build_rope(Qcur, inp_pos, il);
+    Kcur = build_rope(Kcur, inp_pos, il);
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     cur = build_attn(inp_attn,
-            nullptr, nullptr, nullptr,
+            nullptr, nullptr,
             Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
     cb(cur, "mtp_attn_pregate", il);
 
     cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, gate));
-    cur = build_lora_mm(layer.wo, cur, layer.wo_s);
+    cur = build_lora_mm(layer.wo, cur);
     cb(cur, "mtp_attn_out", il);
 
     cur = ggml_add(ctx0, cur, inpSA);
@@ -930,18 +648,15 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-            nullptr, layer.ffn_gate_up_exps,
-            layer.ffn_up_exps_s,
-            layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s);
+            nullptr, layer.ffn_gate_up_exps);
     cb(moe_out, "mtp_ffn_moe_out", il);
 
     if (layer.ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp =
             build_ffn(cur,
-                layer.ffn_up_shexp,   nullptr, layer.ffn_up_shexp_s,
-                layer.ffn_gate_shexp, nullptr, layer.ffn_gate_shexp_s,
-                layer.ffn_down_shexp, nullptr, layer.ffn_down_shexp_s,
+                layer.ffn_up_shexp,   nullptr,
+                layer.ffn_gate_shexp, nullptr,
+                layer.ffn_down_shexp, nullptr,
                 nullptr,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
         cb(ffn_shexp, "mtp_ffn_shexp", il);
@@ -975,9 +690,8 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
     cb(cur, "mtp_shared_head_norm", -1);
 
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
-    ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+    cur = build_lora_mm(head_w, cur);
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
