@@ -126,6 +126,15 @@
   插件宿主 `kPluginHostAppVersion`），gradle 构建期派生不变，`test/meta/version_consistency_test.dart`
   钉住（README 徽章 / 本文件最新节 / 版本表同批跟进）。
 
+### Fixed
+
+- **About 页「推理引擎」显示陈旧版本串 `llama.cpp b11267`**：该串为硬编码，换树
+  v1.1.1 后未同步——用户在设置页看见假版本（v1.1.1 升级轮用户当场发现）。现改
+  `llama.cpp v1.1.1 (b12977)`（上游锚点 `1579b02545` 双 tag `v1.1.1`/`b12977`），并新增
+  测试把 About 页引擎串钉到 `third_party/llama.cpp/CMakeLists.txt` 的 `LLAMA_VERSION`
+  （`version_consistency_test.dart` 新节——换树漏同步直接红）；JNI 日志横幅
+  `BUILD 20261016 V0.3.3` 同批更新为 `BUILD 20261209 V0.4.0`（同为陈旧串，纯日志）。
+
 ### 验证（四门收口——2026-12-09 单轮实机测试，全门通过）
 
 - **编译门 ✅**：P4 五轮 ninja fail-fast → #5 BUILD SUCCESSFUL（GRADLE_EXIT=0 实取）；

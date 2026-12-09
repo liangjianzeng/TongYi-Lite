@@ -63,7 +63,8 @@ class AboutSettingsCard extends StatelessWidget {
             ),
             const SizedBox(height: 10),
             _AboutRow(label: '版本', value: _appVersion),
-            _AboutRow(label: '推理引擎', value: 'llama.cpp b11267'),
+            // 引擎串随 vendored 树 LLAMA_VERSION 同步（version_consistency_test 钉住）
+            _AboutRow(label: '推理引擎', value: 'llama.cpp v1.1.1 (b12977)'),
             _AboutRow(label: '框架', value: 'Flutter 3.x'),
             _AboutRow(label: '平台', value: 'Android API 33+'),
             const SizedBox(height: 8),

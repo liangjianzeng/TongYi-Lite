@@ -94,4 +94,26 @@ void main() {
           reason: 'CHANGELOG 最新节是 ${sections.first}，发版应是 v$version');
     });
   });
+
+  group('推理引擎版本（vendored llama.cpp 为准）', () {
+    test('About 页推理引擎串跟随 CMakeLists LLAMA_VERSION（换树防陈旧）', () {
+      final cmake = _read('third_party/llama.cpp/CMakeLists.txt');
+      final parts = <String>[];
+      for (final k in ['MAJOR', 'MINOR', 'PATCH']) {
+        final m = RegExp('set\\(LLAMA_VERSION_$k\\s+(\\d+)\\)').firstMatch(cmake);
+        expect(m, isNotNull,
+            reason: 'CMakeLists 缺 LLAMA_VERSION_$k——vendored 树形态变了，先核对本测试');
+        parts.add(m!.group(1)!);
+      }
+      final engine = parts.join('.');
+      final about = _read('lib/screens/settings/about.dart');
+      final m =
+          RegExp(r"推理引擎', value: 'llama\.cpp ([^']+)'").firstMatch(about);
+      expect(m, isNotNull, reason: 'about.dart 推理引擎行形态走样');
+      expect(m!.group(1), startsWith('v$engine'),
+          reason: 'About 页推理引擎停在「${m.group(1)}」，vendored 树已是 '
+              'v$engine——用户会在设置页看见假版本'
+              '（2026-12-09 判例：b11267 陈旧串，v1.1.1 升级轮被用户当场看见）');
+    });
+  });
 }

@@ -2327,7 +2327,7 @@ struct InferenceEngine {
         const int ctx_val = static_cast<int>(n_ctx.load());
         LOGI("completion() ENTER: model=%p context=%p n_ctx=%d is_running=%d",
              (void*)model, (void*)context, ctx_val, (int)is_running.load());
-        LOGI("===== TongYiLite JNI unified-kv+ubatch512(CPU/GPU)+no-fa+penalty+accept BUILD 20261016 V0.3.3 =====");
+        LOGI("===== TongYiLite JNI unified-kv+ubatch512(CPU/GPU)+no-fa+penalty+accept BUILD 20261209 V0.4.0 =====");
         // Hold the lock for the ENTIRE duration of completion to prevent unload()
         // from running concurrently and destroying model/context mid-inference.
         std::lock_guard<std::mutex> lock(mtx);
