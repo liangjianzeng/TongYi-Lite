@@ -1,22 +1,6 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 
-// [dspark 2026-10-14] Scalar-float subgroup broadcast. 740's online compiler
-// lacks float overloads of sub_group_broadcast entirely -> host passes
-// -DSGB_SCALAR_BROKEN and broadcasts go through the uint-bitcast shim.
-// 830 (E031.47) has working float broadcast but miscompiles kernels whose
-// broadcasts go through an inline wrapper, even in pass-through form
-// (NMSE~2.2, 2026-10-14) -> uses the direct builtin. All call sites are
-// per-component scalar: no vector broadcast anywhere.
-#ifdef SGB_SCALAR_BROKEN
-inline float sgb_f(float v, uint lid) {
-    return as_float(sub_group_broadcast(as_uint(v), lid));
-}
-#define SGB_BC(v, lid) sgb_f(v, lid)
-#else
-#define SGB_BC(v, lid) sub_group_broadcast(v, lid)
-#endif
-
 #ifdef cl_intel_required_subgroup_size
 #pragma OPENCL EXTENSION cl_intel_required_subgroup_size : enable
 #define INTEL_GPU 1
@@ -29,22 +13,12 @@ inline float sgb_f(float v, uint lid) {
 #define REQD_SUBGROUP_SIZE_128 __attribute__((qcom_reqd_sub_group_size("full")))
 #endif
 
-// the driver's online compiler lacks float overloads of sub_group_broadcast
-// (Adreno 740: only scalar uint/int/long/ulong exist). Bitcast float<->uint,
-// broadcast as integer, cast back — bitwise identical, subgroup-uniform.
 #define NSUBGROUPS 4
 #define SUBGROUP_SIZE 64
 
 #define dequantize_block_acc_bcast_8_hi(total_sum, bits4, bits2, scale_d, scale_s, y) \
     float8 shared_y; \
-    shared_y.s0 = SGB_BC(y.s0, 0); \
-    shared_y.s1 = SGB_BC(y.s1, 0); \
-    shared_y.s2 = SGB_BC(y.s2, 0); \
-    shared_y.s3 = SGB_BC(y.s3, 0); \
-    shared_y.s4 = SGB_BC(y.s4, 0); \
-    shared_y.s5 = SGB_BC(y.s5, 0); \
-    shared_y.s6 = SGB_BC(y.s6, 0); \
-    shared_y.s7 = SGB_BC(y.s7, 0); \
+    shared_y = sub_group_broadcast(y, 0); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x000F)      ) | ((bits2.s0 & 0x03) << 4)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y.s0; \
     total_sum.s0 += ((float)(((bits4.s0 & 0x00F0) >>  4) | ((bits2.s0 & 0x0C) << 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y.s1; \
     total_sum.s0 += ((float)(((bits4.s0 & 0x0F00) >>  8) | ((bits2.s0 & 0x30)     )) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y.s2; \
@@ -61,14 +35,7 @@ inline float sgb_f(float v, uint lid) {
     total_sum.s1 += ((float)(((bits4.s3 & 0x00F0) >>  4) | ((bits2.s3 & 0x0C) << 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y.s5; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x0F00) >>  8) | ((bits2.s3 & 0x30)     )) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y.s6; \
     total_sum.s1 += ((float)(((bits4.s3 & 0xF000) >> 12) | ((bits2.s3 & 0xC0) >> 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y.s7; \
-    shared_y.s0 = SGB_BC(y.s0, 1); \
-    shared_y.s1 = SGB_BC(y.s1, 1); \
-    shared_y.s2 = SGB_BC(y.s2, 1); \
-    shared_y.s3 = SGB_BC(y.s3, 1); \
-    shared_y.s4 = SGB_BC(y.s4, 1); \
-    shared_y.s5 = SGB_BC(y.s5, 1); \
-    shared_y.s6 = SGB_BC(y.s6, 1); \
-    shared_y.s7 = SGB_BC(y.s7, 1); \
+    shared_y = sub_group_broadcast(y, 1); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x000F)      ) | ((bits2.s4 & 0x03) << 4)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y.s0; \
     total_sum.s0 += ((float)(((bits4.s4 & 0x00F0) >>  4) | ((bits2.s4 & 0x0C) << 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y.s1; \
     total_sum.s0 += ((float)(((bits4.s4 & 0x0F00) >>  8) | ((bits2.s4 & 0x30)     )) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y.s2; \
@@ -87,14 +54,7 @@ inline float sgb_f(float v, uint lid) {
     total_sum.s1 += ((float)(((bits4.s7 & 0xF000) >> 12) | ((bits2.s7 & 0xC0) >> 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y.s7; \
 
 #define dequantize_block_acc_bcast_8_lo(total_sum, bits4, bits2, scale_d, scale_s, y) \
-    shared_y.s0 = SGB_BC(y.s0, 2); \
-    shared_y.s1 = SGB_BC(y.s1, 2); \
-    shared_y.s2 = SGB_BC(y.s2, 2); \
-    shared_y.s3 = SGB_BC(y.s3, 2); \
-    shared_y.s4 = SGB_BC(y.s4, 2); \
-    shared_y.s5 = SGB_BC(y.s5, 2); \
-    shared_y.s6 = SGB_BC(y.s6, 2); \
-    shared_y.s7 = SGB_BC(y.s7, 2); \
+    shared_y = sub_group_broadcast(y, 2); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x000F)      ) | ((bits2.s0 & 0x03) << 4)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y.s0; \
     total_sum.s0 += ((float)(((bits4.s0 & 0x00F0) >>  4) | ((bits2.s0 & 0x0C) << 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y.s1; \
     total_sum.s0 += ((float)(((bits4.s0 & 0x0F00) >>  8) | ((bits2.s0 & 0x30)     )) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y.s2; \
@@ -111,14 +71,7 @@ inline float sgb_f(float v, uint lid) {
     total_sum.s1 += ((float)(((bits4.s3 & 0x00F0) >>  4) | ((bits2.s3 & 0x0C) << 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y.s5; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x0F00) >>  8) | ((bits2.s3 & 0x30)     )) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y.s6; \
     total_sum.s1 += ((float)(((bits4.s3 & 0xF000) >> 12) | ((bits2.s3 & 0xC0) >> 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y.s7; \
-    shared_y.s0 = SGB_BC(y.s0, 3); \
-    shared_y.s1 = SGB_BC(y.s1, 3); \
-    shared_y.s2 = SGB_BC(y.s2, 3); \
-    shared_y.s3 = SGB_BC(y.s3, 3); \
-    shared_y.s4 = SGB_BC(y.s4, 3); \
-    shared_y.s5 = SGB_BC(y.s5, 3); \
-    shared_y.s6 = SGB_BC(y.s6, 3); \
-    shared_y.s7 = SGB_BC(y.s7, 3); \
+    shared_y = sub_group_broadcast(y, 3); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x000F)      ) | ((bits2.s4 & 0x03) << 4)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y.s0; \
     total_sum.s0 += ((float)(((bits4.s4 & 0x00F0) >>  4) | ((bits2.s4 & 0x0C) << 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y.s1; \
     total_sum.s0 += ((float)(((bits4.s4 & 0x0F00) >>  8) | ((bits2.s4 & 0x30)     )) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y.s2; \
@@ -138,102 +91,102 @@ inline float sgb_f(float v, uint lid) {
 
 #define dequantize_block_acc_bcast_1_hi(total_sum, bits4, bits2, scale_d, scale_s, y) \
     float shared_y; \
-    shared_y = SGB_BC(y.s0, 0); \
+    shared_y = sub_group_broadcast(y.s0, 0); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x000F)      ) | ((bits2.s0 & 0x03) << 4)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0x000F)      ) | ((bits2.s1 & 0x03) << 4)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s1, 0); \
+    shared_y = sub_group_broadcast(y.s1, 0); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x00F0) >>  4) | ((bits2.s0 & 0x0C) << 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0x00F0) >>  4) | ((bits2.s1 & 0x0C) << 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s2, 0); \
+    shared_y = sub_group_broadcast(y.s2, 0); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x0F00) >>  8) | ((bits2.s0 & 0x30)     )) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0x0F00) >>  8) | ((bits2.s1 & 0x30)     )) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s3, 0); \
+    shared_y = sub_group_broadcast(y.s3, 0); \
     total_sum.s0 += ((float)(((bits4.s0 & 0xF000) >> 12) | ((bits2.s0 & 0xC0) >> 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0xF000) >> 12) | ((bits2.s1 & 0xC0) >> 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s4, 0); \
+    shared_y = sub_group_broadcast(y.s4, 0); \
     total_sum.s0 += ((float)(((bits4.s2 & 0x000F)      ) | ((bits2.s2 & 0x03) << 4)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x000F)      ) | ((bits2.s3 & 0x03) << 4)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s5, 0); \
+    shared_y = sub_group_broadcast(y.s5, 0); \
     total_sum.s0 += ((float)(((bits4.s2 & 0x00F0) >>  4) | ((bits2.s2 & 0x0C) << 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x00F0) >>  4) | ((bits2.s3 & 0x0C) << 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s6, 0); \
+    shared_y = sub_group_broadcast(y.s6, 0); \
     total_sum.s0 += ((float)(((bits4.s2 & 0x0F00) >>  8) | ((bits2.s2 & 0x30)     )) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x0F00) >>  8) | ((bits2.s3 & 0x30)     )) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s7, 0); \
+    shared_y = sub_group_broadcast(y.s7, 0); \
     total_sum.s0 += ((float)(((bits4.s2 & 0xF000) >> 12) | ((bits2.s2 & 0xC0) >> 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0xF000) >> 12) | ((bits2.s3 & 0xC0) >> 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s0, 1); \
+    shared_y = sub_group_broadcast(y.s0, 1); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x000F)      ) | ((bits2.s4 & 0x03) << 4)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0x000F)      ) | ((bits2.s5 & 0x03) << 4)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s1, 1); \
+    shared_y = sub_group_broadcast(y.s1, 1); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x00F0) >>  4) | ((bits2.s4 & 0x0C) << 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0x00F0) >>  4) | ((bits2.s5 & 0x0C) << 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s2, 1); \
+    shared_y = sub_group_broadcast(y.s2, 1); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x0F00) >>  8) | ((bits2.s4 & 0x30)     )) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0x0F00) >>  8) | ((bits2.s5 & 0x30)     )) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s3, 1); \
+    shared_y = sub_group_broadcast(y.s3, 1); \
     total_sum.s0 += ((float)(((bits4.s4 & 0xF000) >> 12) | ((bits2.s4 & 0xC0) >> 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0xF000) >> 12) | ((bits2.s5 & 0xC0) >> 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s4, 1); \
+    shared_y = sub_group_broadcast(y.s4, 1); \
     total_sum.s0 += ((float)(((bits4.s6 & 0x000F)      ) | ((bits2.s6 & 0x03) << 4)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0x000F)      ) | ((bits2.s7 & 0x03) << 4)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s5, 1); \
+    shared_y = sub_group_broadcast(y.s5, 1); \
     total_sum.s0 += ((float)(((bits4.s6 & 0x00F0) >>  4) | ((bits2.s6 & 0x0C) << 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0x00F0) >>  4) | ((bits2.s7 & 0x0C) << 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s6, 1); \
+    shared_y = sub_group_broadcast(y.s6, 1); \
     total_sum.s0 += ((float)(((bits4.s6 & 0x0F00) >>  8) | ((bits2.s6 & 0x30)     )) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0x0F00) >>  8) | ((bits2.s7 & 0x30)     )) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s7, 1); \
+    shared_y = sub_group_broadcast(y.s7, 1); \
     total_sum.s0 += ((float)(((bits4.s6 & 0xF000) >> 12) | ((bits2.s6 & 0xC0) >> 2)) - 32.f) * scale_s.s0 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0xF000) >> 12) | ((bits2.s7 & 0xC0) >> 2)) - 32.f) * scale_s.s2 * scale_d.s1 * shared_y; \
 
 #define dequantize_block_acc_bcast_1_lo(total_sum, bits4, bits2, scale_d, scale_s, y) \
-    shared_y = SGB_BC(y.s0, 2); \
+    shared_y = sub_group_broadcast(y.s0, 2); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x000F)      ) | ((bits2.s0 & 0x03) << 4)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0x000F)      ) | ((bits2.s1 & 0x03) << 4)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s1, 2); \
+    shared_y = sub_group_broadcast(y.s1, 2); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x00F0) >>  4) | ((bits2.s0 & 0x0C) << 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0x00F0) >>  4) | ((bits2.s1 & 0x0C) << 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s2, 2); \
+    shared_y = sub_group_broadcast(y.s2, 2); \
     total_sum.s0 += ((float)(((bits4.s0 & 0x0F00) >>  8) | ((bits2.s0 & 0x30)     )) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0x0F00) >>  8) | ((bits2.s1 & 0x30)     )) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s3, 2); \
+    shared_y = sub_group_broadcast(y.s3, 2); \
     total_sum.s0 += ((float)(((bits4.s0 & 0xF000) >> 12) | ((bits2.s0 & 0xC0) >> 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s1 & 0xF000) >> 12) | ((bits2.s1 & 0xC0) >> 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s4, 2); \
+    shared_y = sub_group_broadcast(y.s4, 2); \
     total_sum.s0 += ((float)(((bits4.s2 & 0x000F)      ) | ((bits2.s2 & 0x03) << 4)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x000F)      ) | ((bits2.s3 & 0x03) << 4)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s5, 2); \
+    shared_y = sub_group_broadcast(y.s5, 2); \
     total_sum.s0 += ((float)(((bits4.s2 & 0x00F0) >>  4) | ((bits2.s2 & 0x0C) << 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x00F0) >>  4) | ((bits2.s3 & 0x0C) << 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s6, 2); \
+    shared_y = sub_group_broadcast(y.s6, 2); \
     total_sum.s0 += ((float)(((bits4.s2 & 0x0F00) >>  8) | ((bits2.s2 & 0x30)     )) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0x0F00) >>  8) | ((bits2.s3 & 0x30)     )) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s7, 2); \
+    shared_y = sub_group_broadcast(y.s7, 2); \
     total_sum.s0 += ((float)(((bits4.s2 & 0xF000) >> 12) | ((bits2.s2 & 0xC0) >> 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s3 & 0xF000) >> 12) | ((bits2.s3 & 0xC0) >> 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s0, 3); \
+    shared_y = sub_group_broadcast(y.s0, 3); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x000F)      ) | ((bits2.s4 & 0x03) << 4)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0x000F)      ) | ((bits2.s5 & 0x03) << 4)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s1, 3); \
+    shared_y = sub_group_broadcast(y.s1, 3); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x00F0) >>  4) | ((bits2.s4 & 0x0C) << 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0x00F0) >>  4) | ((bits2.s5 & 0x0C) << 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s2, 3); \
+    shared_y = sub_group_broadcast(y.s2, 3); \
     total_sum.s0 += ((float)(((bits4.s4 & 0x0F00) >>  8) | ((bits2.s4 & 0x30)     )) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0x0F00) >>  8) | ((bits2.s5 & 0x30)     )) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s3, 3); \
+    shared_y = sub_group_broadcast(y.s3, 3); \
     total_sum.s0 += ((float)(((bits4.s4 & 0xF000) >> 12) | ((bits2.s4 & 0xC0) >> 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s5 & 0xF000) >> 12) | ((bits2.s5 & 0xC0) >> 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s4, 3); \
+    shared_y = sub_group_broadcast(y.s4, 3); \
     total_sum.s0 += ((float)(((bits4.s6 & 0x000F)      ) | ((bits2.s6 & 0x03) << 4)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0x000F)      ) | ((bits2.s7 & 0x03) << 4)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s5, 3); \
+    shared_y = sub_group_broadcast(y.s5, 3); \
     total_sum.s0 += ((float)(((bits4.s6 & 0x00F0) >>  4) | ((bits2.s6 & 0x0C) << 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0x00F0) >>  4) | ((bits2.s7 & 0x0C) << 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s6, 3); \
+    shared_y = sub_group_broadcast(y.s6, 3); \
     total_sum.s0 += ((float)(((bits4.s6 & 0x0F00) >>  8) | ((bits2.s6 & 0x30)     )) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0x0F00) >>  8) | ((bits2.s7 & 0x30)     )) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
-    shared_y = SGB_BC(y.s7, 3); \
+    shared_y = sub_group_broadcast(y.s7, 3); \
     total_sum.s0 += ((float)(((bits4.s6 & 0xF000) >> 12) | ((bits2.s6 & 0xC0) >> 2)) - 32.f) * scale_s.s1 * scale_d.s0 * shared_y; \
     total_sum.s1 += ((float)(((bits4.s7 & 0xF000) >> 12) | ((bits2.s7 & 0xC0) >> 2)) - 32.f) * scale_s.s3 * scale_d.s1 * shared_y; \
 
@@ -270,11 +223,7 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
     int gid_s = min(gid, line_stride_a - 1);
     int block_stride_a = NSUBGROUPS * ne01;
 
-    // [dspark 2026-10-17] K-split stride is now the LAUNCH's y-size (was the
-    // compile-time NSUBGROUPS). The host clamps the y-split to 1 on generic
-    // runtimes (rusticl), so the loop must cover all blocks in that case.
-    uint nsg_rt = get_local_size(1);
-    for (int k = grp; k < nb; k += nsg_rt) {
+    for (int k = grp; k < nb; k += NSUBGROUPS) {
         reg_d = src0_d[gid_s + k/8 * line_stride_a];
         reg_s = as_char4(src0_s[gid_s + k * line_stride_a]);
 
@@ -317,16 +266,26 @@ kernel void kernel_gemv_noshuffle_q6_K_f32(
     }
 
     local float2 reduce_lm[SUBGROUP_SIZE * 3];
-    if (grp > 0) {
-        reduce_lm[SUBGROUP_SIZE*(grp-1) + slid] = total_sum;
+    if (grp == 1) {
+        reduce_lm[SUBGROUP_SIZE*0 + slid] = total_sum;
+    }
+    if (grp == 2) {
+        reduce_lm[SUBGROUP_SIZE*1 + slid] = total_sum;
+    }
+    if (grp == 3) {
+        reduce_lm[SUBGROUP_SIZE*2 + slid] = total_sum;
     }
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (grp == 0) {
-        for (uint i = 0; i < nsg_rt - 1; ++i) {
-            total_sum += reduce_lm[SUBGROUP_SIZE*i + slid];
-        }
+        total_sum += reduce_lm[SUBGROUP_SIZE*0 + slid];
+    }
+    if (grp == 0) {
+        total_sum += reduce_lm[SUBGROUP_SIZE*1 + slid];
+    }
+    if (grp == 0) {
+        total_sum += reduce_lm[SUBGROUP_SIZE*2 + slid];
     }
 
     if (grp == 0) {
@@ -379,8 +338,7 @@ kernel void kernel_gemv_noshuffle_q6_K_f32_mc3(
 
     float2  ts0 = 0.0f, ts1 = 0.0f, ts2 = 0.0f;
 
-    uint nsg_rt = get_local_size(1);  // [dspark] runtime K-split stride
-    for (int k = grp; k < nb; k += nsg_rt) {
+    for (int k = grp; k < nb; k += NSUBGROUPS) {
         reg_d = src0_d[gid_s + k/8 * line_stride_a];
         reg_s = as_char4(src0_s[gid_s + k * line_stride_a]);
 
@@ -436,16 +394,16 @@ kernel void kernel_gemv_noshuffle_q6_K_f32_mc3(
 
     local float8 reduce_lm[SUBGROUP_SIZE * 3];
     float8 acc = (float8)(ts0.s0, ts0.s1, ts1.s0, ts1.s1, ts2.s0, ts2.s1, 0.0f, 0.0f);
-    if (grp > 0) {
-        reduce_lm[SUBGROUP_SIZE*(grp-1) + slid] = acc;
-    }
+    if (grp == 1) { reduce_lm[SUBGROUP_SIZE*0 + slid] = acc; }
+    if (grp == 2) { reduce_lm[SUBGROUP_SIZE*1 + slid] = acc; }
+    if (grp == 3) { reduce_lm[SUBGROUP_SIZE*2 + slid] = acc; }
 
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (grp == 0) {
-        for (uint i = 0; i < nsg_rt - 1; ++i) {
-            acc += reduce_lm[SUBGROUP_SIZE*i + slid];
-        }
+        acc += reduce_lm[SUBGROUP_SIZE*0 + slid];
+        acc += reduce_lm[SUBGROUP_SIZE*1 + slid];
+        acc += reduce_lm[SUBGROUP_SIZE*2 + slid];
         dst = (global float*)((global char*)dst + offsetd);
         // dst column-major [ne01 rows x 3 cols]: (row, col) at col*ne01 + row
         if (gid < line_stride_a) {

@@ -1,35 +1,12 @@
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 #pragma OPENCL EXTENSION cl_khr_subgroups : enable
 
-// [dspark 2026-10-14] SGB bitcast shims. Host passes -DSGB_FLOAT_BROKEN when
-// the driver's online compiler lacks float overloads of sub_group_broadcast
-// (Adreno 740: only scalar uint/int/long/ulong exist). Bitcast float<->uint,
-// broadcast as integer, cast back — bitwise identical, subgroup-uniform.
-// [dspark 2026-10-14] Scalar-float subgroup broadcast. 740's online compiler
-// lacks float overloads of sub_group_broadcast entirely -> host passes
-// -DSGB_SCALAR_BROKEN and broadcasts go through the uint-bitcast shim.
-// 830 (E031.47) has working float broadcast but miscompiles kernels whose
-// broadcasts go through an inline wrapper, even in pass-through form
-// (NMSE~2.2, 2026-10-14) -> uses the direct builtin. All call sites are
-// per-component scalar: no vector broadcast anywhere.
-#ifdef SGB_SCALAR_BROKEN
-inline float sgb_f(float v, uint lid) {
-    return as_float(sub_group_broadcast(as_uint(v), lid));
-}
-#define SGB_BC(v, lid) sgb_f(v, lid)
-#else
-#define SGB_BC(v, lid) sub_group_broadcast(v, lid)
-#endif
-
 #ifdef cl_qcom_reqd_sub_group_size
 #pragma OPENCL EXTENSION cl_qcom_reqd_sub_group_size : enable
 #define ADRENO_GPU 1
 #define REQD_SUBGROUP_SIZE_64 __attribute__((qcom_reqd_sub_group_size("half")))
 #endif
 
-// the driver's online compiler lacks float overloads of sub_group_broadcast
-// (Adreno 740: only scalar uint/int/long/ulong exist). Bitcast float<->uint,
-// broadcast as integer, cast back — bitwise identical, subgroup-uniform.
 #define QK_K  256
 #define NSUBGROUPS 4
 #define SUBGROUP_SIZE 64
@@ -64,117 +41,110 @@ inline void get_scale_min_k4(
 
 #define dequantizeBlockAccum_ns_sgbroadcast_1_hi(total_sums, bits4, scale, minv, y) \
     float shared_y; \
-    shared_y = SGB_BC(y.s0, 0); \
+    shared_y = sub_group_broadcast(y.s0, 0); \
     total_sums.s0 += ((bits4.s0 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s1 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s1, 0); \
+    shared_y = sub_group_broadcast(y.s1, 0); \
     total_sums.s0 += (((bits4.s0 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s1 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s2, 0); \
+    shared_y = sub_group_broadcast(y.s2, 0); \
     total_sums.s0 += (((bits4.s0 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s1 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s3, 0); \
+    shared_y = sub_group_broadcast(y.s3, 0); \
     total_sums.s0 += (((bits4.s0 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s1 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s4, 0); \
+    shared_y = sub_group_broadcast(y.s4, 0); \
     total_sums.s0 += ((bits4.s2 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s3 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s5, 0); \
+    shared_y = sub_group_broadcast(y.s5, 0); \
     total_sums.s0 += (((bits4.s2 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s3 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s6, 0); \
+    shared_y = sub_group_broadcast(y.s6, 0); \
     total_sums.s0 += (((bits4.s2 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s3 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s7, 0); \
+    shared_y = sub_group_broadcast(y.s7, 0); \
     total_sums.s0 += (((bits4.s2 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s3 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s0, 1); \
+    shared_y = sub_group_broadcast(y.s0, 1); \
     total_sums.s0 += ((bits4.s4 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s5 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s1, 1); \
+    shared_y = sub_group_broadcast(y.s1, 1); \
     total_sums.s0 += (((bits4.s4 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s5 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s2, 1); \
+    shared_y = sub_group_broadcast(y.s2, 1); \
     total_sums.s0 += (((bits4.s4 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s5 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s3, 1); \
+    shared_y = sub_group_broadcast(y.s3, 1); \
     total_sums.s0 += (((bits4.s4 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s5 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s4, 1); \
+    shared_y = sub_group_broadcast(y.s4, 1); \
     total_sums.s0 += ((bits4.s6 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s7 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s5, 1); \
+    shared_y = sub_group_broadcast(y.s5, 1); \
     total_sums.s0 += (((bits4.s6 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s7 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s6, 1); \
+    shared_y = sub_group_broadcast(y.s6, 1); \
     total_sums.s0 += (((bits4.s6 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s7 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s7, 1); \
+    shared_y = sub_group_broadcast(y.s7, 1); \
     total_sums.s0 += (((bits4.s6 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s7 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
 
 
 #define dequantizeBlockAccum_ns_sgbroadcast_1_lo(total_sums, bits4, scale, minv, y) \
-    shared_y = SGB_BC(y.s0, 2); \
+    shared_y = sub_group_broadcast(y.s0, 2); \
     total_sums.s0 += ((bits4.s0 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s1 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s1, 2); \
+    shared_y = sub_group_broadcast(y.s1, 2); \
     total_sums.s0 += (((bits4.s0 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s1 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s2, 2); \
+    shared_y = sub_group_broadcast(y.s2, 2); \
     total_sums.s0 += (((bits4.s0 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s1 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s3, 2); \
+    shared_y = sub_group_broadcast(y.s3, 2); \
     total_sums.s0 += (((bits4.s0 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s1 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s4, 2); \
+    shared_y = sub_group_broadcast(y.s4, 2); \
     total_sums.s0 += ((bits4.s2 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s3 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s5, 2); \
+    shared_y = sub_group_broadcast(y.s5, 2); \
     total_sums.s0 += (((bits4.s2 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s3 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s6, 2); \
+    shared_y = sub_group_broadcast(y.s6, 2); \
     total_sums.s0 += (((bits4.s2 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s3 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s7, 2); \
+    shared_y = sub_group_broadcast(y.s7, 2); \
     total_sums.s0 += (((bits4.s2 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s3 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s0, 3); \
+    shared_y = sub_group_broadcast(y.s0, 3); \
     total_sums.s0 += ((bits4.s4 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s5 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s1, 3); \
+    shared_y = sub_group_broadcast(y.s1, 3); \
     total_sums.s0 += (((bits4.s4 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s5 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s2, 3); \
+    shared_y = sub_group_broadcast(y.s2, 3); \
     total_sums.s0 += (((bits4.s4 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s5 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s3, 3); \
+    shared_y = sub_group_broadcast(y.s3, 3); \
     total_sums.s0 += (((bits4.s4 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s5 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s4, 3); \
+    shared_y = sub_group_broadcast(y.s4, 3); \
     total_sums.s0 += ((bits4.s6 & 0x000F) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += ((bits4.s7 & 0x000F) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s5, 3); \
+    shared_y = sub_group_broadcast(y.s5, 3); \
     total_sums.s0 += (((bits4.s6 & 0x00F0) >> 4) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s7 & 0x00F0) >> 4) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s6, 3); \
+    shared_y = sub_group_broadcast(y.s6, 3); \
     total_sums.s0 += (((bits4.s6 & 0x0F00) >> 8) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s7 & 0x0F00) >> 8) * scale.s1 - minv.s1) * shared_y; \
-    shared_y = SGB_BC(y.s7, 3); \
+    shared_y = sub_group_broadcast(y.s7, 3); \
     total_sums.s0 += (((bits4.s6 & 0xF000) >> 12) * scale.s0 - minv.s0) * shared_y; \
     total_sums.s1 += (((bits4.s7 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y; \
 
 
 #define dequantizeBlockAccum_ns_sgbroadcast_8_hi(total_sums, bits4, scale, minv, y) \
     float8 shared_y; \
-    shared_y.s0 = SGB_BC(y.s0, 0); \
-    shared_y.s1 = SGB_BC(y.s1, 0); \
-    shared_y.s2 = SGB_BC(y.s2, 0); \
-    shared_y.s3 = SGB_BC(y.s3, 0); \
-    shared_y.s4 = SGB_BC(y.s4, 0); \
-    shared_y.s5 = SGB_BC(y.s5, 0); \
-    shared_y.s6 = SGB_BC(y.s6, 0); \
-    shared_y.s7 = SGB_BC(y.s7, 0); \
+    shared_y = sub_group_broadcast(y, 0); \
     total_sums.s0 += ((bits4.s0 & 0x000F)         * scale.s0 - minv.s0) * shared_y.s0; \
     total_sums.s0 += (((bits4.s0 & 0x00F0) >> 4)  * scale.s0 - minv.s0) * shared_y.s1; \
     total_sums.s0 += (((bits4.s0 & 0x0F00) >> 8)  * scale.s0 - minv.s0) * shared_y.s2; \
@@ -191,14 +161,7 @@ inline void get_scale_min_k4(
     total_sums.s1 += (((bits4.s3 & 0x00F0) >> 4)  * scale.s1 - minv.s1) * shared_y.s5; \
     total_sums.s1 += (((bits4.s3 & 0x0F00) >> 8)  * scale.s1 - minv.s1) * shared_y.s6; \
     total_sums.s1 += (((bits4.s3 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y.s7; \
-    shared_y.s0 = SGB_BC(y.s0, 1); \
-    shared_y.s1 = SGB_BC(y.s1, 1); \
-    shared_y.s2 = SGB_BC(y.s2, 1); \
-    shared_y.s3 = SGB_BC(y.s3, 1); \
-    shared_y.s4 = SGB_BC(y.s4, 1); \
-    shared_y.s5 = SGB_BC(y.s5, 1); \
-    shared_y.s6 = SGB_BC(y.s6, 1); \
-    shared_y.s7 = SGB_BC(y.s7, 1); \
+    shared_y = sub_group_broadcast(y, 1); \
     total_sums.s0 += ((bits4.s4 & 0x000F)         * scale.s0 - minv.s0) * shared_y.s0; \
     total_sums.s0 += (((bits4.s4 & 0x00F0) >> 4)  * scale.s0 - minv.s0) * shared_y.s1; \
     total_sums.s0 += (((bits4.s4 & 0x0F00) >> 8)  * scale.s0 - minv.s0) * shared_y.s2; \
@@ -218,14 +181,7 @@ inline void get_scale_min_k4(
 
 
 #define dequantizeBlockAccum_ns_sgbroadcast_8_lo(total_sums, bits4, scale, minv, y) \
-    shared_y.s0 = SGB_BC(y.s0, 2); \
-    shared_y.s1 = SGB_BC(y.s1, 2); \
-    shared_y.s2 = SGB_BC(y.s2, 2); \
-    shared_y.s3 = SGB_BC(y.s3, 2); \
-    shared_y.s4 = SGB_BC(y.s4, 2); \
-    shared_y.s5 = SGB_BC(y.s5, 2); \
-    shared_y.s6 = SGB_BC(y.s6, 2); \
-    shared_y.s7 = SGB_BC(y.s7, 2); \
+    shared_y = sub_group_broadcast(y, 2); \
     total_sums.s0 += ((bits4.s0 & 0x000F)         * scale.s0 - minv.s0) * shared_y.s0; \
     total_sums.s0 += (((bits4.s0 & 0x00F0) >> 4)  * scale.s0 - minv.s0) * shared_y.s1; \
     total_sums.s0 += (((bits4.s0 & 0x0F00) >> 8)  * scale.s0 - minv.s0) * shared_y.s2; \
@@ -242,14 +198,7 @@ inline void get_scale_min_k4(
     total_sums.s1 += (((bits4.s3 & 0x00F0) >> 4)  * scale.s1 - minv.s1) * shared_y.s5; \
     total_sums.s1 += (((bits4.s3 & 0x0F00) >> 8)  * scale.s1 - minv.s1) * shared_y.s6; \
     total_sums.s1 += (((bits4.s3 & 0xF000) >> 12) * scale.s1 - minv.s1) * shared_y.s7; \
-    shared_y.s0 = SGB_BC(y.s0, 3); \
-    shared_y.s1 = SGB_BC(y.s1, 3); \
-    shared_y.s2 = SGB_BC(y.s2, 3); \
-    shared_y.s3 = SGB_BC(y.s3, 3); \
-    shared_y.s4 = SGB_BC(y.s4, 3); \
-    shared_y.s5 = SGB_BC(y.s5, 3); \
-    shared_y.s6 = SGB_BC(y.s6, 3); \
-    shared_y.s7 = SGB_BC(y.s7, 3); \
+    shared_y = sub_group_broadcast(y, 3); \
     total_sums.s0 += ((bits4.s4 & 0x000F)         * scale.s0 - minv.s0) * shared_y.s0; \
     total_sums.s0 += (((bits4.s4 & 0x00F0) >> 4)  * scale.s0 - minv.s0) * shared_y.s1; \
     total_sums.s0 += (((bits4.s4 & 0x0F00) >> 8)  * scale.s0 - minv.s0) * shared_y.s2; \
@@ -321,8 +270,8 @@ kernel void kernel_gemv_noshuffle_q4_k_f32(
     uint gid_s = min(gid, LINE_STRIDE_A - 1);
 
     private uint4     regA;
-    private float2    regS;
-    private float2    regM;
+    private half2     regS;
+    private half2     regM;
     private float8    regB;
 
     private float2 totalSum = (float2)(0.0f);
@@ -341,8 +290,8 @@ kernel void kernel_gemv_noshuffle_q4_k_f32(
         get_scale_min_k4(j, sc0, M, &sv0, &mn0, mask_d6, mask_d4, mask_hi2);
         get_scale_min_k4(j, sc1, M, &sv1, &mn1, mask_d6, mask_d4, mask_hi2);
 
-        regS = convert_float2(d)  * convert_float2((uchar2)(sv0, sv1));
-        regM = convert_float2(dm) * convert_float2((uchar2)(mn0, mn1));
+        regS = convert_half2(convert_float2(d)  * convert_float2((uchar2)(sv0, sv1)));
+        regM = convert_half2(convert_float2(dm) * convert_float2((uchar2)(mn0, mn1)));
 
         if (slid < 4) {
             regB.s0123 = read_imagef(src1, (slid * 2 + k * 8));
@@ -471,7 +420,7 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_glu(
     uint BLOCK_STRIDE_A = 4 * M;
 
     private uint4  regA;
-    private float2  regS, regM;
+    private half2  regS, regM;
     private float8 regB;
 
     private float2 gateSum = (float2)(0.0f);
@@ -494,8 +443,8 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_glu(
         uchar sv0, mn0, sv1, mn1;                                                              \
         get_scale_min_k4(j, sc0, M, &sv0, &mn0, mask_d6, mask_d4, mask_hi2);                      \
         get_scale_min_k4(j, sc1, M, &sv1, &mn1, mask_d6, mask_d4, mask_hi2);                      \
-        regS = convert_float2(d)  * convert_float2((uchar2)(sv0, sv1));         \
-        regM = convert_float2(dm) * convert_float2((uchar2)(mn0, mn1));         \
+        regS = convert_half2(convert_float2(d)  * convert_float2((uchar2)(sv0, sv1)));         \
+        regM = convert_half2(convert_float2(dm) * convert_float2((uchar2)(mn0, mn1)));         \
         if (slid < 4) {                                                                        \
             regB.s0123 = read_imagef(src1, (slid * 2 + k * 8));                                \
             regB.s4567 = read_imagef(src1, (1 + slid * 2 + k * 8));                            \
@@ -592,7 +541,7 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_splitk(
     uint gid_s = min(gid, LINE_STRIDE_A - 1);
 
     private uint4  regA;
-    private float2  regS, regM;
+    private half2  regS, regM;
     private float8 regB;
     private float2 totalSum = (float2)(0.0f);
 
@@ -607,8 +556,8 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_splitk(
         uchar sv0, mn0, sv1, mn1;
         get_scale_min_k4(j, sc0, M, &sv0, &mn0, mask_d6, mask_d4, mask_hi2);
         get_scale_min_k4(j, sc1, M, &sv1, &mn1, mask_d6, mask_d4, mask_hi2);
-        regS = convert_float2(d)  * convert_float2((uchar2)(sv0, sv1));
-        regM = convert_float2(dm) * convert_float2((uchar2)(mn0, mn1));
+        regS = convert_half2(convert_float2(d)  * convert_float2((uchar2)(sv0, sv1)));
+        regM = convert_half2(convert_float2(dm) * convert_float2((uchar2)(mn0, mn1)));
         if (slid < 4) {
             regB.s0123 = read_imagef(src1, (slid * 2 + k * 8));
             regB.s4567 = read_imagef(src1, (1 + slid * 2 + k * 8));
@@ -704,27 +653,12 @@ kernel void kernel_gemv_splitk_reduce_f32(
 // ln0/ln1 = the two source lanes whose activation float8 this block consumes
 // (0,1 for the hi block, 2,3 for the lo block — matching the inline _hi/_lo).
 #define MAC_Q4K_BLOCK(ts, wq, y, ln0, ln1) { \
-    float8 sy; \
-    sy.s0 = SGB_BC(y.s0, ln0); \
-    sy.s1 = SGB_BC(y.s1, ln0); \
-    sy.s2 = SGB_BC(y.s2, ln0); \
-    sy.s3 = SGB_BC(y.s3, ln0); \
-    sy.s4 = SGB_BC(y.s4, ln0); \
-    sy.s5 = SGB_BC(y.s5, ln0); \
-    sy.s6 = SGB_BC(y.s6, ln0); \
-    sy.s7 = SGB_BC(y.s7, ln0); \
+    float8 sy = sub_group_broadcast(y, ln0); \
     ts.s0 += wq[0].s0*sy.s0; ts.s0 += wq[1].s0*sy.s1; ts.s0 += wq[2].s0*sy.s2; ts.s0 += wq[3].s0*sy.s3; \
     ts.s0 += wq[4].s0*sy.s4; ts.s0 += wq[5].s0*sy.s5; ts.s0 += wq[6].s0*sy.s6; ts.s0 += wq[7].s0*sy.s7; \
     ts.s1 += wq[0].s1*sy.s0; ts.s1 += wq[1].s1*sy.s1; ts.s1 += wq[2].s1*sy.s2; ts.s1 += wq[3].s1*sy.s3; \
     ts.s1 += wq[4].s1*sy.s4; ts.s1 += wq[5].s1*sy.s5; ts.s1 += wq[6].s1*sy.s6; ts.s1 += wq[7].s1*sy.s7; \
-    sy.s0 = SGB_BC(y.s0, ln1); \
-    sy.s1 = SGB_BC(y.s1, ln1); \
-    sy.s2 = SGB_BC(y.s2, ln1); \
-    sy.s3 = SGB_BC(y.s3, ln1); \
-    sy.s4 = SGB_BC(y.s4, ln1); \
-    sy.s5 = SGB_BC(y.s5, ln1); \
-    sy.s6 = SGB_BC(y.s6, ln1); \
-    sy.s7 = SGB_BC(y.s7, ln1); \
+    sy = sub_group_broadcast(y, ln1); \
     ts.s0 += wq[8].s0*sy.s0;  ts.s0 += wq[9].s0*sy.s1;  ts.s0 += wq[10].s0*sy.s2; ts.s0 += wq[11].s0*sy.s3; \
     ts.s0 += wq[12].s0*sy.s4; ts.s0 += wq[13].s0*sy.s5; ts.s0 += wq[14].s0*sy.s6; ts.s0 += wq[15].s0*sy.s7; \
     ts.s1 += wq[8].s1*sy.s0;  ts.s1 += wq[9].s1*sy.s1;  ts.s1 += wq[10].s1*sy.s2; ts.s1 += wq[11].s1*sy.s3; \
@@ -770,7 +704,7 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_mc3(
     uint COL_STRIDE     = K / 4;   // float4 pixels per activation column
 
     private uint4  regA_hi, regA_lo;
-    private float2  regS, regM;
+    private half2  regS, regM;
     private float8 regB;
 
     private float2 ts0 = (float2)(0.0f);
@@ -800,8 +734,8 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_mc3(
         get_scale_min_k4(j, sc0, M, &sv0, &mn0, mask_d6, mask_d4, mask_hi2);
         get_scale_min_k4(j, sc1, M, &sv1, &mn1, mask_d6, mask_d4, mask_hi2);
 
-        regS = convert_float2(d)  * convert_float2((uchar2)(sv0, sv1));
-        regM = convert_float2(dm) * convert_float2((uchar2)(mn0, mn1));
+        regS = convert_half2(convert_float2(d)  * convert_float2((uchar2)(sv0, sv1)));
+        regM = convert_half2(convert_float2(dm) * convert_float2((uchar2)(mn0, mn1)));
 
         // weights loaded ONCE, reused across the 3 columns
         regA_hi.s0 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 0)).x;
@@ -911,151 +845,3 @@ kernel void kernel_gemv_noshuffle_q4_k_f32_mc3(
         }
     }
 }
-
-// [dspark 2026-10-14] Batched MUL_MAT_ID for q4_K MoE: ONE dispatch computes all
-// (expert-slot, token) GEMV columns with on-device ids — the q4_K twin of
-// kernel_mul_mat_id_q4_0_f32_batched. Weight addressing is the validated
-// kernel_gemv_noshuffle_q4_k_f32 layout (noshuffle + transposed, 8 uints per
-// K-step per row-pair) with per-expert base shifts on all four planes:
-//   q image  + es * q_layer_pix   (uint pixels)
-//   d / dm   + es * *_layer_bytes (half2)
-//   s codes  + es * s_layer_bytes (uchar)
-// Scale decode (get_scale_min_k4) and the accumulate order are byte-identical
-// to the dense GEMV, so each (slot, token) column equals the dense-loop's
-// per-expert result (NMSE=0 expected — same layout that passed tbo 2/2).
-// Requires (host-checked): M % 128 == 0 (no row-pair padding: with M%128, the
-// x-grid per column is exactly M2, so every weight/scale index stays inside
-// its expert layer), K % 256 == 0 (superblock scale indexing), ids in [0, E).
-#define BMO_Q4K_MASK_D6  0x3F
-#define BMO_Q4K_MASK_D4  0x0F
-#define BMO_Q4K_MASK_HI2 0xC0
-#ifdef VECTOR_SUB_GROUP_BROADCAST
-#define BMO_Q4K_DQ_HI dequantizeBlockAccum_ns_sgbroadcast_8_hi
-#define BMO_Q4K_DQ_LO dequantizeBlockAccum_ns_sgbroadcast_8_lo
-#else
-#define BMO_Q4K_DQ_HI dequantizeBlockAccum_ns_sgbroadcast_1_hi
-#define BMO_Q4K_DQ_LO dequantizeBlockAccum_ns_sgbroadcast_1_lo
-#endif
-#ifdef ADRENO_GPU
-REQD_SUBGROUP_SIZE_64
-#endif
-__kernel void kernel_mul_mat_id_q4_k_f32_batched(
-        read_only  image1d_buffer_t src0_q,   // E transposed q4_K expert layers
-        global half2  * src0_se,              // E layers of fp16 effective scales  (d*sc, precomputed on host)
-        global half2  * src0_me,              // E layers of fp16 effective mins    (dm*mn, precomputed on host)
-        read_only  image1d_buffer_t src1,     // B: ne11*n_tok columns of K floats
-        global int    * ids,                  // MUL_MAT_ID ids tensor (I32)
-        int ids_elem_off,                     // element offset of ids base
-        global float * dst,                   // destination buffer
-        ulong offsetd,                        // byte offset of dst base
-        int ne00,                             // K
-        int ne01,                             // M (output rows)
-        int n_used,                           // expert slots per token
-        int n_tok,                            // tokens
-        int ne11,                             // src1 columns (1 => broadcast)
-        int n_expert,                         // E
-        int ids_row,                          // ids row stride in elements
-        ulong dst_nb1,                        // dst->nb[1] bytes
-        ulong dst_nb2,                        // dst->nb[2] bytes
-        int grid_x_per_col,                   // CEIL_DIV(M/2, 64) * 64 (== M/2 when M%128==0)
-        ulong q_layer_pix,                    // per-expert q stride (uint pixels)
-        ulong se_layer_bytes,                 // per-expert seff/me stride (bytes)
-        global float * dbg)                   // [dspark] KDBG: n_cols*(K/32)*6 floats or NULL
-{
-    uint gid     = get_global_id(0);
-    uint slid    = get_sub_group_local_id();
-    uint groupId = get_local_id(1);
-
-    uint K  = (uint)ne00;
-    uint M  = (uint)ne01;
-    uint M2 = M / 2;
-
-    uint colp = gid / (uint)grid_x_per_col;
-    uint rp   = gid - colp * (uint)grid_x_per_col;   // row-pair index, rp < M2 (no padding)
-
-    uint col = colp;   // identity (P3 sort is q3_K-only; perm param removed)
-
-    uint t = col / (uint)n_used;
-    uint js = col - t * (uint)n_used;              // expert slot (j taken by scale idx)
-
-    int e = ids[ids_elem_off + (int)t * ids_row + (int)js];
-    bool valid = (e >= 0) && (e < n_expert);
-    int  es    = valid ? e : 0;   // safe reads; invalid ids write zeros
-
-    uint LINE_STRIDE_A  = M / 2;
-    uint BLOCK_STRIDE_A = NSUBGROUPS * M;
-
-    // [dspark 2026-10-14] precomputed effective-scale planes (host: se=d*sc,
-    // me=dm*mn per 32-block, fp16 row pairs). Scale reads are now plain half2
-    // loads, structurally identical to the q4_0 batched kernel (NMSE=0); the
-    // entire get_scale_min_k4 / 6-bit mask reassembly subsystem is gone.
-    global half2  * serow = (global half2 *)((global char *)src0_se + (ulong)es * se_layer_bytes);
-    global half2  * merow = (global half2 *)((global char *)src0_me + (ulong)es * se_layer_bytes);
-    int qbase = (int)((ulong)es * q_layer_pix);
-    int bbase = (int)((ulong)((js % (uint)ne11) + t * (uint)ne11) * (K / 4));
-    global float * dstc = (global float *)((global char *)dst + offsetd
-                            + (ulong)js * dst_nb1 + (ulong)t * dst_nb2);
-
-    private uint4  regA;
-    private float2  regS, regM;
-    private float8 regB;
-    private half2  wq[16];
-
-    private float2 totalSum = (float2)(0.0f);
-
-    for (uint k = groupId; k < (K / 32); k += NSUBGROUPS) {
-        float2 ts_prev = totalSum;   // KDBG: per-block contribution = delta
-
-        regS = convert_float2(serow[rp + k * M2]);
-        regM = convert_float2(merow[rp + k * M2]);
-
-        if (slid < 4) {
-            regB.s0123 = read_imagef(src1, bbase + (int)(slid * 2 + k * 8));
-            regB.s4567 = read_imagef(src1, bbase + (int)(1 + slid * 2 + k * 8));
-        }
-
-        regA.s0 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 0)).x;
-        regA.s1 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 1)).x;
-        regA.s2 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 2)).x;
-        regA.s3 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 3)).x;
-        DEQUANT_Q4K_BLOCK(wq, as_ushort8(regA), regS, regM);
-        MAC_Q4K_BLOCK(totalSum, wq, regB, 0, 1);
-
-        regA.s0 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 4)).x;
-        regA.s1 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 5)).x;
-        regA.s2 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 6)).x;
-        regA.s3 = read_imageui(src0_q, (int)(rp + qbase + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 7)).x;
-        DEQUANT_Q4K_BLOCK(wq, as_ushort8(regA), regS, regM);
-        MAC_Q4K_BLOCK(totalSum, wq, regB, 2, 3);
-
-        if (dbg != (global float *)0) {
-            global float * db = dbg + ((ulong)col * (K / 32) + k) * 6;
-            db[0] = totalSum.s0 - ts_prev.s0;
-            db[1] = totalSum.s1 - ts_prev.s1;
-            db[2] = (float)regS.s0;  db[3] = (float)regS.s1;
-            db[4] = (float)regM.s0;  db[5] = (float)regM.s1;
-        }
-    }
-
-    // reduction in local memory, assumes #wave=4 (SUBGROUP_SIZE: the q4_K program
-    // build does not define SIMDGROUP_WIDTH)
-    local float2 reduceLM[SUBGROUP_SIZE * 3];
-    if (groupId == 1) reduceLM[SUBGROUP_SIZE * 0 + slid] = totalSum;
-    if (groupId == 2) reduceLM[SUBGROUP_SIZE * 1 + slid] = totalSum;
-    if (groupId == 3) reduceLM[SUBGROUP_SIZE * 2 + slid] = totalSum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (groupId == 0) {
-        totalSum += reduceLM[SUBGROUP_SIZE * 0 + slid];
-        totalSum += reduceLM[SUBGROUP_SIZE * 1 + slid];
-        totalSum += reduceLM[SUBGROUP_SIZE * 2 + slid];
-        if (valid) {
-            if (rp * 2 + 0 < M) dstc[rp * 2 + 0] = totalSum.s0;
-            if (rp * 2 + 1 < M) dstc[rp * 2 + 1] = totalSum.s1;
-        } else {
-            if (rp * 2 + 0 < M) dstc[rp * 2 + 0] = 0.0f;
-            if (rp * 2 + 1 < M) dstc[rp * 2 + 1] = 0.0f;
-        }
-    }
-}
-#undef BMO_Q4K_DQ_HI
-#undef BMO_Q4K_DQ_LO
