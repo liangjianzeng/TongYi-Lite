@@ -131,6 +131,14 @@ public:
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
+    // [dspark 2026-10-18] persistent constant gather index for the single-seq
+    // slot runtime: I32 [1], allocated inside the RS cache buffer and cleared
+    // to 0 once at buffer creation. Never written by any graph op and never
+    // registered as a sched input, so it is immune to the sched per-split copy
+    // registration / ggml-alloc region-reuse corruption chain that zeroes the
+    // batched-mode GET_ROWS output on OpenCL. Valid only when s_copy_is_const_zero().
+    ggml_tensor * s_copy_c = nullptr;
+
 private:
     //const llama_model & model;
     const llama_hparams & hparams;
@@ -206,6 +214,15 @@ public:
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+
+    // [dspark 2026-10-18] persistent constant idx support (LLAMA_RS_CONST_IDX)
+    ggml_tensor * get_s_copy_c() const;
+
+    // true iff every s_copy(i) is provably 0 for the current ubatch, i.e. the
+    // constant zero tensor can stand in for the per-call s_copy input:
+    //   single cell (mem->n == 1), head cell's staged src0 == 0, and no
+    //   pending rollback snapshot (rs_idx[seq] == 0).
+    bool s_copy_is_const_zero() const;
 
 private:
     const llama_memory_status status;
