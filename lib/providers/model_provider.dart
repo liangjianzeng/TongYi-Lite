@@ -198,7 +198,10 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       final syncCache = loadModelCatalogSync();
       return syncCache.firstWhere((m) => m.id == modelId!).name;
     } on Exception catch (_) {
-      return '$modelId';
+      // 孤儿 id（目录无此行）：裸 id 回退用户不可读（2026-12-09 幽灵事故——
+      // 切换确认框显示 'minicpm5-2b-q4k'，用户在模型列表里找不到它）。
+      // 加「未知目录模型」前缀自描述，保留 id 供排查。
+      return '未知目录模型（$modelId）';
     }
   }
 
@@ -214,7 +217,12 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
   /// [gpuBackendOverride] 非空时本次加载用它替代设置里的 gpuBackend
   /// （G1 回归闸的测量通道专用；其它调用方一律不传，行为不变）。
   Future<bool> loadModel(String modelId, {String? gpuBackendOverride}) async {
-    if (_isBusy) return false;
+    if (_isBusy) {
+      // 静默拒绝不留痕：「用户点了加载但什么都没发生」只能靠日志缺席反推
+      // （2026-12-09 事故诊断盲区）；补留痕。
+      debugPrint('[ModelManager] loadModel($modelId) 被拒：引擎忙（_isBusy）');
+      return false;
+    }
 
     // Check if the same model is already loaded → no-op success.
     final cur = state.modelId;

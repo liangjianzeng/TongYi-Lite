@@ -1211,7 +1211,13 @@ class _ModelManagementBodyState extends ConsumerState<ModelManagementBody> {
           ],
         ),
       );
-      if (confirm != true) return;
+      if (confirm != true) {
+        // 取消 = 静默中止且无日志（诊断盲区——2026-12-09 幽灵事故：用户点
+        // 加载、确认框被取消，全程零痕迹，只能靠「日志缺席」反推）；补留痕。
+        debugPrint('[ModelMgmt] 用户取消切换模型：不加载 ${model.name}'
+            '（当前内存中：${manager.currentModelName}）');
+        return;
+      }
     }
 
     // 2) 若正在推理，必须先停止全部回合，否则卸载模型会令原生引擎崩溃（红屏）。
