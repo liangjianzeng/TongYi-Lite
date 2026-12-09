@@ -12,7 +12,7 @@
 > - **🤖 智能体引擎**——事件日志唯一真相源 + ReactLoopAgent 主循环 + 50 个工具真实执行 +  
 >   子代理 / Skills / 插件 / 人格 / 计划模式（`/plan` → 审批 → 无人值守续跑）/ MCP / `AGENTS.md`；  
 >   一键关闭 = 纯净简单聊天（本地小模型友好）；
-> - **⚙️ 端侧模型引擎**——llama.cpp 上游 `v0.9.0` 基座换树 + fork 资产全量回贴 JNI 直调 · Vulkan / OpenCL GPU 加速 +  
+> - **⚙️ 端侧模型引擎**——llama.cpp 上游 `v1.1.1` 基座 + fork 资产全量回贴 JNI 直调 · Vulkan / OpenCL GPU 加速 +  
 >   KleidiAI CPU 加速 · MTP / dspark 投机解码 · 多轮 KV checkpoint/restore · mtmd 视觉 · OOM 内存守卫；
 > - **🚀 OpenCL 量化内核全家桶**——自研 batched MoE（MUL_MAT_ID 单 dispatch gather，绕开 Adreno 驱动级数值  
 >   bug）+ 换树并入的上游原生量化内核：q4_0 / q4_K / q4_1 / Q2_K / Q2_0 / Q3_K / IQ4_XS / IQ2 / IQ3 / IQ1 系列，  
@@ -55,7 +55,7 @@ TongYi-Lite 是一个**端侧优先、可完全离线运行**的 Android AI 应�
 | **🤖 智能体引擎** | 事件日志唯一真相源 + ReactLoopAgent 主循环（失败自动恢复）+ 六段工具流水线 + **子代理**（spawn/fork/fan-out/后台化）+ Skills（内置 18 个）/ 插件 / Hooks / MCP 远程工具 / `AGENTS.md`；50 个工具按档位与开关注册（15 核心 + 6 可选 + 17 Dev + 系统/API 档专属），沙箱授权 + 逐次审批；**一键关闭 = 简单聊天** |
 | **🎭 多人格（Persona）** | 标准人格 + 用户自定义人格，聊天页左栏人格侧栏切换/新建/编辑/删除；切换自动重置 KV 缓存 |
 | **📋 计划模式 + 无人值守** | `/plan <任务>` 只读规划 → 计划卡提交审批 → 批准后**自动逐轮续跑**（轮数可配）；对话内计划活卡 + 计划面板逐步推进 |
-| **⚙️ 端侧模型引擎** | llama.cpp 上游 **`v0.9.0` 基座换树**（2026-11，fork 资产全量回贴）JNI 直调（无 HTTP Server，流式直通）：`spark2_5` / **dspark 整块投机** / **MTP 多 token 预测**（按模型开关）、**PTQ1_0 三元量化专用 GPU 内核**、FWHT、Turnip 直载、mtmd 视觉、OOM 内存守卫；mmap 加载 + 批量 prefill + 线程按 CPU 拓扑取核 |
+| **⚙️ 端侧模型引擎** | llama.cpp 上游 **`v1.1.1` 基座**（2026-12 升级，fork 资产全量回贴）JNI 直调（无 HTTP Server，流式直通）：`spark2_5` / **dspark 整块投机** / **MTP 多 token 预测**（按模型开关）、**PTQ1_0 三元量化专用 GPU 内核**、FWHT、Turnip 直载、mtmd 视觉、OOM 内存守卫；mmap 加载 + 批量 prefill + 线程按 CPU 拓扑取核 |
 | **GPU / CPU 加速** | Vulkan + OpenCL 双 GPU 后端（启动探测 + 手动选择）+ KleidiAI dotprod CPU 内核；Adreno 推荐 OpenCL；**KV 精度三档**（Q4/Q8/F16）——**MLA 架构模型（Ling 系）自动强制 F16 K/V**（量化 MLA 潜缓存数值另案），用户设置无需关心 |
 | **🚀 OpenCL 量化内核** | 自研 batched MoE（单 dispatch gather 绕开 Adreno 驱动级 MUL_MAT_ID 数值 bug）+ 换树并入的上游原生内核，q4_0 / q4_K / q4_1 / Q2_K / Q2_0 / Q3_K / IQ4_XS / IQ2 / IQ3 / IQ1 系列；**Adreno 650/740/830 三档真机验证**（830 prefill 149 t/s / decode 14–22 t/s；740 ling-3.0-tiny App 实测 decode **5.9 t/s**；650 老编译器 E031.37 硬闸适配） |
 | **🧠 智能 MoE 拆分加载（split-MoE）** | 权重剥离 `.experts/` 或 **in-place GGUF 整包直读**（LFM2.5-24B 官方单文件直下直读，专家 I/O 1902 MiB/s）+ LES 前瞻调度（下一层 router 预测）；35B 级大模型上机 |
@@ -95,7 +95,7 @@ flutter build apk --debug
 flutter run -d <device_id>
 ```
 
-> ✅ **三方依赖已全部直接入库**：llama.cpp（上游 `v0.9.0` 基座 + fork 增强）、KleidiAI、OpenCL-Headers、  
+> ✅ **三方依赖已全部直接入库**：llama.cpp（上游 `v1.1.1` 基座 + fork 增强）、KleidiAI、OpenCL-Headers、  
 > opencl-stub、`edge_tts`（纯 Dart TTS 协议栈）、`dartssh2` fork、`mesa-kgsl/`（全 GPU 卸载 Mesa 路线的  
 > 构建配方与补丁集）都在 `third_party/` 下。clone 后即可编译，不需要 `git submodule update`。
 
@@ -448,7 +448,7 @@ FFI 进程内推理，完全离线（飞行模式可验证）；与推理模型�
 │ ┌────────────────────────────────────────┐  ┌───────────────────────────┐  │
 │ │ session/    事件日志唯一真相源          │  │ JNI 直调                  │  │
 │ │            （JSONL · 压缩遮蔽不删原文） │  │ tongyilite_jni.cpp        │  │
-│ │ loop/      ReactLoopAgent 主循环       │  │ └─ llama.cpp fork(v0.9.0)  │  │
+│ │ loop/      ReactLoopAgent 主循环       │  │ └─ llama.cpp fork(v1.1.1)  │  │
 │ │            （turn/step 状态机 · 失败瀑布）│  │   ├ ggml-cpu             │  │
 │ │ tools/     六段工具流水线 · 沙箱审批    │  │   │   + KleidiAI dotprod │  │
 │ │ builtin_tools/  15 核心+6 可选+17 Dev   │  │   ├ ggml-vulkan          │  │
@@ -469,7 +469,7 @@ FFI 进程内推理，完全离线（飞行模式可验证）；与推理模型�
 │       无 HTTP Server · OpenAI 兼容 API 走 Dio（可选）                        │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ Android 原生层：Kotlin (InferenceService/MainActivity/DevGitPlugin) → JNI    │
-│  ├─ third_party/ 全量入库：llama.cpp v0.9.0+增强 · KleidiAI · OpenCL-Headers│
+│  ├─ third_party/ 全量入库：llama.cpp v1.1.1+增强 · KleidiAI · OpenCL-Headers│
 │  │   · opencl-stub · turnip 驱动 · edge_tts · dartssh2 fork（clone 即编译） │
 │  ├─ Chaquopy CPython 3.11（python_exec）· JGit 6.10（进程内 git）           │
 │  └─ sherpa-onnx + onnxruntime（端侧 ASR）· jniLibs 内置 busybox/libhardware │
@@ -488,7 +488,7 @@ FFI 进程内推理，完全离线（飞行模式可验证）；与推理模型�
   （plugin_host + host/ + panel/ + builtin/），并对外开 `app.rail` / `app.composer.dock` /  
   `app.input.attachments` 三个 UI 槽位（`slot_outlet.dart`）供插件注入界面。
 
-### 端侧模型引擎（llama.cpp v0.9.0 基座换树 + fork 增强 · JNI 直调）
+### 端侧模型引擎（llama.cpp v1.1.1 基座 + fork 增强 · JNI 直调）
 
 - **多后端**：ggml-cpu（+ KleidiAI dotprod）、ggml-vulkan（Adreno 可经 **Turnip Mesa gen8 直载**）、  
   ggml-opencl（+ PTQ1_0 三元内核 + batched MoE）；启动探测 + 设置选择，探测不到自动回落 CPU。
@@ -651,7 +651,7 @@ adb logcat | grep -iE "TongYiLite|ggml_vulkan|OpenCL"    # 看 backend devices �
 
 | 版本 | 日期 | 要点 |
 | --- | --- | --- |
-| **v0.4.0**（当前） | 2026-12-09 | **llama.cpp fork 基线升级 v0.9.0 → v1.1.1**（P1 树级换基 3243 文件 + P2 三方合并 116 文件 + P4 API 漂移适配：`build_moe_ffn`/`build_lora_mm_id`/`build_ffn`/`build_attn` 签名与调用点对齐 v1.1.1、clover-moe GDN repeat 块随上游迁移删除——`fused_gdn_ar/ch` 机制 v1.1.1 已移除，`build_recurrent_attn` 原生处理头数不匹配）+ **Vulkan SPIRV-Headers 构建链修复**（v1.1.1 真链 `SPIRV-Headers::SPIRV-Headers` 触发 imported target 路径检查；`GGML_VULKAN_SPIRV_INCLUDE_DIR` 官方出口 + 小写 symlink）+ 版本号三处同步 0.3.9+36 → 0.4.0+37。验证：P4 编译门 + P5 K40/K90 真机基线对拍（偏差 >±10% 阻断发版；结果收尾补记） |
+| **v0.4.0**（当前） | 2026-12-09 | **llama.cpp fork 基线升级 v0.9.0 → v1.1.1**（P1 树级换基 3243 文件 + P2 三方合并 116 文件 + P4 API 漂移适配：`build_moe_ffn`/`build_lora_mm_id`/`build_ffn`/`build_attn` 签名与调用点对齐 v1.1.1、clover-moe GDN repeat 块随上游迁移删除——`fused_gdn_ar/ch` 机制 v1.1.1 已移除，`build_recurrent_attn` 原生处理头数不匹配）+ **Vulkan SPIRV-Headers 构建链修复**（v1.1.1 真链 `SPIRV-Headers::SPIRV-Headers` 触发 imported target 路径检查；`GGML_VULKAN_SPIRV_INCLUDE_DIR` 官方出口 + 小写 symlink）+ 版本号三处同步 0.3.9+36 → 0.4.0+37 + About 页推理引擎串修复 `llama.cpp b11267` → `llama.cpp v1.1.1 (b12977)`（陈旧硬编码串；新增测试把引擎串机检钉到 CMakeLists `LLAMA_VERSION`；JNI 日志横幅同步 `BUILD 20261209 V0.4.0`）。验证：**四门收口——单轮实机测试全 PASS**（编译门五轮 BUILD SUCCESSFUL · 内核门 route-test 主机复跑 42611/0 + 2660009/0 · 参数门双机全参 + BANK override + cap gate 对照 · 基准门 6/6 腿内容锚点完整、性能带机制归因；K90 Clover 腿延期候通道恢复，详见执行记录） |
 | **v0.3.9** | 2026-11-09 | **智能体对话区重构三期**（评估定位「六个真相源并存」后逐源收口：A1 步内思考落 `agent/thinking` log-only 事件——崩溃回合不再整段蒸发、下回合补档成 💭 行；A2/A3 中间步文本定格 `stepText` 独立行 + live 时间线/历史信封双路定位——「只留最后一步」根除；A4 `messageChanges` 广播 + 120ms 去抖取代 500ms 全表轮询；B3 失败码/失败尝试可见；B4 🔔 通知与 ☑清单/📋计划卡不再劫持回答槽位；「执行过程」折叠条摘要改由**实际渲染的块**派生（`步/工具/思考/失败/通知` 五段，与展开后逐块数必然相等，附行为锁））+ **Harness 对标 DSH**（JSONL 事件落盘与崩溃修复、压缩三约束 + 链式折叠、多工具调用全块解析、`replayToolCalls` 修 turn 间失忆、LCP 遥测含引擎 `prefix_len` 真 bug、MCP 跨回合缓存与 404 自愈、执行质量卡、本地看门狗 120s 止损）+ **LLM 流骨架三份统一 `runStreamWithGuards` + `CancelToken` 取消隔离**（父子回合不再互杀流；思考失控跨块累计/孤立 response 3 条存量红转绿）+ **spill 兜底契约修复与 quiet-fail 遥测通道** + **仓库健康门禁恢复**（`analysis_options.yaml` 新增，analyze 3015→0）+ **子代理深度 Zone 化**（fan-out 并发兄弟互抬深度误拒根修）。附带：增量导入不再把 🔧/notice 行灌进模型上下文、对话框 controller/焦点节点泄漏清账、设置写盘 400ms 防抖。附带：**版本号真源收口**（gradle 硬编 `31/"0.3.8"` 把 pubspec 的号盖掉、首版包自报 0.3.8，现改为构建期由 pubspec 派生；About 页 0.3.7 与插件宿主握手 0.2.8 两处陈旧常量对齐，并由 `test/meta/version_consistency_test.dart` 钉住）。全量 **1195 过 / 0 红**，analyze **0 issue**。versionCode **32**（badging 实测） |
 | **v0.3.8** | 2026-11-06~08 | **llama.cpp 换树 v0.9.0 基座**（fork 资产全量回贴 + B 线 backport 8/8 PR 量化内核并入）+ **K40/Adreno 650 车队扩入**（E031.37 老编译器硬闸 + CL_CHECK_SOFT_ADRENO 软注册 + A77 CPU 架构回退防 SIGILL）+ q4_K 通用 GEMM 换树错抄修复 + **ling-3.0-tiny 三重乱码修复**（Bailing V3 jinja 模板落地 / MLA 自动 F16 KV / 遗留融合路由试验旗标清除）+ **prism.hadamard 两套存储同步**（换树遗留：加载侧填 `hadamard_*` 而图侧消费 `model.hdmd` 恒空 → 正逆变换整图静默缺席 → bonsai-2-27b 全栈确定性乱码，一个月乱码史同此一根）+ **找回被版本号提交卷掉的 K40 / ling 修复**（四文件重建 + hunks 字面量验齐）+ KleidiAI vendor v1.31.0→**v1.32.0** + PTQ1_0 三元专家窗口打包保守待遇 + prefill ≤32-token 分块停止响应 + op_softplus ULP 恢复 fork 原式 + **11-08 追加**：**模型族量化选择器**（同基础模型多量化折叠一行，默认最小档、选择即时持久化，qwen3.5-0.8b/bonsai 系因能力/衍生不同维持独立行）+ **Ornith 1.5 9B（GSQ-RCO MTP）上架**（IQ2_XS~IQ3_M 六档全 -mtp 包自带 NextN，标准 GGUF）+ **Nanbeige 4.2 3B 上架**（bartowski imatrix 九档 Q2_K~Q4_K_L，LLM_ARCH_NANBEIGE 已内置）+ 存量三组同源对（minicpm5-2b / lfm2.5-8b-a1b / ling-3.0-tiny）归族，catalog 23→38 条 + **PTQ1_0 prefill 走 GEMM**（GGML_OPENCL_PTQ10_MM_N 缺省 32→1；原「数值静默错」系 prism.hadamard 整图缺席年代的冤案，hadamard 修复后 M=10 prefill + decode 输出语义正确，830 真机 prefill 8.5×：7.44→0.877 s/tok，env=0 保留 GEMV 回退通道）+ pre-push 私有记忆闸门入库随仓分发（`core.hooksPath` → `tool/hooks`，新 clone 自带闸）。versionCode **31**（此前 gradle 硬编码 30/0.3.7 覆盖 pubspec，已归位） |
 | v0.3.7 | 2026-10-30~11-06 | **dLLM Clover-35B-A3B 端侧上机**（块扩散 llama 层并入 fork + split-MoE 热专家 + draft-self masked-block 自投机；830 CLI 判卷矩阵全绿）+ B 线 backport 施工（8/8 PR）+ q3_K DECODE_WINDOW 打包错槽修复 + PTQ1_0 窗口打包保守待遇。versionCode 30 |
@@ -836,6 +836,8 @@ JGit 进程内 git，Termux/远程 PC 走系统 git。**计划模式（/plan）*
 - [`docs/vulkan_bonsai2_turnip_verify_2026-09-28.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/vulkan_bonsai2_turnip_verify_2026-09-28.md) — 双驱动真机验证矩阵
 - [`docs/llama_cpp_upgrade_plan_b11267.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/llama_cpp_upgrade_plan_b11267.md) — llama.cpp b11267 升级计划与四道门验收
 - [`docs/fork升级v0.9.0评估_OpenCL量化专章_2026-11-05.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/fork升级v0.9.0评估_OpenCL量化专章_2026-11-05.md) — v0.9.0 换树评估专章（量化矩阵/B线 8/8 PR/A线实录/app 面三道门）
+- [`docs/fork升级v1.1.1方案_2026-12-09.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/fork升级v1.1.1方案_2026-12-09.md) — v1.1.1 升级方案（四门/六簇重放/风险台账）与收尾小节
+- [`docs/fork升级v1.1.1执行记录_2026-12-09.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/fork升级v1.1.1执行记录_2026-12-09.md) — P0-P6 执行记录（四门证据 + P5 单轮 6/6 腿 + 收尾补记）
 - [`docs/Ling_tiny_Q4_0KV_OpenCL_嵌套subbuffer_定案与移交_2026-10-27.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/Ling_tiny_Q4_0KV_OpenCL_嵌套subbuffer_定案与移交_2026-10-27.md) — Ling MLA 量化 KV 定案（Bailing 模板 + F16 KV 判据）
 - [`docs/FINDINGS_ling30tiny_740_三重乱码_定案_2026-11-07.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/FINDINGS_ling30tiny_740_三重乱码_定案_2026-11-07.md) — ling app 面三重乱码定案与修复落地
 - [`docs/FINDINGS_ling30tiny_830_20261029.md`](https://github.com/liangjianzeng/TongYi-Lite-docs/blob/main/FINDINGS_ling30tiny_830_20261029.md) — ling@830 全 NaN 定位记录（DIAGLOGITS/NODEDUMP 方法论）
