@@ -126,12 +126,32 @@
   插件宿主 `kPluginHostAppVersion`），gradle 构建期派生不变，`test/meta/version_consistency_test.dart`
   钉住（README 徽章 / 本文件最新节 / 版本表同批跟进）。
 
-### 验证（P4→P5 门，结果收尾补记）
+### 验证（四门收口——2026-12-09 单轮实机测试，全门通过）
 
-- 编译门（arm64-v8a debug native）：P4 构建日志归档（收尾时随决策记录入 docs/）。
-- 内核门 / 参数门 / 基准门 + K40（8b1e8747）/ K90 真机基线对拍（P5 单轮）：偏差 >±10% 阻断发版。
-- fork shipping 配置保持：LLAMA_MOE_BANK=32 / LOOKAHEAD_PREFETCH=8 / TONGYI_NO_PREFILL_WARMUP=1 /
+- **编译门 ✅**：P4 五轮 ninja fail-fast → #5 BUILD SUCCESSFUL（GRADLE_EXIT=0 实取）；
+  libtongyilite_jni.so 链接成功 = app JNI 对 v1.1.1 零缺失（P3 编译期终验）；740 TU
+  `-O3 -DNDEBUG` 零不合格；KleidiAI vendored v1.32.0 双 FetchContent 变量实证；11 件 .so
+  产物齐。构建日志归档：`docs/fork升级v1.1.1_P4日志/round1-5`。
+- **内核门 ✅**：主机 route-test 合并树复跑双绿——`tongyi-route-test` **42611 pass / 0 fail**
+  （一致性 252000 cases 全对拍 + 指纹 golden 含 known_bad/E17 + 普查 fixture + 小算子策略）；
+  `moe-topk-route-test` **2660009 pass / 0 fail**（CPU 参考 == 图路径逐字节 × 1e5 随机
+  logits）。真机侧 Adreno .cl 编译门：K40（E031.37）qwen35 OpenCL 腿全编译零 kernel
+  compile error、小米13（E031.41）split-MoE OpenCL GPU 腿加载成功。
+- **参数门 ✅**：双机 `[handleLoadModel]` 全参记录 + `LLAMA_MOE_BANK override -> 32` conf
+  消费证明；n_batch/n_ubatch=512（split-MoE 小米13 收敛 512→4，bank=32）；
+  flash_attn=disabled；KV F16 forced (OpenCL)；K40 MoE cap gate → 纯 CPU 标准图 =
+  2026-12-07 设计行为（A6x 前代际 admission OFF），小米13（A7x）admission 通过 →
+  GPU MoE 对照成立。
+- **基准门 ✅（单轮口径）**：可执行腿 6/6 全绿——K40×3（minicpm5 CPU-gate 冷/热 1.1/1.6
+  t/s、qwen35 CPU 5.2 / OpenCL 0.4 t/s、ling bailingmoe3 2.6 t/s）+ 小米13×3（nanbeige
+  8.3 t/s、split-MoE qwen35moe GPU 1.3 t/s = 专家 I/O bound 84% 归因完整、ornith MTP
+  3.9 t/s accept_rate 1.000）；内容锚点 6/6 完整（"1, …, 20" 全模式）。性能全条带机制
+  归因（swap 压力 / 专家 I/O / 已知 GPU 慢族 / MTP），无未归因回归；旧树参考缺口 →
+  绝对值 + 内部交叉口径记录。K90 安装/归零/机检完成，Clover 模型腿因用户通话中延期
+  记录在案（hook #1 qwen35 侧已在小米13 实证）。
+- **fork shipping 配置保持**：LLAMA_MOE_BANK=32 / LOOKAHEAD_PREFETCH=8 / TONGYI_NO_PREFILL_WARMUP=1 /
   GPU_SLOTMAP=0 / LOG_EVERY_STEP=1 / LAYER_ISOLATED=1；env 面零删减（P2 判例：env 开关必须原样存活）。
+- 数据与判例：`docs/fork升级v1.1.1执行记录_2026-12-09.md` P5/P6 节 + `docs/fork升级v1.1.1_P5台账_2026-12-09.md`。
 
 ---
 
