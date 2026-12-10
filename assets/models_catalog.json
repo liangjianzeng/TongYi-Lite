@@ -1624,6 +1624,38 @@
       "tags": [
         "262K 上下文"
       ]
+    },
+    {
+      "id": "nanbeige4.3-3b-q4_k_m",
+      "familyId": "nanbeige4.3-3b",
+      "familyName": "Nanbeige 4.3 3B",
+      "quantLabel": "Q4_K_M",
+      "quantRank": 0,
+      "name": "Nanbeige 4.3 3B (Q4_K_M)",
+      "type": "text",
+      "mirrors": [
+        {
+          "url": "https://modelscope.cn/models/nanbeige/Nanbeige4.3-3B-GGUF/resolve/master/Nanbeige4.3-3B-Q4_K_M.gguf",
+          "source": "modelscope"
+        },
+        {
+          "url": "https://hf-mirror.com/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf",
+          "source": "hf-mirror"
+        },
+        {
+          "url": "https://huggingface.co/Nanbeige/Nanbeige4.3-3B-GGUF/resolve/main/Nanbeige4.3-3B-Q4_K_M.gguf",
+          "source": "huggingface"
+        }
+      ],
+      "sizeGB": 2.6,
+      "sizeMBDisplay": "2.60 GB",
+      "recommended": true,
+      "minRamMB": 3840,
+      "sha256Hash": "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8",
+      "tags": [
+        "512K 上下文",
+        "官方量化"
+      ]
     }
   ]
 }

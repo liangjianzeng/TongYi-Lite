@@ -9,11 +9,11 @@ void main() {
   test('目录可加载且含新增智能体模型', () async {
     final models = await ModelCatalog.load();
 
-    // 目录随发版增删模型（当前 43 个：28 个存量（含 4d8a4b8a 的 MiniCPM5 三档
+    // 目录随发版增删模型（当前 44 个：28 个存量（含 4d8a4b8a 的 MiniCPM5 三档
     // 热专家 + 2026-12-07 的 Q3_gud LCO de-pack 标准件）+ Ornith 6 档 +
-    // Nanbeige 9 档，含本机预置的 Clover 实验条目）；
+    // Nanbeige 4.2 九档 + Nanbeige 4.3 官方 Q4_K_M 一档，含本机预置的 Clover 实验条目）；
     // 数量变动时同步本断言防误删。
-    expect(models.length, 43);
+    expect(models.length, 44);
 
     // Spark-X2.6-4B（2026-10-30 替换 X2.5）：架构与 X2.5 逐字相同，官方 GGUF
     // general.architecture = spark2_5，本仓 llama.cpp（b12977 ≥ 官方门槛 b10828）
@@ -149,6 +149,22 @@ void main() {
     // Q4_0 档标注 GPU 加速（引擎 OpenCL 路径开箱即用）。
     final nbQ40 = nb.firstWhere((m) => m.quantLabel == 'Q4_0');
     expect(nbQ40.tags, contains('GPU 加速'));
+
+    // Nanbeige 4.3 3B：南北阁官方 GGUF 仓 Q4_K_M 单档（512K 上下文、官方量化）；
+    // sha256 为 2026-12-10 对 ModelScope 官方包自算，字节数 2793675360
+    // 与 HF / ModelScope 镜像 API 实测一致。
+    final nb43 = models.where((m) => m.familyId == 'nanbeige4.3-3b').toList();
+    expect(nb43.length, 1);
+    expect(nb43.first.quantLabel, 'Q4_K_M');
+    expect(nb43.first.quantRank, 0);
+    expect(nb43.first.type, ModelType.text);
+    expect(nb43.first.mtp, isFalse);
+    expect(nb43.first.recommended, isTrue);
+    expect(nb43.first.sha256Hash,
+        '13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8');
+    expect(nb43.first.mirrors.map((x) => x.source).toList(),
+        containsAll(<String>['modelscope', 'hf-mirror', 'huggingface']));
+    expect(nb43.first.tags, containsAll(<String>['512K 上下文', '官方量化']));
 
     // 存量三组同源对归族（每族 2 档，quantRank 0 = 原低比特档）。
     expect(models.where((m) => m.familyId == 'minicpm5-2b').length, 2);
