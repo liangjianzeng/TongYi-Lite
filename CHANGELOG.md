@@ -41,6 +41,12 @@
   该介质配方全停用 → 点名是哪几条；支持该介质的后端全停用 → 说「都被停用了」而不是
   「没有后端支持」（后者会让人去翻能力勾选）。工具 description 里的「可选工作流」与
   输入框的图/乐/视快捷键同样只认启用的 —— 列出来就是怂恿模型去点一条注定报错的路。
+- **Nanbeige 4.3 3B 上架（官方 Q4_K_M，目录 43 → 44 条）**：南北阁 2026-12-09 开源
+  （Artificial Analysis 20B 以下开源第一），Nanbeige 官方 GGUF 仓
+  `nanbeige/Nanbeige4.3-3B-GGUF`，modelscope / hf-mirror / huggingface 三镜像；sha256
+  13e6af49… 自算（字节数 2793675360 与 HF/ModelScope 两镜像 API 实测一致）；
+  2.60 GB / minRam 3840 MB，族内推荐档，tags「512K 上下文」「官方量化」；
+  test 计数断言 43→44 与 nanbeige4.3-3b 新族断言同步，model_catalog_test 全过。
 
 ### Fixed
 
