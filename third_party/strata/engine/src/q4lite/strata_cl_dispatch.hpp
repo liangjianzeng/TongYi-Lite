@@ -465,7 +465,16 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         // a2-attn append 批（2026-12-13，lead 统装 ← a2 host parity 49/49 PASS）：QSA indexer append 族四核（索引 47-50）。
         //   发射名＝shim 提取基名（模板参剥离；native_qsa_indexer.cu.cpp shim :301/:413/:424/:430 实锤 strata_cl_launch("append"/"append_first"/"append_blocks"/"append_tail")）。
         //   append_first/append_blocks 系 template<bool TAB>（TAB=mtab 路），文本子集 mtab=null 走 <false>，单 .cl 运行时判空覆盖双实例。
-        "append", "append_first", "append_blocks", "append_tail"};
+        "append", "append_first", "append_blocks", "append_tail",
+        // a2-attn block_scores 批（2026-12-14，lead 统装 ← attn-critpath 关键路勘察 :421）：QSA 块评分 decode 默认核（索引 51）。
+        //   发射名＝shim 提取核标识符（build/android-opencl/cpu_shim/qsa_select.cu.cpp:3286/:3376 实锤 strata_cl_launch("block_scores_multi_kernel")）。
+        //   scores_multi_on 默认开＋nq≤MQ=8 → decode（q4_attn.cu:1000 active_blocks_cap=-1≤0）走本核；1D 折叠无损（nq 系运行实参、1..8 全正确）。
+        //   block_scores_kernel（prefill/decode-LSA active>0 路）暂缓：nq=1 约束（blockIdx.y 折叠丢 y 维只算 query 0）＋转写件头注「仅 decode 到达」vs 勘察「prefill 亦用」表述有出入＋prefill nq 实测面未定，澄清前勿注册。
+        "block_scores_multi_kernel",
+        // 2026-12-14 attn_chunk 批（agent-56 转写 ← lead 施工令）：QSA 注意力体 decode 默认核（索引 52，0/72 主因修复）。
+        //   发射名＝shim remap（cu_to_cpu_shim.py :333-336 STRATA_ATTN_CHUNK_SEL(M=0)→k_attn_chunk_scalar；M=1/2/3 留宏名→no_reg→replay 正确 fallback）。
+        //   发射点 qsa_decode_attn.cu:1208（kv_mode=0 fp16 默认路）；shim 1D 折叠 gx=n_chunks、kvh/z 核内恢复（.cl 取 n_head/n_q 运参还原）。
+        "k_attn_chunk_scalar"};
     static const char* kFiles[] = {
         "q4_fwht128_scalar.cl", "q4_quant_q8_scalar.cl", "q4_swiglu_mul_scalar.cl",
         "q4_sum_z_scalar.cl", "q4_halo_finite97_scalar.cl", "q4_halo_ple_seed_dequant_scalar.cl",
@@ -488,7 +497,11 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         "q4_gemv_f32_scalar.cl", "q4_gemv_pair_scalar.cl", "q4_k_route_scalar.cl", "q4_block_topk_reg_scalar.cl",
         // a2-attn append 批：索引 47-50 同指 q4_qsa_indexer_append_scalar.cl（同文件四 .cl 核函数，序对齐 kNames/kKernels）。
         "q4_qsa_indexer_append_scalar.cl", "q4_qsa_indexer_append_scalar.cl",
-        "q4_qsa_indexer_append_scalar.cl", "q4_qsa_indexer_append_scalar.cl"};
+        "q4_qsa_indexer_append_scalar.cl", "q4_qsa_indexer_append_scalar.cl",
+        // a2-attn block_scores 批：索引 51 → q4_block_scores_scalar.cl（与 block_scores_kernel 同文件，本批只注册 multi 核）。
+        "q4_block_scores_scalar.cl",
+        // 2026-12-14 attn_chunk 批：索引 52 → q4_attn_chunk_scalar.cl（agent-56 转写，k_attn_chunk_scalar 单核）。
+        "q4_attn_chunk_scalar.cl"};
     static const char* kKernels[] = {
         "k_fwht128_scalar", "k_quant_q8_scalar", "k_swiglu_mul_scalar",
         "k_sum_z_scalar", "k_halo_finite97_scalar", "k_halo_ple_seed_dequant_scalar",
@@ -510,9 +523,13 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         "k_set_keep_scalar", "k_steps_scalar", "k_gate_scalar", "k_embed_s8k_scalar",
         "k_gemv_f32_scalar", "k_gemv_pair_scalar", "k_route_scalar", "k_block_topk_reg_scalar",
         // a2-attn append 批：索引 47-50 的 .cl 核函数名（序对齐 kNames/kFiles）。
-        "k_append_scalar", "k_append_first_scalar", "k_append_blocks_scalar", "k_append_tail_scalar"};
+        "k_append_scalar", "k_append_first_scalar", "k_append_blocks_scalar", "k_append_tail_scalar",
+        // a2-attn block_scores 批：索引 51 的 .cl 核函数名（序对齐 kNames/kFiles）。
+        "k_block_scores_multi_scalar",
+        // 2026-12-14 attn_chunk 批：索引 52 的 .cl 核函数名（序对齐 kNames/kFiles）。
+        "k_attn_chunk_scalar"};
     ClRuntime& rt = g_clrt();
-    for (int i = 0; i < 51; ++i) {   // 注册表容量（gap2b 合表 23 + 2 = 25 + moe_merge = 26 + agent-51 次级缺陷③ 3 = 29 + agent-51 后续件2 moe_merge_inject 2 = 31 + gdn-cl 批 GDN decode 融合 2 = 33 + a1-hc 批 HC 五核＋route_topk 6 = 39 + a3-route-gemv 批 路由/GEMV 族 8 = 47 + a2-attn append 批 QSA indexer append 族 4 = 51；数组增长时同步改此上限）
+    for (int i = 0; i < 53; ++i) {   // 注册表容量（gap2b 合表 23 + 2 = 25 + moe_merge = 26 + agent-51 次级缺陷③ 3 = 29 + agent-51 后续件2 moe_merge_inject 2 = 31 + gdn-cl 批 GDN decode 融合 2 = 33 + a1-hc 批 HC 五核＋route_topk 6 = 39 + a3-route-gemv 批 路由/GEMV 族 8 = 47 + a2-attn append 批 QSA indexer append 族 4 = 51 + a2-attn block_scores 批 QSA 块评分 decode 默认核 1 = 52 + attn_chunk 批 QSA 注意力体 decode 默认核 1 = 53；数组增长时同步改此上限）
         ClKernelReg r;
         r.cl_file = dir + "/" + kFiles[i];
         r.cl_kernel = kKernels[i];
@@ -609,6 +626,19 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         //   rt（RopeTab 结构体）经 cl_set_arg else 支 sizeof(T) 按值传、mtab=nullptr→NULL cl_mem，均非 hit 障碍；
         //   rope cos/sin 裸指针解引用＝Adreno UMA 零拷贝真机面（a2 §4.4，host ICD 拷贝语义不可测）。
         //   裸 append 的 pos_dev=relative_pos_device 需 steps 系注册（sc.steps 见 q4_attn.cu clreg_sc；d.steps/d.posc 待设备剖面定向）。
+        // a2-attn block_scores 批（51）：实参序（与 launch 序同构，shim 广播面实锤 qsa_select.cu.cpp:3286/:3376）：
+        //   pooled=0/dead=1/q_idx=2/steps=3/nq=4(int)/max_blocks=5(int64)/out=6/early_exit=7(char) → 输出 out=6（写 out[qi*max_blocks+b] 全量覆盖）。
+        //   r.bx=0（用 launch 几何 gx=256·bx=256 → global 65536；.cl 纯 get_global_id(0)/get_global_size(0) 面合，1D 折叠无损 nq 1..8）。
+        if (i == 51) r.rb_mask = 1u << 6;                              // block_scores_multi：out=6 输出（pooled/dead/q_idx/steps 只读灌；nq/max_blocks/early_exit 标量）
+        // 2026-12-14 attn_chunk 批（52）：实参序（.cl 17 参展平序，q4_attn_chunk_scalar.cl 头注＋shim 参 remap cu_to_cpu_shim.py :368-371）：
+        //   q=0/k_pool=1/v_pool=2/page_table=3/ids=4/steps=5/n_kv_heads=6(int)/page_size=7(int)/scale=8(float)/part_acc=9/part_m=10/part_l=11/
+        //   n_chunks=12(int)/cap=13(int)/scratch_stride=14(long)/n_head=15(int)/n_q=16(long) → 输出 part_acc=9/part_m=10/part_l=11（核写 partials 全量覆盖）。
+        //   q/k_pool/v_pool/page_table/ids/steps 只读灌（上游写、写同步灌 H2D）；n_kv_heads/page_size/scale/n_chunks/cap/scratch_stride/n_head/n_q 标量。
+        //   r.bx=0（用 launch block 256；shim 1D 折叠 gx=n_chunks、.cl 核内恢复 kvh/z＋取 n_head/n_q，agent-56 oracle 10/10 已验）。
+        //   缓冲注册前提（lead 施工面）：part_m/part_l＝scratch arena 偏移子指针（qsa_decode_attn.cu:1130-1132），find_mem exact
+        //   查表基址不命中偏移 → 子指针须各自 cl_reg_host_buf；k_pool/v_pool/page_table/ids/steps/q 同（分配面注册仿 gdn 先例 q4_gdn.cu:585）。
+        //   注册未落 → cl_set_arg miss → 整发射 arg_fail 落 replay（零退化、零增益）。
+        if (i == 52) r.rb_mask = (1u << 9) | (1u << 10) | (1u << 11);   // attn_chunk：part_acc=9/part_m=10/part_l=11 输出
         rt.regs[kNames[i]] = r;
     }
 }
