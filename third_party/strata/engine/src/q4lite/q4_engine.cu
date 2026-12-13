@@ -139,12 +139,14 @@ static void strata_rebuild_pair_tab(GpuModel& m, uint32_t* tab, const int* ridx,
         w[2] = static_cast<uint32_t>(off >> 32);                     // off_hi
         w[3] = static_cast<uint32_t>(d.gu_code & 0xFF) | ((static_cast<uint32_t>(d.dn_code & 0xFF)) << 8);
         // D1 guard: out-of-domain code → silent zero in the .cl triad; say so once per layer (see table note above).
+#if defined(STRATA_BACKEND_OPENCL) || defined(Q4LITE_NO_GPU)
         if (::strata::q4lite::clrt::g_clrt().debug && (il < 64 ? !g_moe_code_warned[il] : true) &&
             ((d.gu_code != 1 && d.gu_code != 3 && d.gu_code != 4 && d.gu_code != 7) ||
              (d.dn_code != 1 && d.dn_code != 3 && d.dn_code != 4 && d.dn_code != 7))) {
             fprintf(stderr, "CLDBG moe_code oob gu=%d dn=%d il=%d\n", d.gu_code, d.dn_code, il);
             if (il < 64) g_moe_code_warned[il] = true;
         }
+#endif
         w[4] = static_cast<uint32_t>(d.dn_off);
         w[5] = w[6] = w[7] = 0u;
     }
@@ -1367,15 +1369,52 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         for (int i = 0; i < N && !any; ++i) any = embd_in[i] != nullptr;
         if (!any) embd_in = nullptr;
     }
+    // ---- xr-extreme directed probe (agent-51 ④-② isolation, staged; env-gated STRATA_Q4LITE_DUMP_XR) ----
+    // Captures a device buffer, flags extreme rows (max|val| > 1e6), correlates them with the token ids, and logs the
+    // stage + path flags to /data/local/tmp/xr_probe.log. One-shot per stage_id; a getenv miss returns immediately, so
+    // normal runs are untouched. Consumed by f_embed (I.x/I.h) and f_hc_read (I.h/I.hn/I.t/I.u/I.x).
+    auto xr_probe = [&](int stage_id, const char* stage, const char* path_info, const float* dev, int rows, int cols, cudaStream_t st) {
+        static bool done[16] = {};
+        if (std::getenv("STRATA_Q4LITE_DUMP_XR") == nullptr || done[stage_id]) return;
+        done[stage_id] = true;
+        cudaStreamSynchronize(st);
+        std::vector<float> h(static_cast<size_t>(rows) * cols);
+        cudaMemcpy(h.data(), dev, static_cast<size_t>(rows) * cols * sizeof(float), cudaMemcpyDeviceToHost);
+        double gmax = 0;
+        std::vector<int> ex_rows;
+        std::vector<double> ex_vals;
+        for (int r = 0; r < rows; ++r) {
+            const float* row = h.data() + static_cast<size_t>(r) * cols;
+            double mx = 0;
+            for (int k = 0; k < cols; ++k) { double v = row[k]; if (v < 0) v = -v; if (v > mx) mx = v; }
+            if (mx > gmax) gmax = mx;
+            if (mx > 1e6) { ex_rows.push_back(r); ex_vals.push_back(mx); }
+        }
+        FILE* pf = fopen("/data/local/tmp/xr_probe.log", "a");
+        if (!pf) pf = stderr;
+#if defined(STRATA_BACKEND_OPENCL) || defined(Q4LITE_NO_GPU)
+        fprintf(pf, "XRPROBE stage=%s il=%d N=%d rows=%d cols=%d path=%s bw=%d hcpf=%d nofuse=%d win=%d halo=%d gmax=%.6g extreme_rows=%zu\n",
+                stage, g_probe_il, N, rows, cols, path_info,
+                (int)bw::enabled(opt.device), (int)bw::hc_prefill_on(opt.device),
+                (int)(std::getenv("STRATA_Q4_NOFUSE") != nullptr), (int)(I.win_mode ? 1 : 0), (int)I.halo, gmax, ex_rows.size());
+#endif
+        for (size_t i = 0; i < ex_rows.size(); ++i) {
+            int tid = (ids != nullptr && ex_rows[i] < N) ? ids[ex_rows[i]] : -1;
+            fprintf(pf, "  XRPROBE %s extreme row=%d token_id=%d max_abs=%.6g\n", stage, ex_rows[i], tid, ex_vals[i]);
+        }
+        fflush(pf); if (pf != stderr) fclose(pf);
+    };
     // ---- the pieces of a forward pass: every one is plain kernel launches (no host work, no sync), so a run of them can be captured into a CUDA graph
     auto f_embed = [&](cudaStream_t st) {
         if (bw::enabled(opt.device) && !embd_in && !opt.capture && m_->embed.p && (D & 255) == 0) {
             gpu::embed_fwht_hc_s8k(m_->embed.p, D, I.d_ids, N, c.hc, I.h, st);
+            xr_probe(1, "embed.h", "embed_fused_fwht_hc_s8k", I.h, N, HD, st);   // agent-51 ②: fused embed+fwht+hc -> hc state I.h
             return;
         }
         if (m_->embed.p) L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
         else if (ids == nullptr && I.d_h_embed) L::embed_s8k(I.d_h_embed, D, I.d_ids, N, I.x, st);
         else L::embed_s8k(I.d_embrows, D, I.d_iota, N, I.x, st);
+        xr_probe(0, "embed.x", "embed_s8k", I.x, N, D, st);   // agent-51 ②: non-fused embed output I.x (pre-fwht)
         // EMBEDPREPROBE: scan I.x + d_embrows right after embed_s8k, BEFORE fwht128 — discriminates "embed_s8k outputs zero" vs "fwht128 readback overwrites I.x".
         if (getenv("STRATA_Q4LITE_DUMP_EMBED")) {
             static bool embpre_dumped = false;
@@ -1406,6 +1445,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
         gpu::hc_repeat(I.xr, N, c.hc, D, I.h, st);
+        xr_probe(7, "embed.h", "hc_repeat", I.h, N, HD, st);   // agent-51 ②: non-fused hc state I.h (fwht->repeat)
         // EMBEDXPROBE (agent-47 §4.1 second decisive experiment): localize where the zero starts (gather/embed_s8k/fwht128).
         if (getenv("STRATA_Q4LITE_DUMP_EMBED")) {
             static bool embx_dumped = false;
@@ -1432,6 +1472,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool use_win_tc = I.win_mode && N >= bw::win_tc_min_n(opt.device) && N <= 16 && bw::win_tc_on(opt.device) && c.hc == 4 && D == 2048 && c.hc_rank == 256;
         static const bool halo_hc_pf = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
+        const char* hc_path = "FUSED";   // agent-51 ①: which hc_read branch runs (overwritten by the non-fused sub-branches below)
         if (!no_fuse && N >= 1 && N <= 16 && gpu::rdna23_hc_on(opt.device) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) &&
             (N == 1 || !gpu::rdna23_exact_enabled())) {   // EXACT: N = 2..16 run the switch-off path's unfused chain (hc_norm, fwht128, gemv_dense, hc_down_act, hc_mix): this fused read's arithmetic differs there (mixed input x, RX 7900 XT, N = 3); N = 1 is the switch-off path's own kernel family
@@ -1464,6 +1505,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
                 has_data(hw.down) && hw.down.code == 8 && has_data(hw.up) && hw.up.code == 8 && (!has_data(hw.inject) || hw.inject.code == 8)) {
+                hc_path = "G1_fast_prefill";   // agent-51 ①: non-fused fast-prefill branch
                 gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);
                 if (gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, I.rot, N, I.t, c.hc_rank, opt.device, st)) {
                     gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, nullptr, I.trot, st);
@@ -1474,6 +1516,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #endif
             if (!fast_hc_done) {
                 if (!no_fuse && (N >= 16 || use_win_tc) && (bw::hc_prefill_on(opt.device) || use_win_tc) && D == 2048 && c.hc_rank == 256) {
+                    hc_path = "G2_prefill_unfused";   // agent-51 ①: non-fused prefill chain (hc_norm_rot_prefill -> gemv -> hc_mix)
                     gpu::hc_norm_rot_prefill(I.h, hw.norm, c.hc, D, c.eps, N, I.hn, I.rot, st);
                     bool rot_q = false;
 #if !defined(STRATA_USE_HIP)
@@ -1493,6 +1536,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
                     if (!rot_q && has_data(hw.inject)) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 } else {
+                    hc_path = "G3_unfused";   // agent-51 ①: non-fused fallback chain
                     gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
                     L::fwht128(I.hn, I.rot, N, HD, st);
                     gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
@@ -1504,13 +1548,23 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
             }
         }
+        // agent-51 ②: capture the hc_read intermediates for the extreme-id isolation (attn read want_xr = the GDN xr source)
+        if (want_xr) {
+            xr_probe(2, "hc_read.h", hc_path, I.h, N, HD, st);
+            xr_probe(3, "hc_read.hn", hc_path, I.hn, N, HD, st);
+            xr_probe(4, "hc_read.t", hc_path, I.t, N, c.hc_rank, st);
+            xr_probe(5, "hc_read.u", hc_path, I.u, N, HD, st);
+            xr_probe(6, "hc_read.x", hc_path, I.x, N, D, st);
+        }
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
 #if defined(STRATA_BACKEND_OPENCL) || defined(Q4LITE_NO_GPU)
         strata_nan_scan(I.x, static_cast<size_t>(N) * D, g_probe_il, N, "x_hc");   // hc_read output: 1st per layer = attn read, 2nd = mlp read (the one f_moe fwhts into xr)
 #endif
     };
     auto f_inject = [&](cudaStream_t st) {
+#if defined(STRATA_BACKEND_OPENCL) || defined(Q4LITE_NO_GPU)
         strata_nan_scan(I.y, static_cast<size_t>(N) * D, g_probe_il, N, "y_sub");   // sublayer 输出（attn/gdn window 产物）：inject 前最后一站，定位 sublayer NaN 源
+#endif
         gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st);
 #if defined(STRATA_BACKEND_OPENCL) || defined(Q4LITE_NO_GPU)
         strata_nan_scan(I.h, static_cast<size_t>(N) * HD, g_probe_il, N, "h_inj");   // residual stream after inject: 1st per layer = attn inject, 2nd = mlp inject

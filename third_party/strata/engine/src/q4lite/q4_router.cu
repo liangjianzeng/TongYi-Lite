@@ -122,11 +122,11 @@ __global__ void __launch_bounds__(256) k_router(const float* __restrict__ gate, 
 }
 
 // rows_each rows of A then rows_each rows of B (both [rows_each, D] fp32) against the same x; out_a / out_b [rows_each].  grid (2 * rows_each + 7) / 8, 256 threads.
-__global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast) {
+__global__ void __launch_bounds__(256) k_gemv_pair(const float* __restrict__ A, const float* __restrict__ B, int rows_each, int D, const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b, bool fast, int N) {   // 案 B（2026-12-13 a3 前置）：ABI 尾 int N（shim 1D 折叠丢 grid.y → .cl 串行环用 N 守卫 tok>=N；CUDA 体用 blockIdx.x、N 不消，镜像 moe_merge_kernel/k_router 先例）
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + warp;
+    const int r = blockIdx.y * 8 + warp;   // 案 B（2026-12-13 a3 前置）：grid 交换，行块=grid.y（原 blockIdx.x）
     if (r >= 2 * rows_each) return;
-    const int tok = blockIdx.y;
+    const int tok = blockIdx.x;            // 案 B：tok=grid.x=N（原 blockIdx.y）；shim cl_gx 只广播 grid.x，N 入参供 .cl 行维
     const bool isb = r >= rows_each;
     const int row = isb ? r - rows_each : r;
     const float v = row_dot_f32((isb ? B : A) + static_cast<size_t>(row) * D, x + static_cast<size_t>(tok) * D, D, lane, fast);
@@ -342,7 +342,7 @@ void gemv_bf16_pair(const uint16_t* A, const uint16_t* B, int rows_each, int D, 
 
 void gemv_f32_pair(const float* A, const float* B, int rows_each, int D, const float* x, int N, float* out_a, float* out_b, cudaStream_t s) {
     static const bool fast = [] { const char* e = std::getenv("STRATA_Q4_D_ROUTER"); return !(e && e[0] == '0'); }();
-    k_gemv_pair<<<dim3((2 * rows_each + 7) / 8, N), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b, fast);
+    k_gemv_pair<<<dim3(N, (2 * rows_each + 7) / 8), 256, 0, s>>>(A, B, rows_each, D, x, out_a, out_b, fast, N);   // 案 B（2026-12-13 a3 前置）：grid 交换（tok=grid.x=N）＋N 入参（镜像 k_router :317；shim cl_gx 只广播 grid.x，grid.y 折叠丢失）
 }
 
 }  // namespace strata::q4lite::gpu

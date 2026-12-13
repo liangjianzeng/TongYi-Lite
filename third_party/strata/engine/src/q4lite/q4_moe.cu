@@ -22,6 +22,10 @@
 #include <type_traits>
 
 #include "ling32_dev.cuh"
+// 注：grouped_alloc k_route 六缓冲回填用 cl_reg_host_buf，由 force-include 伞头 strata_cl_force.hpp（CMake -include →
+//   strata_cl_dispatch.hpp，STRATA_BACKEND_OPENCL 守卫内）供给，此处无需显式 include。切勿加
+//   #include "strata_cl_dispatch.hpp"：cu_to_cpu_shim.py 会把显式 include 改写为 *_cpu_shim.hpp，与 force-include
+//   原始头成异文件冲突（#pragma once 不跨文件去重）→ ClKernelReg 重定义（a3 构建教训 2026-12-13）。
 
 // MoE triad arena bases (scout-pairtab §5): defined at TOP LEVEL, deliberately NOT inside the gpu namespace below.
 // A nested `namespace strata::q4lite::clrt { }` inside `namespace strata::q4lite::gpu { }` makes the compiler resolve
@@ -1463,6 +1467,22 @@ bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp) {
     ok = ok && cudaMalloc(&w.exp_start, sizeof(int) * n_exp) == cudaSuccess;
     ok = ok && cudaMalloc(&w.exp_cnt, sizeof(int) * n_exp) == cudaSuccess;
     ok = ok && cudaMalloc(&w.ntiles, sizeof(int)) == cudaSuccess;
+#ifdef STRATA_BACKEND_OPENCL
+    // a3 前置（2026-12-13）：k_route 输出六缓冲（perm/tile_e/tile_j/exp_start/exp_cnt/ntiles）——
+    //   裸 cudaMalloc 不走 dalloc 自动注册 → 回填 cl_reg_host_buf（否则 set_arg 落空全 replay；
+    //   k_route 用 atomicAdd、replay 腿坏 ＝ perm/tile 垃圾 → MoE 路由错）。时序：调用点 q4_engine.cu:894／
+    //   q4_mtp.cu:1067 均在 ClRuntime.init 后 → rt.ready=true 注册生效。注册面＝加速面，失败不阻断。
+    //   镜像 q4_engine.cu:887-892（rctr）／q4_attn.cu:669（clreg_sc）先例。
+    if (ok) {
+        auto clreg_g = [](void* ptr, size_t b) { if (ptr && b) ::strata::q4lite::clrt::cl_reg_host_buf(ptr, b); };
+        clreg_g(w.perm,      sizeof(int) * max_pairs);
+        clreg_g(w.tile_e,    sizeof(int) * w.max_tiles);
+        clreg_g(w.tile_j,    sizeof(int) * w.max_tiles);
+        clreg_g(w.exp_start, sizeof(int) * n_exp);
+        clreg_g(w.exp_cnt,   sizeof(int) * n_exp);
+        clreg_g(w.ntiles,    sizeof(int));
+    }
+#endif
     if (!ok) grouped_free(w);
     return ok;
 }

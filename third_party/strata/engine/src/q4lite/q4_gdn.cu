@@ -589,6 +589,12 @@ bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o)
     clreg(o.oc,   al16((size_t) max_n * s.val_dim() * 4));
     if (o.S_tmp) clreg(o.S_tmp, al16((size_t) s.hv * s.S * s.S * sizeof(float)));
     clreg(o.keep, 16);   // int32_t[4]（gdn_scratch_bytes 末段 +16）
+    // gdn-cl B 批（2026-12-13，lead 核毕落地）：step_norm fused 的 k/v 实参＝o.h arena 偏移子指针
+    //   （decode q4_gdn.cu:707 k=sc.h+hk*S / v=sc.h+2*hk*S），find_mem exact 查表 → 基址 o.h 注册不命中
+    //   偏移 → k/v set_arg_miss → 整发射 arg_fail 落 replay。补子指针注册方达 hit（尺寸＝各区间 float×4；
+    //   GdnShape q4_gdn.hpp:37-41 conv_dim=2*S*hk+S*hv、布局 [q hk*S | k hk*S | v hv*S]）。
+    clreg(o.h + (size_t) s.hk * s.S, (size_t) s.hk * s.S * 4);                          // k 子区 [hk*S]
+    clreg(o.h + (size_t) 2 * s.hk * s.S, (size_t) (s.conv_dim() - 2 * s.hk * s.S) * 4); // v 子区 [hv*S]
 #endif
     return true;
 }
@@ -777,6 +783,15 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     if (st.S_bf16) {
         halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
     }
+#ifdef STRATA_BACKEND_OPENCL
+    // gdn-cl B 批 RMW 补丁（2026-12-13，lead 裁决落地）：prefill 尾 multi（t0>0）hbuf/gate/beta/z arena
+    //   子指针 arg_fail → replay 写 host st.S、cl_mem 滞后；decode fused step_norm rb_mask state 位跳 H2D
+    //   → 首发射读旧态。显式灌 host→cl_mem 复原「launch 前 cl_mem == host」不变量（照 gdn_state_reset
+    //   :637/:640 先例）。此处在 gdn_run 尾＝仅 N>1 prefill 路（N==1 decode 已 :708 提前 return）。
+    ::strata::q4lite::clrt::cl_flush_host_buf(st.S_bf16 ? static_cast<void*>(st.S_bf16) : static_cast<void*>(st.S),
+                                              st.S_bf16 ? (size_t) s.hv * s.S * s.S * sizeof(uint16_t)
+                                                        : (size_t) s.hv * s.S * s.S * sizeof(float));
+#endif
     return launch_ok(err, "gdn_run(tail)");
 }
 

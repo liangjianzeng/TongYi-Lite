@@ -59,7 +59,7 @@ __global__ void hc_down_act_kernel(float* __restrict__ t, int total, float inv_h
     if (i < total) t[i] = siluf_(t[i] * inv_hc);
 }
 
-__global__ void hc_mix_kernel(const float* __restrict__ u, const float* __restrict__ hn, int hc, int D, float* __restrict__ x) {
+__global__ void hc_mix_kernel(const float* __restrict__ u, const float* __restrict__ hn, int hc, int D, float* __restrict__ x, int N) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     float s = 0.0f;
@@ -70,7 +70,7 @@ __global__ void hc_mix_kernel(const float* __restrict__ u, const float* __restri
     x[static_cast<size_t>(t) * D + d] = s / static_cast<float>(hc);
 }
 
-__global__ void hc_inject_kernel(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ raw, int hc, int D) {
+__global__ void hc_inject_kernel(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ raw, int hc, int D, int N) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     const float yv = y[static_cast<size_t>(t) * D + d];
@@ -80,7 +80,7 @@ __global__ void hc_inject_kernel(float* __restrict__ h, const float* __restrict_
     }
 }
 
-__global__ void hc_repeat_kernel(const float* __restrict__ x, int hc, int D, float* __restrict__ h) {
+__global__ void hc_repeat_kernel(const float* __restrict__ x, int hc, int D, float* __restrict__ h, int N) {
     const int t = blockIdx.y, d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     const float v = x[static_cast<size_t>(t) * D + d];
@@ -258,9 +258,9 @@ void hc_down_act(float* t, int N, int rank, int hc, cudaStream_t s) {
     const int total = N * rank;
     hc_down_act_kernel<<<(total + 255) / 256, 256, 0, s>>>(t, total, 1.0f / static_cast<float>(hc));
 }
-void hc_mix(const float* u, const float* hn, int N, int hc, int D, float* x, cudaStream_t s) { hc_mix_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x); }
-void hc_inject(float* h, const float* y, const float* raw, int N, int hc, int D, cudaStream_t s) { hc_inject_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D); }
-void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s) { hc_repeat_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(x, hc, D, h); }
+void hc_mix(const float* u, const float* hn, int N, int hc, int D, float* x, cudaStream_t s) { hc_mix_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(u, hn, hc, D, x, N); }
+void hc_inject(float* h, const float* y, const float* raw, int N, int hc, int D, cudaStream_t s) { hc_inject_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(h, y, raw, hc, D, N); }
+void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s) { hc_repeat_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(x, hc, D, h, N); }
 void embed_fwht_hc_s8k(const uint8_t* embed_s8k, int D, const int* d_ids, int N, int hc, float* h_out, cudaStream_t s) {
     if (N <= 0 || (D & 255) != 0) return;
     k_bw_embed_fwht_hc_s8k<<<dim3(static_cast<unsigned>(N), static_cast<unsigned>(D >> 8)), 64, 0, s>>>(embed_s8k, D, d_ids, N, hc, h_out);

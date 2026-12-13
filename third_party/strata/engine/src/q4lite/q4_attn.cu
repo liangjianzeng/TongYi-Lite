@@ -508,6 +508,18 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
     o.ix_pooled = (float*) p; p += al16((pg + 1) * s.ixd * 4);
     o.ix_block_pos = (int32_t*) p; p += 16;
+#ifdef STRATA_BACKEND_OPENCL
+    // a2-attn append 批（2026-12-13，lead 统装）：ix_* arena 子指针 clreg——append 族四核
+    //   (append/append_first/append_blocks/append_tail) 经 ib{ix_tail,ix_dead,ix_pooled,ix_block_pos} 消费。
+    //   find_mem exact 匹配（注册 arena 基址不命中偏移子指针，clreg_gam 注记 q4_mixers_fn.cu:304 实锤）→ 逐子指针注册。
+    //   单点注册＝覆盖 attn_state_assign_ext 全部调用点。尺寸＝carve 公式（al16 ≥ 公式值，注册公式值即覆盖）。
+    //   rb_mask=0 全同步面：ix_* 系 RMW 持久缓冲，Adreno UMA 零拷贝无损（a2 报告建议默认批）。失败不阻断（miss→replay，零退化）。
+    auto clreg_ix = [](void* ptr, size_t b) { if (ptr && b) ::strata::q4lite::clrt::cl_reg_host_buf(ptr, b); };
+    clreg_ix(o.ix_tail,      (size_t) kTail * s.ixd * 4);
+    clreg_ix(o.ix_dead,      (size_t) s.ixd * 4);
+    clreg_ix(o.ix_pooled,    (pg + 1) * s.ixd * 4);
+    clreg_ix(o.ix_block_pos, 16);
+#endif
     if (halo_two_pass_on()) {
         const size_t n_sb = (pg + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
         o.ix_i8 = p; p += al16((pg + 1) * sizeof(halo_qsa::HaloIxBlockI8));
@@ -553,6 +565,16 @@ bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8
     o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
     o.ix_block_pos = (int32_t*) p; p += 16;
+#ifdef STRATA_BACKEND_OPENCL
+    // a2-attn append 批：elastic 变体 ix_* clreg（尽力——Adreno q4lite 大概率走 assign_ext，elastic=Blackwell B4/STRATA_Q4_ELASTIC_IX）。
+    //   ix_pooled=pools[n_pools-1] 系 KvElastic VMM 池指针（非 arena_ 子指针），尺寸按 a2 表取 (pg+1)*ixd*4；
+    //   若 VMM 面注册不命中，该路在 Adreno 本不活（无退化）。arena 子指针逐子指针注册（find_mem exact）。
+    auto clreg_ix = [](void* ptr, size_t b) { if (ptr && b) ::strata::q4lite::clrt::cl_reg_host_buf(ptr, b); };
+    clreg_ix(o.ix_tail,      (size_t) kTail * s.ixd * 4);
+    clreg_ix(o.ix_dead,      (size_t) s.ixd * 4);
+    clreg_ix(o.ix_pooled,    (pg + 1) * s.ixd * 4);
+    clreg_ix(o.ix_block_pos, 16);
+#endif
     o.ix_i8 = nullptr;
     o.ix_env = nullptr;
     if (K::qsa_ward_lsa_enabled()) {
@@ -664,14 +686,17 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     //   转写核）←q/k（out）/qi（in+out）/pos。单点注册 = attn_scratch_assign 全部调用点覆盖
     //   （q4_mixers_fn.cu 主 scratch + worker scratch、q4_mtp.cu MTP scratch）。尺寸 = 上方 carve 公式
     //   （al16 ≥ 公式值，注册公式值即可覆盖，q4_engine.cu clreg_su 同 precedent）。失败不阻断（miss →
-    //   replay，零退化）。未注册面注记：o.attn/o.sel_*/o.attn_scratch/o.steps/o.v_rot/o.tp_buf 无已注册
-    //   核消费（attention/topk/steps 核未转写）→ 不注册（防过度注册驱动调用税）。
+    //   replay，零退化）。未注册面注记：o.attn/o.sel_*/o.attn_scratch/o.v_rot/o.tp_buf 无已注册
+    //   核消费（attention 核未转写）→ 不注册（防过度注册驱动调用税）。o.steps 已另注册（a2-attn append 批，见下 clreg_sc）。
     auto clreg_sc = [](void* ptr, size_t b) { if (ptr && b) ::strata::q4lite::clrt::cl_reg_host_buf(ptr, b); };
     clreg_sc(o.q,   static_cast<size_t>(max_n) * s.q_width() * 4);
     clreg_sc(o.k,   static_cast<size_t>(max_n) * s.kv_width() * 4);
     clreg_sc(o.qi,  static_cast<size_t>(max_n) * s.ixh * s.ixd * 4);
     clreg_sc(o.raw, static_cast<size_t>(max_n) * s.ixd * 4);
     clreg_sc(o.pos, static_cast<size_t>(max_n) * s.nh * 4);
+    // a2-attn append 批（2026-12-13）：o.steps=AttnScratch.steps——steps_kernel（a3 索引 40）写＋append 族读
+    //   pos_dev（relative_pos_device）。尺寸＝carve 公式（:653 al16(max_n*kStepCount*4)，al16 ≥ 公式值，注册公式值即覆盖）。
+    clreg_sc(o.steps, static_cast<size_t>(max_n) * K::kStepCount * 4);
 #endif
     return true;
 }
@@ -905,10 +930,13 @@ bool attn_decode_dev_assign(void* base, AttnDecodeDev& o) {
     //   idx13 positions 实参缓冲——take() 雕刻（q4_mixers_fn.cu:212 主 dec_ + :221 worker wd_[k]）
     //   绕 dalloc → 未注册 → RUN G err20 实锤 12× arg_fail（4 decode 调用 × 3 发共用同一 ptr）。
     //   单点注册覆盖两调用点（64B = 16×int32，attn_decode_dev_bytes=128 块之前半）。
-    //   d.steps（base+64）不注册：无注册核消费面（kv_append_step/indexer_append/ward 皆 no_reg）。
+    //   d.steps（base+64）已注册（a2-attn append 批）：裸 append 的 pos_dev=relative_pos_device 疑即此面（indexer_append
+    //   族已注册，原「kv_append_step/indexer_append/ward 皆 no_reg」注记过时——其中 indexer_append 已注册）；64B（块后半）。
+    //   d.posc（win 路）暂不注册：裸 append 7 miss 是否走 win 未证实，待设备剖面定向。
     //   rb_mask 不动：positions=13 = 只读输入参 → 写同步面灌 host 新值（写者 = decode_pos_kernel
     //   replay → host 恒新）；norm_rope rb_mask=1<<3（out）已就位。
     ::strata::q4lite::clrt::cl_reg_host_buf(o.pos, 64);
+    ::strata::q4lite::clrt::cl_reg_host_buf(o.steps, 64);
 #endif
     return true;
 }

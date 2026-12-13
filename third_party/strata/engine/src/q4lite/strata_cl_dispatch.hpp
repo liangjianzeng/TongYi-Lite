@@ -447,7 +447,25 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         //   发射名 = shim 提取的核标识符；标量 .cl 转写见 q4_moe_merge_inject{,_n}_scalar.cl 头注。
         //   moe_merge_inject_n_kernel 本批给 CUDA 核尾加 int N（shim 1D 广播丢 grid.y → token 维来源，
         //   q4_glue.cu 2 行）；moe_merge_inject_kernel N=1 固定、无 ABI 改动。
-        "moe_merge_inject_kernel", "moe_merge_inject_n_kernel"};
+        "moe_merge_inject_kernel", "moe_merge_inject_n_kernel",
+        // gdn-cl 批（2026-12-13，lead 派单 B 最小验证）：GDN decode 融合两核（fused_gdn.cu；未注册 →
+        //   no_reg ×2070 全 replay + warp/shfl 核 replay 坏 = 垃圾输出直接因）。发射名 = shim 剥模板/
+        //   提取的核标识符（build/android-opencl/cpu_shim/fused_gdn.cu.cpp 实锤，全 shim 树唯一发射源）：
+        //   31 gdn_step_norm_kernel（template <bool SILU> 两实例共用一名；q4lite decode 只发射
+        //      sigmoid 实例 fused_gdn_step_norm=q4_gdn.cu:707，.cl 只镜像 SILU=false 支，回报在案）
+        //   32 gdn_conv_l2_kernel（fused_gdn_conv_l2 的 decode N==1 专用核，t=0 隐含、hist 原位 RMW）
+        "gdn_step_norm_kernel", "gdn_conv_l2_kernel",
+        // a1-hc 批（2026-12-13，lead 统装 ← a1-hc host parity 72/72 PASS）：HC 族五核＋route_topk（索引 33-38）。
+        //   发射名＝shim 提取核标识符（q4_glue.cu 签名 :62/73/83、发射 :261-263）；hc_mix/inject/repeat ABI 尾 int N。
+        "hc_inject_kernel", "route_topk_kernel", "hc_mix_kernel", "hc_down_act_kernel", "hc_norm_kernel", "hc_repeat_kernel",
+        // a3-route-gemv 批（2026-12-13，lead 统装 ← a3 host parity 42/42 PASS）：路由/GEMV 族八核（索引 39-46）。
+        //   发射名＝shim 提取核标识符（gate 为 native_qsa shim :161 实锤名）；k_gemv_pair 经案 B 施工后（q4_router.cu:345 发射/:127 核体）。
+        "set_keep_kernel", "steps_kernel", "gate", "embed_s8k_kernel", "gemv_f32_kernel",
+        "k_gemv_pair", "k_route", "block_topk_reg_kernel",
+        // a2-attn append 批（2026-12-13，lead 统装 ← a2 host parity 49/49 PASS）：QSA indexer append 族四核（索引 47-50）。
+        //   发射名＝shim 提取基名（模板参剥离；native_qsa_indexer.cu.cpp shim :301/:413/:424/:430 实锤 strata_cl_launch("append"/"append_first"/"append_blocks"/"append_tail")）。
+        //   append_first/append_blocks 系 template<bool TAB>（TAB=mtab 路），文本子集 mtab=null 走 <false>，单 .cl 运行时判空覆盖双实例。
+        "append", "append_first", "append_blocks", "append_tail"};
     static const char* kFiles[] = {
         "q4_fwht128_scalar.cl", "q4_quant_q8_scalar.cl", "q4_swiglu_mul_scalar.cl",
         "q4_sum_z_scalar.cl", "q4_halo_finite97_scalar.cl", "q4_halo_ple_seed_dequant_scalar.cl",
@@ -460,7 +478,17 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         "q4_gamma_scalar.cl", "q4_fill_pos_scalar.cl",
         "q4_moe_merge_scalar.cl",
         "q4_hc_norm_rot_scalar.cl", "q4_hc_s8_split2f_scalar.cl", "q4_hc_up_mix_f_scalar.cl",
-        "q4_moe_merge_inject_scalar.cl", "q4_moe_merge_inject_n_scalar.cl"};
+        "q4_moe_merge_inject_scalar.cl", "q4_moe_merge_inject_n_scalar.cl",
+        "q4_gdn_step_norm_fused_scalar.cl", "q4_gdn_conv_l2_fused_scalar.cl",
+        // a1-hc 批：索引 33-38 → q4_glue_hc_scalar.cl（HC 五核 33/35/36/37/38）／q4_route_topk_scalar.cl（route_topk 34）。
+        "q4_glue_hc_scalar.cl", "q4_route_topk_scalar.cl", "q4_glue_hc_scalar.cl",
+        "q4_glue_hc_scalar.cl", "q4_glue_hc_scalar.cl", "q4_glue_hc_scalar.cl",
+        // a3-route-gemv 批：索引 39-46 各对应 q4_*_scalar.cl（序对齐 kNames/kKernels）。
+        "q4_set_keep_scalar.cl", "q4_steps_scalar.cl", "q4_gate_scalar.cl", "q4_embed_s8k_scalar.cl",
+        "q4_gemv_f32_scalar.cl", "q4_gemv_pair_scalar.cl", "q4_k_route_scalar.cl", "q4_block_topk_reg_scalar.cl",
+        // a2-attn append 批：索引 47-50 同指 q4_qsa_indexer_append_scalar.cl（同文件四 .cl 核函数，序对齐 kNames/kKernels）。
+        "q4_qsa_indexer_append_scalar.cl", "q4_qsa_indexer_append_scalar.cl",
+        "q4_qsa_indexer_append_scalar.cl", "q4_qsa_indexer_append_scalar.cl"};
     static const char* kKernels[] = {
         "k_fwht128_scalar", "k_quant_q8_scalar", "k_swiglu_mul_scalar",
         "k_sum_z_scalar", "k_halo_finite97_scalar", "k_halo_ple_seed_dequant_scalar",
@@ -473,9 +501,18 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         "k_gamma_scalar", "k_fill_pos_scalar",
         "k_moe_merge_scalar",
         "k_hc_norm_rot_scalar", "k_hc_s8_split2f_scalar", "k_hc_up_mix_f_scalar",
-        "k_moe_merge_inject_scalar", "k_moe_merge_inject_n_scalar"};
+        "k_moe_merge_inject_scalar", "k_moe_merge_inject_n_scalar",
+        "k_gdn_step_norm_fused_scalar", "k_gdn_conv_l2_fused_scalar",
+        // a1-hc 批：索引 33-38 的 .cl kernel 函数名（序对齐 kNames/kFiles）。
+        "k_hc_inject_scalar", "k_route_topk_scalar", "k_hc_mix_scalar",
+        "k_hc_down_act_scalar", "k_hc_norm_scalar", "k_hc_repeat_scalar",
+        // a3-route-gemv 批：索引 39-46 的 .cl kernel 函数名（序对齐 kNames/kFiles）。
+        "k_set_keep_scalar", "k_steps_scalar", "k_gate_scalar", "k_embed_s8k_scalar",
+        "k_gemv_f32_scalar", "k_gemv_pair_scalar", "k_route_scalar", "k_block_topk_reg_scalar",
+        // a2-attn append 批：索引 47-50 的 .cl 核函数名（序对齐 kNames/kFiles）。
+        "k_append_scalar", "k_append_first_scalar", "k_append_blocks_scalar", "k_append_tail_scalar"};
     ClRuntime& rt = g_clrt();
-    for (int i = 0; i < 31; ++i) {   // 注册表容量（gap2b 合表 23 + 2 = 25 + moe_merge = 26 + agent-51 次级缺陷③ 3 = 29 + agent-51 后续件2 moe_merge_inject 2 = 31；数组增长时同步改此上限）
+    for (int i = 0; i < 51; ++i) {   // 注册表容量（gap2b 合表 23 + 2 = 25 + moe_merge = 26 + agent-51 次级缺陷③ 3 = 29 + agent-51 后续件2 moe_merge_inject 2 = 31 + gdn-cl 批 GDN decode 融合 2 = 33 + a1-hc 批 HC 五核＋route_topk 6 = 39 + a3-route-gemv 批 路由/GEMV 族 8 = 47 + a2-attn append 批 QSA indexer append 族 4 = 51；数组增长时同步改此上限）
         ClKernelReg r;
         r.cl_file = dir + "/" + kFiles[i];
         r.cl_kernel = kKernels[i];
@@ -528,6 +565,50 @@ inline void strata_cl_register_defaults(const std::string& dir) {
         //   29 k_moe_merge_inject_scalar(ye, w, sh, sg, raw, top_k, D, hc, h)        h=8
         //   30 k_moe_merge_inject_n_scalar(ye, w, sh, sg, raw, top_k, D, hc, h, N)   h=8（N=9 标量）
         if (i == 29 || i == 30) r.rb_mask = 1u << 8;
+        // gdn-cl 批两核（索引 31-32）：rb_mask 置位 = 输出/RMW 参（回读 + F1 写同步跳），照索引 10
+        //   gdn_step_norm_multi 先例（state RMW 不变量「launch 前 cl_mem == host」，中途 host memset
+        //   面由 cl_flush_host_buf 补灌——q4_gdn.cu gdn_state_reset :637/:640 已覆盖 S/hist）。
+        //   实参序（与 launch 序同构，shim 广播面实锤 fused_gdn.cu.cpp）：
+        //   31 gdn_step_norm_kernel(state=0, q=1, k=2, v=3, gate=4, beta=5, z=6, gamma=7, eps=8,
+        //      y=9, h_k=10, h_v=11)   输出 state=0（RMW：回读 + 写同步跳）/ y=9
+        //      前提注记（回报在案）：k/v 实参 = sc.h+hk*S / sc.h+2*hk*S arena 子指针，find_mem exact
+        //      查表 → 基址 o.h 注册（gdn_scratch_assign q4_gdn.cu:586）不命中偏移 → 需补子指针注册
+        //      方达 hit（未补前 arg_fail 落 replay，零退化）。
+        //   32 gdn_conv_l2_kernel(hist=0, qkv=1, conv_w=2, h=3, qk_heads=4, eps=5)   输出 hist=0
+        //      （RMW：fused 核原位滚动移位，区别于 multi-token conv_l2 的 hist 只读——写者 = 本核 +
+        //      prefill conv_hist_kernel + reset memset）/ h=3
+        if (i == 31) r.rb_mask = (1u << 0) | (1u << 9);
+        if (i == 32) r.rb_mask = (1u << 0) | (1u << 3);
+        // a1-hc 批（2026-12-13，lead 统装）：HC 族五核（33/35/36/37/38）＋route_topk（34）。
+        //   rb_mask＝输出/RMW 参位（idx＝launch 实参序，含标量占位）；前提＝launch 前 cl_mem==host
+        //   （同 moe_merge_inject 29/30、gdn 31 假设类；真机若现 RMW 缓冲陈旧态 → 回退 rb_mask=0 全写同步）。
+        //   r.bx：route_topk=1（原发射 grid=N/block=thr；r.bx=1 → global=N、local=1，1 item/token，t=group_id）；余 0（用 launch block 256，hc_norm red[256] 钉死）。
+        if (i == 33) r.rb_mask = 1u << 0;                              // hc_inject：h=0 RMW（y/raw 只读，写同步灌）
+        if (i == 34) { r.rb_mask = (1u << 4) | (1u << 5); r.bx = 1; }  // route_topk：idx=4/w=5 纯输出；1 item/token
+        if (i == 35) r.rb_mask = 1u << 4;                              // hc_mix：x=4 输出（u/hn 只读）
+        if (i == 36) r.rb_mask = 1u << 0;                              // hc_down_act：t=0 RMW（total/inv_hc 标量不敏感）
+        if (i == 37) r.rb_mask = 1u << 5;                              // hc_norm：hn=5 输出（h/w 只读）
+        if (i == 38) r.rb_mask = 1u << 3;                              // hc_repeat：h=3 输出全量覆盖（x 只读）
+        // a3-route-gemv 批（2026-12-13，lead 统装）：路由/GEMV 族八核（39-46）。rb_mask＝输出/RMW 参位
+        //   （idx＝launch 实参序，含标量占位；.cl 签名已逐件对 a3 报告核验）。前提同 a1-hc 批
+        //   （launch 前 cl_mem==host，真机若现陈旧态回退 rb_mask=0 全写同步）。a3 报告 k_route hex 0xF8 系笔误
+        //   （应 0x1F8＝bits3-8），本表采表达式位。r.bx：k_route=1（串行单 work-item gid!=0 即 no-op，global=1
+        //   避 maxWG<1024 发射失败，a3 明标核不变）；block_topk_reg=0（用 launch block 1024，K90 Adreno 830
+        //   maxWG≥1024 大概率；真机若 maxWG 不足回退 r.bx=256，groups 仍 =nq）。余 0（用 launch block）。
+        if (i == 39) r.rb_mask = 1u << 0;                              // set_keep：keep=0 输出（keep[0]=n）
+        if (i == 40) r.rb_mask = 1u << 0;                              // steps：steps=0 输出
+        if (i == 41) r.rb_mask = 1u << 2;                              // gate：output=2（attn/q_full 只读）
+        if (i == 42) r.rb_mask = 1u << 3;                              // embed_s8k：x=3 输出（W/ids 只读；tok=get_group_id）
+        if (i == 43) r.rb_mask = 1u << 5;                              // gemv_f32：out=5 输出（W/x 只读；row=gid，N 环替 NT 窗）
+        if (i == 44) r.rb_mask = (1u << 5) | (1u << 6);                // k_gemv_pair：out_a=5/out_b=6 输出（A/B/x 只读；tok=gid）
+        if (i == 45) { r.rb_mask = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8); r.bx = 1; }   // k_route：perm/tile_e/tile_j/exp_start/exp_cnt/ntiles=3-8 输出（idx 只读灌）；串行 1 work-item
+        if (i == 46) r.rb_mask = 1u << 4;                              // block_topk_reg：ids=4 输出（scores/steps 只读）
+        // a2-attn append 批（47-50）：rb_mask=0（保守：全写同步＋全回读，a2 报告建议默认批；ix_tail/dead/pooled/
+        //   block_pos 系 RMW 持久缓冲，Adreno UMA 零拷贝全同步无损；输出位＝Stage-2 减税备选）。r.bx=0（用 launch block：
+        //   append/append_first 单 workgroup 256、append_blocks nblocks×256、append_tail 3×128，shim :301/:413/:424/:430 实锤，1D 可折叠）。
+        //   rt（RopeTab 结构体）经 cl_set_arg else 支 sizeof(T) 按值传、mtab=nullptr→NULL cl_mem，均非 hit 障碍；
+        //   rope cos/sin 裸指针解引用＝Adreno UMA 零拷贝真机面（a2 §4.4，host ICD 拷贝语义不可测）。
+        //   裸 append 的 pos_dev=relative_pos_device 需 steps 系注册（sc.steps 见 q4_attn.cu clreg_sc；d.steps/d.posc 待设备剖面定向）。
         rt.regs[kNames[i]] = r;
     }
 }
