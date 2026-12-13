@@ -1,0 +1,24 @@
+In file included from <built-in>:1:
+In file included from /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/strata/engine/src/q4lite/strata_cl_force.hpp:5:
+In file included from /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/strata/engine/src/q4lite/strata_cl_dispatch.hpp:8:
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/strata/engine/src/q4lite/q4_cl_rt.hpp:73:13: warning: 'clCreateCommandQueue' is deprecated [-Wdeprecated-declarations]
+   73 |         q = clCreateCommandQueue(ctx, devs[0], 0, &e);
+      |             ^
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/OpenCL-Headers/CL/cl.h:1953:66: note: 'clCreateCommandQueue' has been explicitly marked deprecated here
+ 1953 |                      cl_int *                       errcode_ret) CL_API_SUFFIX__VERSION_1_2_DEPRECATED;
+      |                                                                  ^
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/OpenCL-Headers/CL/cl_platform.h:105:72: note: expanded from macro 'CL_API_SUFFIX__VERSION_1_2_DEPRECATED'
+  105 |     #define CL_API_SUFFIX__VERSION_1_2_DEPRECATED CL_API_SUFFIX_COMMON CL_API_SUFFIX_DEPRECATED
+      |                                                                        ^
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/OpenCL-Headers/CL/cl_platform.h:75:51: note: expanded from macro 'CL_API_SUFFIX_DEPRECATED'
+   75 |   #define CL_API_SUFFIX_DEPRECATED __attribute__((deprecated))
+      |                                                   ^
+In file included from build/android-opencl/cpu_shim/q4_mixers_fn.cu.cpp:17:
+In file included from /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/strata/engine/src/q4lite/q4_kv_elastic.hpp:9:
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/strata/engine/src/q4lite/q4_elastic.hpp:85:17: warning: 'report' overrides a member function but is not marked 'override' [-Winconsistent-missing-override]
+   85 |     std::string report() const;
+      |                 ^
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/strata/engine/src/q4lite/q4_model.hpp:165:25: note: overridden virtual function is here
+  165 |     virtual std::string report() const { return std::string(); }   // a telemetry line for the caller to print (empty = nothing to report); SsdTier fills it in
+      |                         ^
+2 warnings generated.
