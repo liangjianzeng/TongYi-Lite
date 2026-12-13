@@ -152,6 +152,13 @@ cl_int clGetDeviceIDs(cl_platform_id platform, cl_device_type device_type, cl_ui
 cl_int clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t param_value_size, void *param_value, size_t *param_value_size_ret) {
     CL_FORWARD(clGetDeviceInfo, (device, param_name, param_value_size, param_value, param_value_size_ret));
 }
+// 2026-12-12 补 clGetContextInfo——dispatch 层 q4_cl_rt Program::build 消费；stub 原缺 =
+// android 交叉编 undefined symbol（host 链真 libOpenCL 故未露）。纯增量、不动既有符号。
+// pfn_ typedef 随夹置此（文件作用域合法），照上方 Get*Info 制式。
+typedef void *(*pfn_clGetContextInfo)(void);
+cl_int clGetContextInfo(cl_context context, cl_context_info param_name, size_t param_value_size, void *param_value, size_t *param_value_size_ret) {
+    CL_FORWARD(clGetContextInfo, (context, param_name, param_value_size, param_value, param_value_size_ret));
+}
 cl_int clGetMemObjectInfo(cl_mem memobj, cl_mem_info param_name, size_t param_value_size, void *param_value, size_t *param_value_size_ret) {
     CL_FORWARD(clGetMemObjectInfo, (memobj, param_name, param_value_size, param_value, param_value_size_ret));
 }
