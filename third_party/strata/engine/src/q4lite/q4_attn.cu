@@ -419,6 +419,27 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
     o.ix_pooled = (float*) p; p += al16((pages + 1) * s.ixd * 4);
     o.ix_block_pos = (int32_t*) p; p += 16;
+#ifdef STRATA_BACKEND_OPENCL
+    // a2-attn append 族 clreg（base assign：--elastic off ⇒ ke_ null ⇒ q4_mixers_fn :299 生产路径）：
+    // ix_* arena 子指针＝append 族四核 tail/dead/pooled/block_pos 实参（indexer_append :264 ib{st.ix_*}）。
+    // 尺寸与 ext(:507)/paged(:617) 同；弹性两路已注册(:517/:572)。未注册 ⇒ append 族 set_arg_miss
+    // ⇒ arg_fail ⇒ replay（__shared__/__syncthreads host replay 不可靠）。K90 2026-12-14 实证。
+    auto clreg_ix = [](void* ptr, size_t b) { if (ptr && b) ::strata::q4lite::clrt::cl_reg_host_buf(ptr, b); };
+    clreg_ix(o.ix_tail,      (size_t) kTail * s.ixd * 4);
+    clreg_ix(o.ix_dead,      (size_t) s.ixd * 4);
+    clreg_ix(o.ix_pooled,    (pages + 1) * s.ixd * 4);
+    clreg_ix(o.ix_block_pos, 16);
+    // 2026-12-14 attn_chunk 批（agent-56 k_attn_chunk_scalar .cl，fp16 decode 路）：k_pool/v_pool/page_table ＝ pools_of(st) 实参。
+    //   base assign carve（:393/394/417）绕 dalloc；find_mem exact ⇒ 未注册 set_arg_miss ⇒ arg_fail ⇒ replay
+    //   （attn_chunk replay identity shfl 坏＝subset 0/72 主因）。fp16 only（k_pool/v_pool 仅 kKvFp16 赋值；
+    //   attn_chunk 只转写 fp16 路）。尺寸＝carve 公式（cells = pages*nkv*4，:391；fp16 = cells*hd*2，:393/394）。
+    if (g_kv_fmt == kKvFp16) {
+        const size_t cells_kv = (size_t) pages * s.nkv * 4;
+        clreg_ix(o.k_pool,     cells_kv * s.hd * 2);
+        clreg_ix(o.v_pool,     cells_kv * s.hd * 2);
+        clreg_ix(o.page_table, (size_t) pages * 4);
+    }
+#endif
     if (halo_two_pass_on()) {
         const size_t n_sb = (pages + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
         o.ix_i8 = p; p += al16((pages + 1) * sizeof(halo_qsa::HaloIxBlockI8));
@@ -618,6 +639,15 @@ bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, u
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
     o.ix_pooled = (float*) p; p += al16((pg + 1) * s.ixd * 4);
     o.ix_block_pos = (int32_t*) p; p += 16;
+#ifdef STRATA_BACKEND_OPENCL
+    // a2-attn append 族 clreg（paged/radix assign，Strix Halo 路径）：ix_* arena 子指针注册同 base/ext
+    // ——append 族消费面（indexer_append ib{st.ix_*}）。未注册 ⇒ set_arg_miss ⇒ arg_fail ⇒ replay。
+    auto clreg_ix = [](void* ptr, size_t b) { if (ptr && b) ::strata::q4lite::clrt::cl_reg_host_buf(ptr, b); };
+    clreg_ix(o.ix_tail,      (size_t) kTail * s.ixd * 4);
+    clreg_ix(o.ix_dead,      (size_t) s.ixd * 4);
+    clreg_ix(o.ix_pooled,    (pg + 1) * s.ixd * 4);
+    clreg_ix(o.ix_block_pos, 16);
+#endif
     if (halo_two_pass_on()) {
         const size_t n_sb = (pg + halo_qsa::kSbBlocks) / halo_qsa::kSbBlocks + 1;
         o.ix_i8 = p; p += al16((pg + 1) * sizeof(halo_qsa::HaloIxBlockI8));
@@ -697,6 +727,23 @@ bool attn_scratch_assign(const AttnShape& s, int max_n, int max_ctx, void* base,
     // a2-attn append 批（2026-12-13）：o.steps=AttnScratch.steps——steps_kernel（a3 索引 40）写＋append 族读
     //   pos_dev（relative_pos_device）。尺寸＝carve 公式（:653 al16(max_n*kStepCount*4)，al16 ≥ 公式值，注册公式值即覆盖）。
     clreg_sc(o.steps, static_cast<size_t>(max_n) * K::kStepCount * 4);
+    // 2026-12-14 attn_chunk 批（agent-56 k_attn_chunk_scalar .cl，17 参）：ids=o.sel_ids ＋ scratch part_acc/part_m/part_l。
+    //   launch_chunks_batch :1130-1132 子指针：part_acc=scratch、part_m=scratch+n_chunks*n_head*HD、part_l=part_m+n_chunks*n_head。
+    //   find_mem exact ⇒ 未注册 set_arg_miss ⇒ arg_fail ⇒ replay（attn_chunk replay identity shfl 坏＝subset 0/72 主因）。
+    //   偏移由 stride 公式导出（:1433-1436 stride=n_chunks*n_head*(HD+2)+64 ⇒ nh=(stride-64)/(HD+2)=n_chunks*n_head，
+    //   不需 CHUNK 常量）；HD=q.head_dim=256（:35 static_assert=kCompiledGeometry.head_dim）；n_head=q.n_head。
+    //   q/sc.q 上已注册（:712）；d.steps 另注册（attn_decode_dev_assign :959）；K/V 池/page_table 在 attn_state_assign。
+    {
+        const uint64_t stride_f = K::qsa_decode_attn_scratch_floats(o.cap, q);   // = n_chunks*n_head*(HD+2)+64
+        const uint64_t hd = (uint64_t) q.head_dim;                               // = HD = 256
+        const uint64_t nh = (stride_f - 64) / (hd + 2);                          // = n_chunks*n_head
+        float* const part_m = o.attn_scratch + nh * hd;
+        float* const part_l = part_m + nh;
+        clreg_sc(o.sel_ids,      static_cast<size_t>(max_n) * (size_t) o.cap * 4);  // ids（:697 carve max_n*cap*4）
+        clreg_sc(o.attn_scratch, static_cast<size_t>(nh * hd) * 4);                 // part_acc 区（n_chunks*n_head*HD floats）
+        clreg_sc(part_m,         static_cast<size_t>(nh) * 4);                      // part_m 区（n_chunks*n_head floats）
+        clreg_sc(part_l,         static_cast<size_t>(nh) * 4);                      // part_l 区
+    }
 #endif
     return true;
 }

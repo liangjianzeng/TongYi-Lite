@@ -325,6 +325,15 @@ def strip_launches(text: str, cl_mode: bool = False, src_base: str = "") -> str:
                     _name = "k_moe_dn_scalar"
                 elif "k_act<false" in callee:
                     _name = "k_moe_act_scalar"
+            # 2026-12-14 attn_chunk remap (agent-56 转写 ← lead 施工令): qsa_decode_attn.cu 发射点
+            #   launch_pdl(STRATA_ATTN_CHUNK_SEL(M, pre), …) —— NAME 提取（:309 首标识符）取宏字面量 "STRATA_ATTN_CHUNK_SEL"
+            #   （生成 shim qsa_decode_attn.cu.cpp:1192-1196 实锤）→ no_reg → replay（identity shfl 垃圾＝0/72 主因机制）。
+            #   M=0（fp16 池默认路＝attn_chunk_kernel<0>，子集跑正靶）→ remap 注册名 k_attn_chunk_scalar；
+            #   M=1/2/3（int8/q8/q4 池）留宏名 → no_reg → replay（＝正确 fallback，.cl 未转写该些模式、agent-56 报告⑨）。
+            if src_base == "qsa_decode_attn.cu" and callee.lstrip().startswith("STRATA_ATTN_CHUNK_SEL"):
+                _mm = re.search(r"STRATA_ATTN_CHUNK_SEL\s*\(\s*(\d)\s*,", callee)
+                if _mm and _mm.group(1) == "0":
+                    _name = "k_attn_chunk_scalar"
             _inner = args
             if _inner.startswith("(") and _inner.rstrip().endswith(");"):
                 _inner = _inner[1:].rstrip()[:-2]
@@ -351,6 +360,15 @@ def strip_launches(text: str, cl_mode: bool = False, src_base: str = "") -> str:
                     _inner_s = "sec4, %sg_moe_hostblk, %sg_moe_ring, %sg_moe_pair_tab, act, ye, e8p_dev(), N * top_k, D, I" % (_g, _g, _g)
                 else:
                     _inner_s = "sec4, %sg_moe_hostblk, %sg_moe_ring, %sg_moe_pair_tab, gu, out, lim, post_silu ? 1 : 0, N * top_k, I" % (_g, _g, _g)
+            # 2026-12-14 attn_chunk 参 remap (agent-56 转写 ← lead 施工令): .cl k_attn_chunk_scalar 17 参展平序（q4_attn_chunk_scalar.cl 头注）
+            #   ≠ CUDA launch 实参序（pools 整体 structs 传）→ 按 .cl 序重发：pools 展平 k_pool/v_pool/page_table 三指针
+            #   （QsaAttnPools qsa_decode_attn.hpp:26-34 真成员核实）、尾加 n_head/n_q 两运行参（shim 1D 折叠丢 grid.y/z 维、.cl 核内环恢复需之）。
+            #   标识符全在 launch_chunks_batch scope（qsa_decode_attn.cu:1123-1133）；裸逗号串勿带外层括号（同 :344-347 注）。
+            #   M=1/2/3 不触发（名未 remap 成 k_attn_chunk_scalar → no_reg → replay）。
+            if src_base == "qsa_decode_attn.cu" and _name == "k_attn_chunk_scalar":
+                _inner_s = ("q, pools.k_pool, pools.v_pool, pools.page_table, ids, steps, "
+                            "(int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, "
+                            "n_chunks, (int) cap, stride, (int) s.n_head, (long long) n_q")
             # 2026-12-12 18:2x cl-gap-build：grid/block 经 cl_gx（标量直传、dim3 取 .x）取代裸 (size_t) 强转
             # （dim3→size_t 无隐转 = 编译崩根因）；dim3 launch 属未注册面 → strata_cl_launch false → replay。
             _geo = "::strata::q4lite::clrt::cl_gx(%s)"
