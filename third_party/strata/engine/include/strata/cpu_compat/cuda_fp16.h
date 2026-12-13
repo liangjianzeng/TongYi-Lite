@@ -22,7 +22,11 @@ inline float __half2float(__half h) {
             int e = -1;
             unsigned m = mant;
             do { m <<= 1; e++; } while (!(m & 0x400));
-            bits = sign | ((unsigned)(-14 - e) << 23) | ((m & 0x3FF) << 13);
+            // FIX(lead 2026-12-13): subnormal biased exp = (-15-e)+127 = 112-e.
+            // was (-14-e): missing +127 -> (unsigned) wrap -> exponent-field garbage
+            // -> ~1e31-1e38 (often wrong sign) for fp16 subnormals (|v|<6.1e-5).
+            // Broke embed_s8k Dh decode (host replay) -> extreme ~1e37 -> 打通 blocker.
+            bits = sign | ((unsigned)(112 - e) << 23) | ((m & 0x3FF) << 13);
         }
     } else if (exp == 0x1F) {
         bits = sign | 0x7F800000u | (mant << 13);
