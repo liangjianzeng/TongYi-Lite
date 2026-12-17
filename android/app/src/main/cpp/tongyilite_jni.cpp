@@ -98,6 +98,11 @@ static bool model_is_moe_experts(const char * model_path, const char * manifest_
 // hardcoding n_gpu_layers — keeps the same APK working on devices whose driver
 // does not expose Vulkan, where blindly asking for GPU layers used to hang the
 // loader while trying to reserve device memory.
+// [tongyi R7 2026-12-17 user-directed] prefill 分块上限：loadModel 按卸载形态定
+// ——全 GPU(>=90 层) => 引擎 n_ubatch(512)；其余 => 32（bonsai 104s 停止响应判例
+// 只约束非全 GPU 退路）。env TONGYI_PREFILL_CHUNK 覆写。见 n_ubatch 决议处赋值。
+static volatile int g_prefill_chunk_cap = 32;
+
 static int detect_gpu_layers() {
     const size_t n_dev = ggml_backend_dev_count();
     LOGI("ggml backend devices: %zu", n_dev);
@@ -1369,6 +1374,14 @@ struct InferenceEngine {
                 LOGW("TONGYI_UBATCH=%s ignored (out of range 32..2048)", ub);
             }
         }
+        // [tongyi R7 2026-12-17 user-directed] 全 GPU 卸载下 prefill 必须喂引擎配置
+        // ubatch(512)——≤32 停止响应分块只留给非全 GPU 退路（bonsai 104s 判例是
+        // 半 GPU/CPU 形态的事故，全 GPU 大 kernel 不背这个锅）。gpuLayers>=90 约定
+        // 为"全层 GPU"；env TONGYI_PREFILL_CHUNK 双向覆写（测量/回退通道）。
+        g_prefill_chunk_cap = (effective_gpu_layers >= 90)
+            ? (int)ctx_params.n_ubatch : 32;
+        LOGI("[R7] prefill chunk cap = %d (effective_gpu_layers=%d, n_ubatch=%u)",
+             g_prefill_chunk_cap, effective_gpu_layers, (unsigned)ctx_params.n_ubatch);
         // [测量通道二修 2026-10-30 · 为什么 n_batch 也必须跟着抬]
         // llama_context 构造把 n_ubatch 再夹一次：
         //   third_party/llama.cpp/src/llama-context.cpp:339
@@ -2881,12 +2894,19 @@ struct InferenceEngine {
             // 用户 6 次停止全部无效。改成 ≤32 token 一块，块间查 should_stop，中断时
             // 按 decode 失败同款语义销账 KV 信任并直接返回（下一轮走 full clear 重灌）。
             bool prefill_aborted = false;
-            constexpr int32_t kPrefillStopChunk = 32;
+            // [tongyi R7 2026-12-17] cap 由 loadModel 按卸载形态定（全 GPU=引擎
+            // ubatch 512；退路=32）；env TONGYI_PREFILL_CHUNK 覆写。stop 语义不变：
+            // 仍是块间查 should_stop，只是全 GPU 下块更大、单块 GPU 时间更长。
+            int32_t prefill_chunk_cap = g_prefill_chunk_cap;
+            if (const char * pc = getenv("TONGYI_PREFILL_CHUNK")) {
+                const int v = atoi(pc);
+                if (v >= 1 && v <= 2048) prefill_chunk_cap = v;
+            }
             for (int attempt = 0; attempt < 2 && !done; ++attempt) {
                 bool failed = false;
                 while (i < prefill_end) {
                     const int32_t chunk = std::min((int32_t)n_batch,
-                        std::min(kPrefillStopChunk, prefill_end - i));
+                        std::min(prefill_chunk_cap, prefill_end - i));
                     // Cross-turn checkpoint: snapshot seq-0 state exactly AT the
                     // final chunk boundary (cur_pos == a multiple of n_batch).
                     // The next turn's LCP sits a few tokens BEFORE prompt end
