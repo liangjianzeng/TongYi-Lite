@@ -42,9 +42,11 @@ __kernel void kernel_mul_mat_id_q5_k_f32_batched(
         int n_expert,
         int ids_row,
         ulong dst_nb1,
-        ulong dst_nb2)
+        ulong dst_nb2,
+        global const int * restrict perm)   // [R6] never NULL: identity(decode)/expert-sorted(prefill)
 {
-    uint col = get_global_id(0);                  // n_used * n_tok
+    uint colp = get_global_id(0);                 // permuted slot in n_used * n_tok
+    uint col  = (uint)perm[colp];                 // dispatcher contract: perm never NULL
     uint m   = get_global_id(1);                  // ne01
     if (col >= (uint)(n_used * n_tok) || m >= (uint)ne01) {
         return;
