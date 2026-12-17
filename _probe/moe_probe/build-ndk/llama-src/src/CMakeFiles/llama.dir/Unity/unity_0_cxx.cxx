@@ -46,5 +46,5 @@
 #include "/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/llama.cpp/src/models/chatglm.cpp"
 
 /* NOLINTNEXTLINE(bugprone-suspicious-include) */
-#include "/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/llama.cpp/src/models/clef.cpp"
+#include "/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/third_party/llama.cpp/src/models/clef-omni.cpp"
 

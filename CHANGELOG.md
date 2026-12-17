@@ -10,6 +10,18 @@
 
 ### Added
 
+- **OpenCL batched MoE 收 IQ3_XXS 量化（S1 归因③，2026-12-17）**：新内核
+  `kernel_mul_mat_id_iq3_xxs_f32_batched`（独立 program + soft-adreno 注册，E031 纪律）直读
+  `[E][M][K/256×98B]` 原始块布局（零 repack），grid 表走 backend 常驻 `iq3_xxs_grid_image`
+  （规避 Adreno `__constant` 热区误编前科）；`set_tensor` IQ3_XXS SoA 分支加 3D 专家 raw 放行
+  2D 门（活分支 + 死孪生逐字同步，防指针错读）；路由表 `mmid_iq3_xxs_batched` 行 +
+  admission/resolve 双镜像 + `RTYPE_IQ3_XXS` 编译期数值钉，主机对拍 **283500 例 0 fail**
+  （表规模 pin 11→12）。K90（Adreno 830 / E031.47）金标：`moe_probe4` IQ3_XXS 4 形状
+  （MiniCPM5 真形状 gateup/down + K256 边界 + tok4 预填充）**GPU NMSE=0.000000** ×
+  `MOE_PROBE_UNI` 同征双审；App 实测 MiniCPM5-15B-A2.5B-IQ3_XXS（160 专家）纯解码
+  **1.7 → 7.7 t/s**（549 tok/70.6s 去停顿口径，App 表显 8.3，秒内 burst 7–9；
+  buft-probe 专家张量全量落 GPU，GATE-FAIL 0）。
+  740（E031.41）同金标补验在册未销。
 - **媒体生成智能体（图 / 音乐 / 视频）**：三层结构 —— 语义工具
   `generate_image`/`generate_music`/`generate_video`（模型只见意图，不接触节点图）→
   具名工作流 `argBindings`/`fallbackBindings`/`presets`（绑到 `节点id.输入名`，

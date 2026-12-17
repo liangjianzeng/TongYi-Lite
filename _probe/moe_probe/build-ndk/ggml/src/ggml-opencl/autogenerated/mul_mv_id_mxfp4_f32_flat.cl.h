@@ -204,6 +204,12 @@ R"(
 )"
 R"(    uint i02 = ((global uint *) (src2 + offset2 + iid1 * nb21))[idx];
 )"
+R"(    if ((int)i02 == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+)"
+R"(        return;
+)"
+R"(    }
+)"
 R"(
 )"
 R"(    int i11 = idx % ne11;

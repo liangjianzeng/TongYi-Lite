@@ -116,19 +116,27 @@ R"(    global const float * g_row  = (global const float *)(src_g  + i1*nb01_g +
 )"
 R"(    global const float * u_row  = (global const float *)(src_u  + i1*nb01_u + i2*nb02_u);
 )"
-R"(    global const float * gb_row = (global const float *)(src_gb + i11*nb11_g);
-)"
-R"(    global const float * ub_row = (global const float *)(src_ub + i11*nb11_u);
-)"
 R"(    global       float * d_row  = (global       float *)(dst    + i1*nbd1   + i2*nbd2);
 )"
 R"(
 )"
 R"(    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
 )"
-R"(        float x0 = g_row[i0] + gb_row[i0];
+R"(        float x0 = g_row[i0];
 )"
-R"(        float x1 = u_row[i0] + ub_row[i0];
+R"(        float x1 = u_row[i0];
+)"
+R"(        if (i11 != -1) {
+)"
+R"(            global const float * gb_row = (global const float *)(src_gb + i11*nb11_g);
+)"
+R"(            global const float * ub_row = (global const float *)(src_ub + i11*nb11_u);
+)"
+R"(            x0 += gb_row[i0];
+)"
+R"(            x1 += ub_row[i0];
+)"
+R"(        }
 )"
 R"(
 )"

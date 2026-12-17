@@ -98,7 +98,7 @@ static bool legacy_supports_mmid_full(const RouteQuery & q, const RouteContext &
             (s_dm && s_dm % q.align_bytes) || (s_s && s_s % q.align_bytes))) return false;
         return true;
     }
-    if ((q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS || q.type == RTYPE_PTQ1_0) && !ctx.batched_off) {
+    if ((q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS || q.type == RTYPE_IQ3_XXS || q.type == RTYPE_PTQ1_0) && !ctx.batched_off) {
         // [tongyi tern 2026-11-04] ptq1_0 镜像表行 mmid_ptq1_0_batched：
         // batched-only 家族同构，块门 K%128（group-128，无 superblock scale）
         const int blk = (q.type == RTYPE_PTQ1_0) ? 128 : 256;
@@ -127,7 +127,7 @@ static bool legacy_batched_static(const RouteQuery & q, const RouteContext & ctx
     // q4_1：2026-10-25 故意扩展（镜像表行 mmid_q4_1_batched）；
     // ptq1_0：2026-11-04 三元 batched-only 行（镜像表行 mmid_ptq1_0_batched）
     if (q.type != RTYPE_Q4_0 && q.type != RTYPE_Q4_1 && q.type != RTYPE_Q4_K && q.type != RTYPE_Q3_K &&
-        q.type != RTYPE_IQ4_XS && q.type != RTYPE_PTQ1_0) return false;
+        q.type != RTYPE_IQ4_XS && q.type != RTYPE_IQ3_XXS && q.type != RTYPE_PTQ1_0) return false;
     if (!legacy_use_adreno(ctx.gen, ctx.compiler, q.name ? q.name : "", q.M, ctx.moe_a7x_mode, ctx.e17_quirks_off)) return false;
     if (!q.contiguous0 || !q.contiguous1) return false;
     if (q.is_view) {
@@ -135,9 +135,9 @@ static bool legacy_batched_static(const RouteQuery & q, const RouteContext & ctx
         else return false;
     }
     if (q.K % 32 != 0 || q.M % 128 != 0) return false;
-    if ((q.type == RTYPE_Q4_K || q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS) && q.K % 256 != 0) return false;
+    if ((q.type == RTYPE_Q4_K || q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS || q.type == RTYPE_IQ3_XXS) && q.K % 256 != 0) return false;
     if (q.type == RTYPE_PTQ1_0 && q.K % 128 != 0) return false;
-    if ((q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS || q.type == RTYPE_PTQ1_0) && q.E <= 1) return false;
+    if ((q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS || q.type == RTYPE_IQ3_XXS || q.type == RTYPE_PTQ1_0) && q.E <= 1) return false;
     const long long n_cols = (long long)q.n_used * q.n_tok;
     if (q.n_used < 1 || q.n_tok < 1 || n_cols > (1LL << 20)) return false;
     return true;
@@ -156,7 +156,7 @@ static int legacy_dispatch_kind(const RouteQuery & q, const RouteContext & ctx) 
         if (ctx.vendor_diag && q.type == RTYPE_Q4_0 && q.src1_f32 && q.contiguous0 && q.contiguous1) return 3;
         return 0;
     }
-    if (q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS || q.type == RTYPE_PTQ1_0) {
+    if (q.type == RTYPE_Q3_K || q.type == RTYPE_IQ4_XS || q.type == RTYPE_IQ3_XXS || q.type == RTYPE_PTQ1_0) {
         if (!ctx.batched_off && legacy_batched_static(q, ctx)) return 1;
         return 0;   // 静态拒 = supports_op 同门拒（GGML_ABORT 契约路径不会发生）
     }
@@ -185,7 +185,7 @@ static int resolve_kind_id(const RouteResult & r) {
 // ============================================================================
 
 static void family_a() {
-    const RType types[]  = { RTYPE_Q4_0, RTYPE_Q4_K, RTYPE_Q3_K, RTYPE_Q8_0, RTYPE_MXFP4, RTYPE_Q4_1, RTYPE_IQ4_XS, RTYPE_PTQ1_0 };
+    const RType types[]  = { RTYPE_Q4_0, RTYPE_Q4_K, RTYPE_Q3_K, RTYPE_Q8_0, RTYPE_MXFP4, RTYPE_Q4_1, RTYPE_IQ4_XS, RTYPE_IQ3_XXS, RTYPE_PTQ1_0 };
     const int   Ks[]     = { 31, 32, 64, 128, 255, 256, 512, 1536, 2048, 5120 };
     const int   Ms[]     = { 4, 8, 32, 64, 127, 128, 129, 512, 1536 };
     const char * names[] = { "blk.3.ffn_gate_exps", "ffn_as", "w_exps", "output.weight", "" };
@@ -329,7 +329,7 @@ static void family_b() {
     CHECK(known_bad_lookup(RCOMP_E031, "mul_mat_adreno_wavepair"), "B4l K40/E031.37 wavepair 拒账可查");
     CHECK(!known_bad_lookup(RCOMP_E17, "mul_mat_adreno_wavepair"), "B4m E17 不在 wavepair 账");
     CHECK(!known_bad_lookup(RCOMP_E031, "mul_mat_adreno_wavekpair"), "B4n 名字不匹配不命中（prefix 精确性）");
-    CHECK(known_bad_count() == 8 && spec_count() == 11, "B4e 表规模 pin（11 行 + 8 坏账，R3 + q4_1 + ptq1_0 + aline-P1 740 batched + k40 E031.37 wavepair）");
+    CHECK(known_bad_count() == 8 && spec_count() == 12, "B4e 表规模 pin（12 行 + 8 坏账，R3 + q4_1 + ptq1_0 + iq3_xxs(S1③) + aline-P1 740 batched + k40 E031.37 wavepair）");
     for (int i = 0; i < known_bad_count(); ++i) CHECK(known_bad()[i].evidence && known_bad()[i].evidence[0], "B4f 证据非空");
     for (int i = 0; i < spec_count(); ++i) CHECK(specs()[i].owner && specs()[i].owner[0], "B4g owner 非空");
 

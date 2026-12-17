@@ -286,3 +286,231 @@ R"(#undef NGROUPS
 )"
 R"(}
 )"
+R"(
+)"
+R"(// Stage each 32-K activation block as two uint4 values.
+)"
+R"(__attribute__((qcom_wave_pair_mode(1)))
+)"
+R"(kernel void kernel_gemm_noshuffle_q6_k_q8_1_dp4a_act_vload4(
+)"
+R"(        __global const ushort * src0_ql,
+)"
+R"(        __global const uchar  * src0_qh,
+)"
+R"(        __global const ushort * src0_s,
+)"
+R"(        __global const half   * src0_d,
+)"
+R"(        __global const uint   * src1_qa,
+)"
+R"(        __global const half   * src1_da,
+)"
+R"(        __global       float  * dst,
+)"
+R"(        ulong  offsetd,
+)"
+R"(        int    m,
+)"
+R"(        int    n_no_padding,
+)"
+R"(        int    k
+)"
+R"() {
+)"
+R"(    dst = (global float *)((global char *)dst + offsetd);
+)"
+R"(
+)"
+R"(    const uint lid = get_local_id(0);
+)"
+R"(    const uint block_id_m = get_global_id(1);
+)"
+R"(    const uint block_id_n = get_global_id(2);
+)"
+R"(
+)"
+R"(    const uint row      = block_id_m * 64 + lid;
+)"
+R"(    const uint col_base = block_id_n * TILESIZE_N;
+)"
+R"(    const bool row_valid = row < (uint)m;
+)"
+R"(    const uint rrow     = row_valid ? row : 0;
+)"
+R"(
+)"
+R"(    const uint k_u = (uint)k >> 2;
+)"
+R"(    const uint k_b = (uint)k >> 5;
+)"
+R"(
+)"
+R"(    __local uint4 sh_qa4[TILESIZE_N][2];
+)"
+R"(    __local half sh_d[TILESIZE_N];
+)"
+R"(
+)"
+R"(#define NGROUPS (TILESIZE_N / 4)
+)"
+R"(    float4 acc[NGROUPS];
+)"
+R"(    #pragma unroll
+)"
+R"(    for (int g = 0; g < NGROUPS; ++g) {
+)"
+R"(        acc[g] = (float4)(0.0f);
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    for (uint step = 0; step < (uint)k; step += 32) {
+)"
+R"(        const uint sub    = step >> 5;
+)"
+R"(        const uint sb_idx = step / QK_K;
+)"
+R"(
+)"
+R"(        const float dd = (float)src0_d[rrow + sb_idx * m];
+)"
+R"(        const char2 sc = as_char2(src0_s[rrow + sub * m]);
+)"
+R"(        const float scale0 = dd * (float)sc.s0;
+)"
+R"(        const float scale1 = dd * (float)sc.s1;
+)"
+R"(
+)"
+R"(        const uint wbase = rrow + (step >> 2) * (uint)m;
+)"
+R"(        uint qw[8];
+)"
+R"(        #pragma unroll
+)"
+R"(        for (int u = 0; u < 8; ++u) {
+)"
+R"(            const uint o  = wbase + (uint)u * (uint)m;
+)"
+R"(            qw[u] = SIGN6(EXP4((uint)src0_ql[o]) | EXP2((uint)src0_qh[o]));
+)"
+R"(        }
+)"
+R"(
+)"
+R"(        for (uint idx = lid; idx < TILESIZE_N * 2; idx += 64) {
+)"
+R"(            const uint t = idx >> 1;
+)"
+R"(            const uint v = idx & 1;
+)"
+R"(            const uint c = col_base + t;
+)"
+R"(            sh_qa4[t][v] = (c < (uint)n_no_padding)
+)"
+R"(                         ? vload4(0, src1_qa + c * k_u + (step >> 2) + (v << 2))
+)"
+R"(                         : (uint4)(0u);
+)"
+R"(        }
+)"
+R"(        if (lid < TILESIZE_N) {
+)"
+R"(            const uint c = col_base + lid;
+)"
+R"(            sh_d[lid] = (c < (uint)n_no_padding) ? src1_da[c * k_b + sub] : (half)0;
+)"
+R"(        }
+)"
+R"(        barrier(CLK_LOCAL_MEM_FENCE);
+)"
+R"(
+)"
+R"(        #pragma unroll
+)"
+R"(        for (int g = 0; g < NGROUPS; ++g) {
+)"
+R"(            const int b = g * 4;
+)"
+R"(            float4 rf;
+)"
+R"(            #define DOT_TOK(j) { \
+)"
+R"(                const uint4 a0 = sh_qa4[b + (j)][0]; \
+)"
+R"(                const uint4 a1 = sh_qa4[b + (j)][1]; \
+)"
+R"(                const int raw1 = dot4_q8a(qw[0], qw[1], qw[2], qw[3], a0.x, a0.y, a0.z, a0.w); \
+)"
+R"(                const int raw2 = dot4_q8a(qw[4], qw[5], qw[6], qw[7], a1.x, a1.y, a1.z, a1.w); \
+)"
+R"(                rf.s##j = scale0 * (float)raw1 + scale1 * (float)raw2; \
+)"
+R"(            }
+)"
+R"(            DOT_TOK(0); DOT_TOK(1); DOT_TOK(2); DOT_TOK(3);
+)"
+R"(            #undef DOT_TOK
+)"
+R"(            const float4 ad = (float4)((float)sh_d[b+0], (float)sh_d[b+1], (float)sh_d[b+2], (float)sh_d[b+3]);
+)"
+R"(            acc[g] += ad * rf;
+)"
+R"(        }
+)"
+R"(        barrier(CLK_LOCAL_MEM_FENCE);
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    if (!row_valid) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    #pragma unroll
+)"
+R"(    for (int g = 0; g < NGROUPS; ++g) {
+)"
+R"(        const uint b = (uint)(g * 4);
+)"
+R"(        const float4 a = acc[g];
+)"
+R"(        const uint c0 = col_base + b;
+)"
+R"(        if (c0 + 0 < (uint)n_no_padding) {
+)"
+R"(            dst[(c0 + 0) * (uint)m + row] = a.s0;
+)"
+R"(        }
+)"
+R"(        if (c0 + 1 < (uint)n_no_padding) {
+)"
+R"(            dst[(c0 + 1) * (uint)m + row] = a.s1;
+)"
+R"(        }
+)"
+R"(        if (c0 + 2 < (uint)n_no_padding) {
+)"
+R"(            dst[(c0 + 2) * (uint)m + row] = a.s2;
+)"
+R"(        }
+)"
+R"(        if (c0 + 3 < (uint)n_no_padding) {
+)"
+R"(            dst[(c0 + 3) * (uint)m + row] = a.s3;
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(#undef NGROUPS
+)"
+R"(}
+)"

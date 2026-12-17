@@ -5406,3 +5406,1437 @@ R"(    }
 )"
 R"(}
 )"
+R"(
+)"
+R"(struct block_q2_K {
+)"
+R"(    uint8_t scales[QK_K/16]; // low nibble scale, high nibble min, one per 16 weights
+)"
+R"(    uint8_t qs[QK_K/4];      // quants, 2 bits each
+)"
+R"(    half d;                  // super-block scale for the quantized scales
+)"
+R"(    half dmin;               // super-block scale for the quantized mins
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_q2_K(
+)"
+R"(    global struct block_q2_K * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global uchar * dst_sc,
+)"
+R"(    global half * dst_dm,
+)"
+R"(    ulong n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q2_K * b = src0 + i;
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        dst_qs[64*i + j] = b->qs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 16; ++j) {
+)"
+R"(        dst_sc[16*i + j] = b->scales[j];
+)"
+R"(    }
+)"
+R"(    dst_dm[2*i + 0] = b->d;
+)"
+R"(    dst_dm[2*i + 1] = b->dmin;
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_q2_K(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_sc,
+)"
+R"(    global half * src_dm,
+)"
+R"(    global struct block_q2_K * dst,
+)"
+R"(    ulong n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q2_K * b = dst + i;
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        b->qs[j] = src_qs[64*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 16; ++j) {
+)"
+R"(        b->scales[j] = src_sc[16*i + j];
+)"
+R"(    }
+)"
+R"(    b->d = src_dm[2*i + 0];
+)"
+R"(    b->dmin = src_dm[2*i + 1];
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_q2_k_noshuffle(
+)"
+R"(    global struct block_q2_K * src0,
+)"
+R"(    global uchar * dst_qs,      // QK_K/4 per block
+)"
+R"(    global uchar * dst_sc,      // QK_K/16 per block
+)"
+R"(    global half  * dst_dm,      // 2 per block (d, dmin)
+)"
+R"(    ulong          n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q2_K * b = (global struct block_q2_K *) src0 + i;
+)"
+R"(
+)"
+R"(    dst_dm[2*i + 0] = b->d;
+)"
+R"(    dst_dm[2*i + 1] = b->dmin;
+)"
+R"(
+)"
+R"(    for (int j = 0; j < QK_K/16; ++j) { dst_sc[(QK_K/16) * i + j] = b->scales[j]; }
+)"
+R"(
+)"
+R"(    for (int g = 0; g < QK_K/4; ++g) {
+)"
+R"(        uint pk = 0;
+)"
+R"(        for (int t = 0; t < 4; ++t) {
+)"
+R"(            const int e  = 4*g + t;
+)"
+R"(            const int sb = e >> 5;
+)"
+R"(            const int ee = e & 31;
+)"
+R"(            pk |= (uint)(((b->qs[32*(sb >> 2) + ee] >> (2*(sb & 3))) & 3) << (2*t));
+)"
+R"(        }
+)"
+R"(        dst_qs[(QK_K/4) * i + g] = (uchar)pk;
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_q2_k_noshuffle(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_sc,
+)"
+R"(    global half  * src_dm,
+)"
+R"(    global struct block_q2_K * dst,
+)"
+R"(    ulong          n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q2_K * b = (global struct block_q2_K *) dst + i;
+)"
+R"(
+)"
+R"(    b->d    = src_dm[2*i + 0];
+)"
+R"(    b->dmin = src_dm[2*i + 1];
+)"
+R"(
+)"
+R"(    for (int j = 0; j < QK_K/16; ++j) { b->scales[j] = src_sc[(QK_K/16) * i + j]; }
+)"
+R"(
+)"
+R"(    for (int n2 = 0; n2 < 2; ++n2) {
+)"
+R"(        for (int ee = 0; ee < 32; ++ee) {
+)"
+R"(            uint v = 0;
+)"
+R"(            for (int j = 0; j < 4; ++j) {
+)"
+R"(                const int sb = 4*n2 + j;
+)"
+R"(                const int e  = 32*sb + ee;
+)"
+R"(                v |= ((uint)(src_qs[(QK_K/4) * i + (e >> 2)] >> (2*(e & 3))) & 3u) << (2*j);
+)"
+R"(            }
+)"
+R"(            b->qs[32*n2 + ee] = (uchar)v;
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_q3_K {
+)"
+R"(    uchar hmask[QK_K/8];
+)"
+R"(    uchar qs[QK_K/4];
+)"
+R"(    uchar scales[12];
+)"
+R"(    half d;
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_q3_K(
+)"
+R"(    global struct block_q3_K * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global uchar * dst_hm,
+)"
+R"(    global uchar * dst_sc,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q3_K * b = src0 + i;
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        dst_qs[64*i + j] = b->qs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        dst_hm[32*i + j] = b->hmask[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 12; ++j) {
+)"
+R"(        dst_sc[12*i + j] = b->scales[j];
+)"
+R"(    }
+)"
+R"(    dst_d[i] = b->d;
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_q3_K(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_hm,
+)"
+R"(    global uchar * src_sc,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_q3_K * dst,
+)"
+R"(    ulong n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q3_K * b = dst + i;
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        b->qs[j] = src_qs[64*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        b->hmask[j] = src_hm[32*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 12; ++j) {
+)"
+R"(        b->scales[j] = src_sc[12*i + j];
+)"
+R"(    }
+)"
+R"(    b->d = src_d[i];
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_q3_k_noshuffle(
+)"
+R"(    global struct block_q3_K * src0,
+)"
+R"(    global uchar * dst_qs,      // QK_K/4 per block
+)"
+R"(    global uchar * dst_hm,      // QK_K/8 per block
+)"
+R"(    global uint  * dst_sc,      // 3 per block
+)"
+R"(    global half  * dst_d,       // 1
+)"
+R"(    ulong          n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q3_K * b = (global struct block_q3_K *) src0 + i;
+)"
+R"(
+)"
+R"(    dst_d[i] = b->d;
+)"
+R"(
+)"
+R"(    for (int w = 0; w < 3; ++w) {
+)"
+R"(        global const uchar * p = b->scales + 4*w;
+)"
+R"(        dst_sc[3*i + w] = (uint)p[0] | ((uint)p[1] << 8) | ((uint)p[2] << 16) | ((uint)p[3] << 24);
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    for (int g = 0; g < QK_K/4; ++g) {
+)"
+R"(        uint pk = 0;
+)"
+R"(        for (int t = 0; t < 4; ++t) {
+)"
+R"(            const int e  = 4*g + t;
+)"
+R"(            const int sb = e >> 5;
+)"
+R"(            const int ee = e & 31;
+)"
+R"(            pk |= (uint)(((b->qs[32*(sb >> 2) + ee] >> (2*(sb & 3))) & 3) << (2*t));
+)"
+R"(        }
+)"
+R"(        dst_qs[(QK_K/4) * i + g] = (uchar)pk;
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    // two groups per hmask byte, so this loop owns the byte and cannot race
+)"
+R"(    for (int t = 0; t < QK_K/8; ++t) {
+)"
+R"(        uint v = 0;
+)"
+R"(        for (int s = 0; s < 2; ++s) {
+)"
+R"(            const int g = 2*t + s;
+)"
+R"(            for (int u = 0; u < 4; ++u) {
+)"
+R"(                const int e  = 4*g + u;
+)"
+R"(                const int sb = e >> 5;
+)"
+R"(                const int ee = e & 31;
+)"
+R"(                v |= (uint)(((b->hmask[ee] >> sb) & 1) << (4*s + u));
+)"
+R"(            }
+)"
+R"(        }
+)"
+R"(        dst_hm[(QK_K/8) * i + t] = (uchar)v;
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_q3_k_noshuffle(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_hm,
+)"
+R"(    global uint  * src_sc,
+)"
+R"(    global half  * src_d,
+)"
+R"(    global struct block_q3_K * dst,
+)"
+R"(    ulong          n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_q3_K * b = (global struct block_q3_K *) dst + i;
+)"
+R"(
+)"
+R"(    b->d = src_d[i];
+)"
+R"(
+)"
+R"(    for (int w = 0; w < 3; ++w) {
+)"
+R"(        const uint x = src_sc[3*i + w];
+)"
+R"(        global uchar * p = b->scales + 4*w;
+)"
+R"(        p[0] = (uchar)( x        & 0xFF);
+)"
+R"(        p[1] = (uchar)((x >>  8) & 0xFF);
+)"
+R"(        p[2] = (uchar)((x >> 16) & 0xFF);
+)"
+R"(        p[3] = (uchar)((x >> 24) & 0xFF);
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    for (int n2 = 0; n2 < 2; ++n2) {
+)"
+R"(        for (int ee = 0; ee < 32; ++ee) {
+)"
+R"(            uint v = 0;
+)"
+R"(            for (int j = 0; j < 4; ++j) {
+)"
+R"(                const int sb = 4*n2 + j;
+)"
+R"(                const int e  = 32*sb + ee;
+)"
+R"(                v |= ((uint)(src_qs[(QK_K/4) * i + (e >> 2)] >> (2*(e & 3))) & 3u) << (2*j);
+)"
+R"(            }
+)"
+R"(            b->qs[32*n2 + ee] = (uchar)v;
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    for (int ee = 0; ee < 32; ++ee) {
+)"
+R"(        uint v = 0;
+)"
+R"(        for (int sb = 0; sb < 8; ++sb) {
+)"
+R"(            const int e = 32*sb + ee;
+)"
+R"(            const int g = e >> 2;
+)"
+R"(            v |= ((uint)(src_hm[(QK_K/8) * i + (g >> 1)] >> (4*(g & 1) + (e & 3))) & 1u) << sb;
+)"
+R"(        }
+)"
+R"(        b->hmask[ee] = (uchar)v;
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq2_s {
+)"
+R"(    half d;
+)"
+R"(    uchar qs[QK_K/4];
+)"
+R"(    uchar qh[QK_K/32];
+)"
+R"(    uchar scales[QK_K/32];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq2_s(
+)"
+R"(    global struct block_iq2_s * src0,
+)"
+R"(    global uchar * dst_qs,      // QK_K/8 per block
+)"
+R"(    global uchar * dst_sg,      // QK_K/8
+)"
+R"(    global uchar * dst_qh,      // QK_K/32
+)"
+R"(    global uchar * dst_sc,      // QK_K/32
+)"
+R"(    global half  * dst_d,       // 1
+)"
+R"(    ulong          n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_iq2_s * b = src0 + i;
+)"
+R"(
+)"
+R"(    dst_d[i] = b->d;
+)"
+R"(    for (int j = 0; j < QK_K/8;  ++j) { dst_qs[(QK_K/8)  * i + j] = b->qs[j];            }
+)"
+R"(    for (int j = 0; j < QK_K/8;  ++j) { dst_sg[(QK_K/8)  * i + j] = b->qs[QK_K/8 + j];   }
+)"
+R"(    for (int j = 0; j < QK_K/32; ++j) { dst_qh[(QK_K/32) * i + j] = b->qh[j];            }
+)"
+R"(    for (int j = 0; j < QK_K/32; ++j) { dst_sc[(QK_K/32) * i + j] = b->scales[j];        }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq2_s(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_sg,
+)"
+R"(    global uchar * src_qh,
+)"
+R"(    global uchar * src_sc,
+)"
+R"(    global half  * src_d,
+)"
+R"(    global struct block_iq2_s * dst,
+)"
+R"(    ulong          n_blk
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blk) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(    global struct block_iq2_s * b = dst + i;
+)"
+R"(
+)"
+R"(    b->d = src_d[i];
+)"
+R"(    for (int j = 0; j < QK_K/8;  ++j) { b->qs[j]          = src_qs[(QK_K/8)  * i + j]; }
+)"
+R"(    for (int j = 0; j < QK_K/8;  ++j) { b->qs[QK_K/8 + j] = src_sg[(QK_K/8)  * i + j]; }
+)"
+R"(    for (int j = 0; j < QK_K/32; ++j) { b->qh[j]          = src_qh[(QK_K/32) * i + j]; }
+)"
+R"(    for (int j = 0; j < QK_K/32; ++j) { b->scales[j]      = src_sc[(QK_K/32) * i + j]; }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq2_xs {
+)"
+R"(    half d;
+)"
+R"(    ushort qs[QK_K/8];
+)"
+R"(    uchar scales[QK_K/32];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq2_xs(
+)"
+R"(    global struct block_iq2_xs * src0,
+)"
+R"(    global ushort * dst_qs,
+)"
+R"(    global uchar * dst_sc,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    for (int j = 0; j < 32; ++j) { dst_qs[32*i + j] = src0[i].qs[j]; }
+)"
+R"(    for (int j = 0; j < 8; ++j) { dst_sc[8*i + j] = src0[i].scales[j]; }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq2_xs(
+)"
+R"(    global ushort * src_qs,
+)"
+R"(    global uchar * src_sc,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_iq2_xs * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    for (int j = 0; j < 32; ++j) { dst[i].qs[j] = src_qs[32*i + j]; }
+)"
+R"(    for (int j = 0; j < 8; ++j) { dst[i].scales[j] = src_sc[8*i + j]; }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq2_xxs {
+)"
+R"(    half d;
+)"
+R"(    ushort qs[QK_K/8];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq2_xxs(
+)"
+R"(    global struct block_iq2_xxs * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global uint * dst_sas,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        global ushort * q = src0[i].qs + 4*j;
+)"
+R"(        uint indices = (uint)q[0] | ((uint)q[1] << 16);
+)"
+R"(        vstore4(as_uchar4(indices), 8*i + j, dst_qs);
+)"
+R"(        dst_sas[8*i + j] = (uint)q[2] | ((uint)q[3] << 16);
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq2_xxs(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uint * src_sas,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_iq2_xxs * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        global ushort * q = dst[i].qs + 4*j;
+)"
+R"(        uint indices = as_uint(vload4(8*i + j, src_qs));
+)"
+R"(        uint sas = src_sas[8*i + j];
+)"
+R"(        q[0] = (ushort)indices;
+)"
+R"(        q[1] = (ushort)(indices >> 16);
+)"
+R"(        q[2] = (ushort)sas;
+)"
+R"(        q[3] = (ushort)(sas >> 16);
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_q2_0 {
+)"
+R"(    half d;
+)"
+R"(    uchar qs[16];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_q2_0(
+)"
+R"(    global struct block_q2_0 * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    for (int j = 0; j < 16; ++j) {
+)"
+R"(        dst_qs[16*i + j] = src0[i].qs[j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_q2_0(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_q2_0 * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    for (int j = 0; j < 16; ++j) {
+)"
+R"(        dst[i].qs[j] = src_qs[16*i + j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq1_s {
+)"
+R"(    half d;
+)"
+R"(    uchar qs[QK_K/8];
+)"
+R"(    ushort qh[QK_K/32];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq1_s(
+)"
+R"(    global struct block_iq1_s * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global ushort * dst_qh,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        dst_qs[32*i + j] = src0[i].qs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        dst_qh[8*i + j] = src0[i].qh[j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq1_s(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global ushort * src_qh,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_iq1_s * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        dst[i].qs[j] = src_qs[32*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        dst[i].qh[j] = src_qh[8*i + j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq1_m {
+)"
+R"(    uchar qs[QK_K/8];
+)"
+R"(    uchar qh[QK_K/16];
+)"
+R"(    uchar scales[QK_K/32];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq1_m(
+)"
+R"(    global struct block_iq1_m * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global uchar * dst_qh,
+)"
+R"(    global ushort * dst_sc,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        dst_qs[32*i + j] = src0[i].qs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 16; ++j) {
+)"
+R"(        dst_qh[16*i + j] = src0[i].qh[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 4; ++j) {
+)"
+R"(        dst_sc[4*i + j] = (ushort)src0[i].scales[2*j] | ((ushort)src0[i].scales[2*j + 1] << 8);
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq1_m(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_qh,
+)"
+R"(    global ushort * src_sc,
+)"
+R"(    global struct block_iq1_m * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        dst[i].qs[j] = src_qs[32*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 16; ++j) {
+)"
+R"(        dst[i].qh[j] = src_qh[16*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 4; ++j) {
+)"
+R"(        ushort sc = src_sc[4*i + j];
+)"
+R"(        dst[i].scales[2*j] = (uchar)sc;
+)"
+R"(        dst[i].scales[2*j + 1] = (uchar)(sc >> 8);
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq3_s {
+)"
+R"(    half d;
+)"
+R"(    uchar qs[QK_K/4];
+)"
+R"(    uchar qh[QK_K/32];
+)"
+R"(    uchar signs[QK_K/8];
+)"
+R"(    uchar scales[QK_K/64];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq3_s(
+)"
+R"(    global struct block_iq3_s * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global uchar * dst_sg,
+)"
+R"(    global uchar * dst_qh,
+)"
+R"(    global uchar * dst_sc,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        dst_qs[64*i + j] = src0[i].qs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        dst_sg[32*i + j] = src0[i].signs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        dst_qh[8*i + j] = src0[i].qh[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 4; ++j) {
+)"
+R"(        dst_sc[4*i + j] = src0[i].scales[j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq3_s(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_sg,
+)"
+R"(    global uchar * src_qh,
+)"
+R"(    global uchar * src_sc,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_iq3_s * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        dst[i].qs[j] = src_qs[64*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 32; ++j) {
+)"
+R"(        dst[i].signs[j] = src_sg[32*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        dst[i].qh[j] = src_qh[8*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 4; ++j) {
+)"
+R"(        dst[i].scales[j] = src_sc[4*i + j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq3_xxs {
+)"
+R"(    half d;
+)"
+R"(    uchar qs[3*QK_K/8];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq3_xxs(
+)"
+R"(    global struct block_iq3_xxs * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global uint * dst_sas,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        dst_qs[64*i + j] = src0[i].qs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        global ushort * q = (global ushort *)(src0[i].qs + 64 + 4*j);
+)"
+R"(        dst_sas[8*i + j] = (uint)q[0] | ((uint)q[1] << 16);
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq3_xxs(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uint * src_sas,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_iq3_xxs * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    for (int j = 0; j < 64; ++j) {
+)"
+R"(        dst[i].qs[j] = src_qs[64*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 8; ++j) {
+)"
+R"(        global ushort * q = (global ushort *)(dst[i].qs + 64 + 4*j);
+)"
+R"(        uint sas = src_sas[8*i + j];
+)"
+R"(        q[0] = (ushort)sas;
+)"
+R"(        q[1] = (ushort)(sas >> 16);
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(struct block_iq4_xs {
+)"
+R"(    half d;
+)"
+R"(    ushort scales_h;
+)"
+R"(    uchar scales_l[QK_K/64];
+)"
+R"(    uchar qs[QK_K/2];
+)"
+R"(};
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq4_xs(
+)"
+R"(    global struct block_iq4_xs * src0,
+)"
+R"(    global uchar * dst_qs,
+)"
+R"(    global uchar * dst_sl,
+)"
+R"(    global ushort * dst_sh,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    dst_sh[i] = src0[i].scales_h;
+)"
+R"(    for (int j = 0; j < 128; ++j) {
+)"
+R"(        dst_qs[128*i + j] = src0[i].qs[j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 4; ++j) {
+)"
+R"(        dst_sl[4*i + j] = src0[i].scales_l[j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq4_xs(
+)"
+R"(    global uchar * src_qs,
+)"
+R"(    global uchar * src_sl,
+)"
+R"(    global ushort * src_sh,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_iq4_xs * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    dst[i].scales_h = src_sh[i];
+)"
+R"(    for (int j = 0; j < 128; ++j) {
+)"
+R"(        dst[i].qs[j] = src_qs[128*i + j];
+)"
+R"(    }
+)"
+R"(    for (int j = 0; j < 4; ++j) {
+)"
+R"(        dst[i].scales_l[j] = src_sl[4*i + j];
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_convert_block_iq4_xs_noshuffle(
+)"
+R"(    global struct block_iq4_xs * src0,
+)"
+R"(    global ushort * dst_qs,
+)"
+R"(    global uint * dst_sl,
+)"
+R"(    global ushort * dst_sh,
+)"
+R"(    global half * dst_d,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst_d[i] = src0[i].d;
+)"
+R"(    dst_sh[i] = src0[i].scales_h;
+)"
+R"(    dst_sl[i] = as_uint(vload4(0, src0[i].scales_l));
+)"
+R"(    for (int sb = 0; sb < 8; ++sb) {
+)"
+R"(        for (int u = 0; u < 8; ++u) {
+)"
+R"(            ushort q = 0;
+)"
+R"(            for (int j = 0; j < 4; ++j) {
+)"
+R"(                uchar v = src0[i].qs[16*sb + 4*(u & 3) + j];
+)"
+R"(                q |= (ushort)(((v >> (4*(u >> 2))) & 15) << (4*j));
+)"
+R"(            }
+)"
+R"(            dst_qs[64*i + 8*sb + u] = q;
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
+R"(kernel void kernel_restore_block_iq4_xs_noshuffle(
+)"
+R"(    global ushort * src_qs,
+)"
+R"(    global uint * src_sl,
+)"
+R"(    global ushort * src_sh,
+)"
+R"(    global half * src_d,
+)"
+R"(    global struct block_iq4_xs * dst,
+)"
+R"(    ulong n_blocks
+)"
+R"() {
+)"
+R"(    const ulong i = get_global_id(0);
+)"
+R"(    if (i >= n_blocks) { return; }
+)"
+R"(    dst[i].d = src_d[i];
+)"
+R"(    dst[i].scales_h = src_sh[i];
+)"
+R"(    vstore4(as_uchar4(src_sl[i]), 0, dst[i].scales_l);
+)"
+R"(    for (int sb = 0; sb < 8; ++sb) {
+)"
+R"(        for (int j = 0; j < 16; ++j) {
+)"
+R"(            const int shift = 4*(j & 3);
+)"
+R"(            const ushort lo = src_qs[64*i + 8*sb + j/4];
+)"
+R"(            const ushort hi = src_qs[64*i + 8*sb + j/4 + 4];
+)"
+R"(            dst[i].qs[16*sb + j] = (uchar)(((lo >> shift) & 15) | (((hi >> shift) & 15) << 4));
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(}
+)"

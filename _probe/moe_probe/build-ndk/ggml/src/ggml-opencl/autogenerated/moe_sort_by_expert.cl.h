@@ -38,6 +38,12 @@ R"(
 )"
 R"(    int expert_id = input[n * n_experts + k];
 )"
+R"(    if (expert_id == -1) { // skipped slot, owned by no expert
+)"
+R"(        return;
+)"
+R"(    }
+)"
 R"(    atomic_inc(&hist[expert_id]);
 )"
 R"(}
@@ -127,6 +133,12 @@ R"(    }
 R"(
 )"
 R"(    int val = input[n * n_experts + k];
+)"
+R"(    if (val == -1) { // skipped slot, owned by no expert
+)"
+R"(        return;
+)"
+R"(    }
 )"
 R"(
 )"

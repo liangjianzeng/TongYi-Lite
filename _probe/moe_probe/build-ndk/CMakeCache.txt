@@ -466,6 +466,9 @@ GGML_HIP_NO_VMM:BOOL=ON
 //ggml: use ROCm Collective Comm. Library
 GGML_HIP_RCCL:BOOL=OFF
 
+//ggml: use HRX (experimental)
+GGML_HRX:BOOL=OFF
+
 //Location of header  files
 GGML_INCLUDE_INSTALL_DIR:PATH=include
 
@@ -520,6 +523,9 @@ GGML_NATIVE:BOOL=OFF
 //ggml: use OpenCL
 GGML_OPENCL:BOOL=ON
 
+//ggml: fetch the Adreno binary kernel library
+GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH:BOOL=ON
+
 //ggml: embed kernels
 GGML_OPENCL_EMBED_KERNELS:BOOL=ON
 
@@ -528,6 +534,9 @@ GGML_OPENCL_PROFILING:BOOL=OFF
 
 //ggml: OpenCL API version to target
 GGML_OPENCL_TARGET_VERSION:STRING=300
+
+//ggml: load the Adreno binary kernel library
+GGML_OPENCL_USE_ADRENO_BIN_KERNELS:BOOL=ON
 
 //ggml: use optimized kernels for Adreno
 GGML_OPENCL_USE_ADRENO_KERNELS:BOOL=ON
@@ -608,6 +617,9 @@ GGML_SYCL_HOST_MEM_FALLBACK:BOOL=ON
 //ggml: use Level Zero API in SYCL backend
 GGML_SYCL_SUPPORT_LEVEL_ZERO_API:BOOL=ON
 
+//ggml: build the XMX (DPAS) code paths in the SYCL backend
+GGML_SYCL_SUPPORT_XMX:BOOL=ON
+
 //ggml: sycl target device
 GGML_SYCL_TARGET:STRING=INTEL
 
@@ -637,6 +649,9 @@ GGML_VULKAN_SHADERS_GEN_TOOLCHAIN:FILEPATH=
 
 //ggml: enable Vulkan shader debug info
 GGML_VULKAN_SHADER_DEBUG_INFO:BOOL=OFF
+
+//ggml: override the SPIRV-Headers include directory
+GGML_VULKAN_SPIRV_INCLUDE_DIR:PATH=
 
 //ggml: enable Vulkan validation
 GGML_VULKAN_VALIDATE:BOOL=OFF
@@ -707,8 +722,11 @@ LLAMA_BUILD_TESTS:BOOL=OFF
 //llama: build tools
 LLAMA_BUILD_TOOLS:BOOL=OFF
 
-//llama: build the embedded Web UI for server
+//llama: build Llama Chat, the embedded chat app, for server
 LLAMA_BUILD_UI:BOOL=OFF
+
+//llama: include the llama-connect tool (downloads a prebuilt binary)
+LLAMA_CONNECT:BOOL=OFF
 
 LLAMA_CURL:BOOL=OFF
 

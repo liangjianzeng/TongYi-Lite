@@ -376,7 +376,7 @@ R"(        global half   * dm = blk_dm + ib;
 )"
 R"(
 )"
-R"(        for (int row = 0; row < N_DST; row++) {
+R"(        for (int row = 0; row < N_DST && first_row + row < ne01; row++) {
 )"
 R"(            sc16[0] = sc[0] & kmask1;
 )"

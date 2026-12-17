@@ -390,3 +390,125 @@ R"(    if (lane == 0) dst[(ulong)n * (uint)stride_d + m] = red[0];
 )"
 R"(}
 )"
+R"(
+)"
+R"(// Reuse each weight row across the narrow batch, with one accumulator per column.
+)"
+R"(kernel void kernel_gemv_f32_f32_mcr(
+)"
+R"(    global const float * src0, ulong offset0,
+)"
+R"(    global const float * src1, ulong offset1,
+)"
+R"(    global float * dst,  ulong offsetd,
+)"
+R"(    int ne00,        // K
+)"
+R"(    int ne01,        // M
+)"
+R"(    int ne11,        // N, 2..8
+)"
+R"(    int stride_a,
+)"
+R"(    int stride_b,
+)"
+R"(    int stride_d,
+)"
+R"(    int lpr_log2    // lanes per row = 1 << lpr_log2
+)"
+R"() {
+)"
+R"(    src0 = (global const float*)((global const char*)src0 + offset0);
+)"
+R"(    src1 = (global const float*)((global const char*)src1 + offset1);
+)"
+R"(    dst  = (global float*)((global char*)dst  + offsetd);
+)"
+R"(
+)"
+R"(    const uint lane = get_local_id(0);
+)"
+R"(    const uint lpr  = 1u << lpr_log2;
+)"
+R"(    const uint l    = lane & (lpr - 1);
+)"
+R"(    const uint mr   = get_group_id(0) * (64u >> lpr_log2) + (lane >> lpr_log2);
+)"
+R"(    const bool valid = mr < (uint)ne01;
+)"
+R"(    // Keep padded rows in the local-memory barriers.
+)"
+R"(    const uint m    = valid ? mr : (uint)ne01 - 1;
+)"
+R"(
+)"
+R"(    global const float4 * wrow = (global const float4*)(src0 + (ulong)m * (uint)stride_a);
+)"
+R"(    const uint k4 = (uint)ne00 >> 2;
+)"
+R"(
+)"
+R"(    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+)"
+R"(    for (uint k = l; k < k4; k += lpr) {
+)"
+R"(        const float4 w = wrow[k];
+)"
+R"(        #pragma unroll
+)"
+R"(        for (int n = 0; n < 8; n++) {
+)"
+R"(            if (n < ne11) {
+)"
+R"(                acc[n] += dot(w, ((global const float4*)(src1 + (ulong)n * (uint)stride_b))[k]);
+)"
+R"(            }
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    local float red[8 * 64];
+)"
+R"(    #pragma unroll
+)"
+R"(    for (int n = 0; n < 8; n++) {
+)"
+R"(        red[n * 64 + lane] = acc[n];
+)"
+R"(    }
+)"
+R"(    barrier(CLK_LOCAL_MEM_FENCE);
+)"
+R"(    for (uint s = lpr >> 1; s > 0; s >>= 1) {
+)"
+R"(        if (l < s) {
+)"
+R"(            #pragma unroll
+)"
+R"(            for (int n = 0; n < 8; n++) {
+)"
+R"(                red[n * 64 + lane] += red[n * 64 + lane + s];
+)"
+R"(            }
+)"
+R"(        }
+)"
+R"(        barrier(CLK_LOCAL_MEM_FENCE);
+)"
+R"(    }
+)"
+R"(    if (l == 0 && valid) {
+)"
+R"(        for (int n = 0; n < ne11; n++) {
+)"
+R"(            dst[(ulong)n * (uint)stride_d + m] = red[n * 64 + lane];
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(}
+)"

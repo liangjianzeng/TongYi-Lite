@@ -258,3 +258,137 @@ R"(    }
 )"
 R"(}
 )"
+R"(
+)"
+R"(// Each group computes two rows and four columns, with 32 lanes per row.
+)"
+R"(kernel void kernel_mul_mv_f32_f32_r2(
+)"
+R"(        global const char * src0,
+)"
+R"(        ulong offset0,
+)"
+R"(        global const char * src1,
+)"
+R"(        ulong offset1,
+)"
+R"(        global float * dst,
+)"
+R"(        ulong offsetd,
+)"
+R"(        int ne00,
+)"
+R"(        int ne01,
+)"
+R"(        int ne02,
+)"
+R"(        ulong nb00,
+)"
+R"(        ulong nb01,
+)"
+R"(        ulong nb02,
+)"
+R"(        ulong nb03,
+)"
+R"(        int ne10,
+)"
+R"(        int ne11,
+)"
+R"(        int ne12,
+)"
+R"(        ulong nb10,
+)"
+R"(        ulong nb11,
+)"
+R"(        ulong nb12,
+)"
+R"(        ulong nb13,
+)"
+R"(        int ne0,
+)"
+R"(        int ne1,
+)"
+R"(        int r2,
+)"
+R"(        int r3
+)"
+R"() {
+)"
+R"(    src0 += offset0;
+)"
+R"(    src1 += offset1;
+)"
+R"(    dst = (global float *)((global char *)dst + offsetd);
+)"
+R"(
+)"
+R"(    const int lid = get_local_id(0);
+)"
+R"(    const int lane = lid % 32;
+)"
+R"(    const int row = get_group_id(0)*2 + lid/32;
+)"
+R"(    const int col = get_group_id(1)*4;
+)"
+R"(    const int im = get_group_id(2);
+)"
+R"(    const int i12 = im % ne12;
+)"
+R"(    const int i13 = im / ne12;
+)"
+R"(    global const float4 * x = (global const float4 *)(src0 + min(row, ne01 - 1)*nb01 + (i12/r2)*nb02 + (i13/r3)*nb03);
+)"
+R"(    global const char * y = src1 + col*nb11 + i12*nb12 + i13*nb13;
+)"
+R"(
+)"
+R"(    float4 sum = 0.0f;
+)"
+R"(    for (int i = lane; i < ne00/4; i += 32) {
+)"
+R"(        const float4 xv = x[i];
+)"
+R"(        if (col + 0 < ne11) sum.s0 += dot(xv, ((global const float4 *)(y + 0*nb11))[i]);
+)"
+R"(        if (col + 1 < ne11) sum.s1 += dot(xv, ((global const float4 *)(y + 1*nb11))[i]);
+)"
+R"(        if (col + 2 < ne11) sum.s2 += dot(xv, ((global const float4 *)(y + 2*nb11))[i]);
+)"
+R"(        if (col + 3 < ne11) sum.s3 += dot(xv, ((global const float4 *)(y + 3*nb11))[i]);
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    local float4 part[64];
+)"
+R"(    part[lid] = sum;
+)"
+R"(    barrier(CLK_LOCAL_MEM_FENCE);
+)"
+R"(    for (int s = 16; s > 0; s /= 2) {
+)"
+R"(        if (lane < s) {
+)"
+R"(            part[lid] += part[lid + s];
+)"
+R"(        }
+)"
+R"(        barrier(CLK_LOCAL_MEM_FENCE);
+)"
+R"(    }
+)"
+R"(    if (lane == 0 && row < ne01) {
+)"
+R"(        if (col + 0 < ne11) dst[im*ne1*ne0 + (col + 0)*ne0 + row] = part[lid].s0;
+)"
+R"(        if (col + 1 < ne11) dst[im*ne1*ne0 + (col + 1)*ne0 + row] = part[lid].s1;
+)"
+R"(        if (col + 2 < ne11) dst[im*ne1*ne0 + (col + 2)*ne0 + row] = part[lid].s2;
+)"
+R"(        if (col + 3 < ne11) dst[im*ne1*ne0 + (col + 3)*ne0 + row] = part[lid].s3;
+)"
+R"(    }
+)"
+R"(}
+)"

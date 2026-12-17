@@ -64,7 +64,11 @@ R"(// broadcast as integer, cast back — bitwise identical, subgroup-uniform.
 )"
 R"(#define QK1_0 128
 )"
+R"(#ifndef N_SIMDGROUP
+)"
 R"(#define N_SIMDGROUP 4
+)"
+R"(#endif
 )"
 R"(
 )"
@@ -292,23 +296,31 @@ R"(    }
 )"
 R"(
 )"
-R"(    // reduction in local memory, assumes #wave = N_SIMDGROUP = 4
+R"(#if N_SIMDGROUP > 1
 )"
-R"(    local float reduceLM[SIMDGROUP_WIDTH * 3];
+R"(    // Sum the K slices from the other subgroups.
 )"
-R"(    if (groupId == 1) reduceLM[SIMDGROUP_WIDTH * 0 + slid] = totalSum;
+R"(    local float reduceLM[SIMDGROUP_WIDTH * (N_SIMDGROUP - 1)];
 )"
-R"(    if (groupId == 2) reduceLM[SIMDGROUP_WIDTH * 1 + slid] = totalSum;
+R"(    if (groupId > 0) {
 )"
-R"(    if (groupId == 3) reduceLM[SIMDGROUP_WIDTH * 2 + slid] = totalSum;
+R"(        reduceLM[SIMDGROUP_WIDTH * (groupId - 1) + slid] = totalSum;
+)"
+R"(    }
 )"
 R"(    barrier(CLK_LOCAL_MEM_FENCE);
 )"
-R"(    if (groupId == 0) totalSum += reduceLM[SIMDGROUP_WIDTH * 0 + slid];
+R"(    if (groupId == 0) {
 )"
-R"(    if (groupId == 0) totalSum += reduceLM[SIMDGROUP_WIDTH * 1 + slid];
+R"(        for (uint w = 0; w < N_SIMDGROUP - 1; ++w) {
 )"
-R"(    if (groupId == 0) totalSum += reduceLM[SIMDGROUP_WIDTH * 2 + slid];
+R"(            totalSum += reduceLM[SIMDGROUP_WIDTH * w + slid];
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(#endif
 )"
 R"(
 )"
@@ -324,7 +336,11 @@ R"(        // row ne01 and would overrun dst into the adjacent tensor. No-op / b
 )"
 R"(        // when ne01 is wave-aligned (no padding).
 )"
-R"(        if (gid < M) dst[gid] = totalSum;
+R"(        if (gid < M) {
+)"
+R"(            dst[gid] = totalSum;
+)"
+R"(        }
 )"
 R"(    }
 )"

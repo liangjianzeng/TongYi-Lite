@@ -74,6 +74,12 @@ R"(    dst  = (global float *)((global char *)dst  + offsetd);
 )"
 R"(
 )"
+R"(    src0 += get_group_id(1) * ne;
+)"
+R"(    dst  += get_group_id(1) * ne;
+)"
+R"(
+)"
 R"(    int start = get_group_id(0) * group_size;
 )"
 R"(    int end   = start + group_size;

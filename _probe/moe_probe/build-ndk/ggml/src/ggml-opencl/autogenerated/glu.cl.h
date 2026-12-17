@@ -488,6 +488,82 @@ R"(}
 )"
 R"(
 )"
+R"(kernel void kernel_swiglu_oai_f16(
+)"
+R"(    global char * src0,
+)"
+R"(    ulong         offset0,
+)"
+R"(    global char * src1,
+)"
+R"(    ulong         offset1,
+)"
+R"(    global char * dst,
+)"
+R"(    ulong         offsetd,
+)"
+R"(    ulong         nb01,
+)"
+R"(    ulong         nb11,
+)"
+R"(    int           ne0,
+)"
+R"(    ulong         nb1,
+)"
+R"(    int           ne00_off,
+)"
+R"(    int           ne10_off,
+)"
+R"(    float         limit,
+)"
+R"(    float         alpha
+)"
+R"() {
+)"
+R"(    src0 = (global char*)((global char*)src0 + offset0);
+)"
+R"(    src1 = (global char*)((global char*)src1 + offset1);
+)"
+R"(    dst  = (global char*)((global char*)dst  + offsetd);
+)"
+R"(
+)"
+R"(    global half * src0_row = (global half *) ((global char *) src0 + get_group_id(0)*nb01) + ne00_off;
+)"
+R"(    global half * src1_row = (global half *) ((global char *) src1 + get_group_id(0)*nb11) + ne10_off;
+)"
+R"(    global half * dst_row  = (global half *) ((global char *) dst  + get_group_id(0)*nb1);
+)"
+R"(
+)"
+R"(    for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+)"
+R"(        float x0 = src0_row[i0];
+)"
+R"(        float x1 = src1_row[i0];
+)"
+R"(
+)"
+R"(        x0 = min(x0, limit);
+)"
+R"(        x1 = max(min(x1, limit), -limit);
+)"
+R"(
+)"
+R"(        float out_glu = x0 / (1.0f + exp(-x0 * alpha));
+)"
+R"(        out_glu = out_glu * (1.0f + x1);
+)"
+R"(
+)"
+R"(        dst_row[i0] = out_glu;
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(
+)"
 R"(//------------------------------------------------------------------------------
 )"
 R"(// swiglu_clamp

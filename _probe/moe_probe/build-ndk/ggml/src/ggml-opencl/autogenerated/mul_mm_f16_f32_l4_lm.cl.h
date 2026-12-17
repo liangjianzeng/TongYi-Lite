@@ -10,17 +10,33 @@ R"(
 )"
 R"(#define BM 64
 )"
+R"(#ifndef BN
+)"
 R"(#define BN 64
+)"
+R"(#endif
 )"
 R"(#define BK 16
 )"
 R"(#define TM 4
 )"
+R"(#ifndef TN
+)"
 R"(#define TN 8
+)"
+R"(#endif
 )"
 R"(
 )"
-R"(kernel void kernel_mul_mm_f16_f32_l4_lm(
+R"(#ifndef KERNEL_NAME_LM
+)"
+R"(#define KERNEL_NAME_LM kernel_mul_mm_f16_f32_l4_lm
+)"
+R"(#endif
+)"
+R"(
+)"
+R"(kernel void KERNEL_NAME_LM(
 )"
 R"(    global half4 * src0,
 )"
@@ -188,7 +204,9 @@ R"(        }
 )"
 R"(
 )"
-R"(        for (int l = 0; l < BN; l += loadstride_b) {
+R"(        // BN=8 uses only the threads that load a column inside the tile.
+)"
+R"(        for (int l = 0; loadc_b + l < BN; l += loadstride_b) {
 )"
 R"(            if (ic*BN + loadc_b + l < ne11) {
 )"

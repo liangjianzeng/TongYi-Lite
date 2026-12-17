@@ -86,9 +86,15 @@ R"(    for (int e = 0; e < k; ++e) {
 )"
 R"(        const int i11 = *((__global const int *)(I + (ulong)e*sizeof(int)));
 )"
-R"(        __global const float * Brow = (__global const float *)(B + (ulong)i11*nb_b1) + r4*4u;
+R"(        float4 v = vload4(0, E + (uint)e*e1);
 )"
-R"(        const float4 v = vload4(0, E + (uint)e*e1) + vload4(0, Brow);
+R"(        if (i11 != -1) {
+)"
+R"(            __global const float * Brow = (__global const float *)(B + (ulong)i11*nb_b1) + r4*4u;
+)"
+R"(            v += vload4(0, Brow);
+)"
+R"(        }
 )"
 R"(        acc = mad(v, (float4)(W[(uint)e*w1]), acc);
 )"
