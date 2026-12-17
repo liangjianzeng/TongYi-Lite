@@ -21395,27 +21395,6 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         }
     }
 
-    // [tongyi R9 2026-12-17] gemm 平面预建：GGML_OPENCL_MOE_GEMM=1 时，MoE 3D
-    // iq3_xxs 张量整块写入后即刻建 {qs,sas,d} k-major 平面——一次性 ensure 成本
-    // （convert+160×3 转置/张量，blocking）从首条 prompt 的首次 dispatch 前移到
-    // 模型加载期，防"首 tok 更慢"。非整块写（分片）跳过；dispatch 侧 lazy 兜底。
-    if (tensor->type == GGML_TYPE_IQ3_XXS && tensor->ne[2] > 1 && tensor->ne[3] == 1 &&
-            (size_t)size == ggml_nbytes(tensor)) {
-        static const bool i3_gemm_pre = [] {
-            const char * e = getenv("GGML_OPENCL_MOE_GEMM");
-            return e && e[0] != '0';
-        }();
-        if (i3_gemm_pre) {
-            ggml_tensor_extra_cl * xe = (ggml_tensor_extra_cl *)tensor->extra;
-            const int Kd = (int)tensor->ne[0], Md = (int)tensor->ne[1], Ed = (int)tensor->ne[2];
-            if (xe && xe->data_device && Kd % 256 == 0 && Md % 64 == 0 && Ed <= 512) {
-                tyl_i3x_ensure_planes(backend_ctx, tensor, xe->data_device,
-                        (cl_ulong)(xe->offset + tensor->view_offs), (cl_ulong)size,
-                        Kd, Md, Ed);
-            }
-        }
-    }
-
     GGML_UNUSED(buffer);
 }
 
@@ -36358,6 +36337,22 @@ static ggml_backend_opencl_context::ggml_cl_i3x_planes * tyl_i3x_ensure_planes(
     if (!bctx->kernel_convert_block_iq3_xxs || (K % 256) != 0) {
         return nullptr;
     }
+    // [tongyi R9 止血 2026-12-18] 平面 = 权重全量副本（98B/blk≈raw 本身）。整模
+    // 68 专家张量 ≈ +6.4GB —— K90 app 装全模型即 OOM 崩（probe 2-3 张测不出=
+    // 昨日金标绿的盲区，记账）。总预算闸：超限拒建走 gemv。正解=核改 raw 直读
+    // （q4_K gemm 家族同款块行主序寻址，零额外内存），见台账 R9-RAW-DIRECT。
+    static const size_t I3X_PLANE_BUDGET = 1536ull << 20;  // 1.5 GiB
+    static size_t i3x_plane_bytes_total = 0;
+    const size_t need = (size_t)E * M * K * (1.0/4 + 1.0/8 + 1.0/128);
+    if (i3x_plane_bytes_total + need > I3X_PLANE_BUDGET) {
+        static bool warned = false;
+        if (!warned) { warned = true;
+            GGML_LOG_INFO("%s: [R9] gemm plane budget full (%zu MiB) - %s falls back to gemv\n",
+                __func__, i3x_plane_bytes_total >> 20, soa->name ? soa->name : "?");
+        }
+        return nullptr;
+    }
+    i3x_plane_bytes_total += need;
     const size_t n_blk  = (size_t)E * M * K / 256;
     const size_t sz_qs  = n_blk * 64, sz_sas = n_blk * 32, sz_d = n_blk * 2;
     cl_int err;
@@ -36726,10 +36721,14 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 backend_ctx->kernel_moe_i3x_tilebase &&
                 backend_ctx->kernel_moe_i3x_scatter &&
                 backend_ctx->kernel_moe_reorder_b) {
+            // [tongyi R9 v3 RAW-DIRECT] 权重 raw 直读（核内块行主序寻址），零额外
+            // 内存。v2 平面版判死：平面=权重全量副本，整模 +6.4GB → K90 app OOM。
             const cl_ulong i3_raw_nb = (cl_ulong)i3_E * i3_M * i3_K / 256 * 98;
-            auto * i3p = tyl_i3x_ensure_planes(backend_ctx, soa0, i3_src0_raw,
-                    i3_src0_off, i3_raw_nb, i3_K, i3_M, i3_E);
-            if (i3p) {
+            {
+            cl_mem i3_raw_sub;
+            cl_buffer_region i3_rr = { (size_t)i3_src0_off, (size_t)i3_raw_nb };
+            CL_CHECK((i3_raw_sub = clCreateSubBuffer(i3_src0_raw, CL_MEM_READ_ONLY,
+                    CL_BUFFER_CREATE_TYPE_REGION, &i3_rr, &err), err));
                 // 1) perm：与 gemv 臂同源（R6 计数排序，8 对齐洞填 0——R8 遗产）
                 cl_mem i3_perm_sub = nullptr, i3_perm_g = nullptr;
                 i3_perm_sub = tyl_moe_sort_build(backend_ctx, dst, extra2->data_device,
@@ -36853,9 +36852,7 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                     cl_kernel k = backend_ctx->kernel_gemm_moe_iq3_xxs_f32; cl_uint ka = 0;
                     const cl_uint K_u = (cl_uint)i3_K, M_u = (cl_uint)i3_M;
                     const cl_uint ragged = 1, skip = 8;
-                    CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i3p->qs));
-                    CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i3p->sas));
-                    CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i3p->d));
+                    CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i3_raw_sub));
                     CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i3_grid_img));
                     CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &s1_img));
                     CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &pr_b));
@@ -36872,6 +36869,7 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 }
                 CL_CHECK(clReleaseMemObject(dst_img));
                 CL_CHECK(clReleaseMemObject(sdst_b));
+                CL_CHECK(clReleaseMemObject(i3_raw_sub));
                 CL_CHECK(clReleaseMemObject(s1_img));
                 CL_CHECK(clReleaseMemObject(s1_b));
                 CL_CHECK(clReleaseMemObject(sc_b));
