@@ -2018,6 +2018,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemv_q3_k_f32 = nullptr;      // [tongyi R-284 2026-11-05] dense q3_K decode GEMV (same planes, E=1)
     cl_kernel kernel_mul_mat_id_iq4_xs_f32_batched;  // [tongyi M1 2026-10-25] batched MoE gather (iq4_xs, G-733 M1)
     cl_kernel kernel_mul_mat_id_iq3_xxs_f32_batched = nullptr;  // [tongyi 2026-12-17] batched MoE gather (iq3_xxs, S1 归因③)
+    cl_kernel kernel_mul_mat_id_iq3_xxs_f32_tiled = nullptr;    // [tongyi R8 2026-12-17] token-tiled 版（prefill 战役）
     cl_kernel kernel_mul_mat_id_iq3_s_f32_batched = nullptr;    // [tongyi 2026-12-17] batched MoE gather (iq3_s, R1 全GPU)
     cl_kernel kernel_mul_mat_id_q5_k_f32_batched = nullptr;     // [tongyi 2026-12-17] batched MoE gather (q5_K, R3 全GPU)
 
@@ -8294,6 +8295,24 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #endif
         cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_iq3xxs_m1.c_str(), i3_m1_opts.c_str());
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_batched = clCreateKernel(prog, "kernel_mul_mat_id_iq3_xxs_f32_batched", &err), err));
+        CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+    // gemv_moe_iq3_xxs_tiled
+    {
+        // [tongyi R8 2026-12-17] token-tile 复用版（台账 R7-KERNEL：gemv 核 tok512 下
+        // ALU-bound 154ms/形，UNI 同专家仍 140ms → 非 L2 病）。E031 同源纪律：独立
+        // program、最小 opts；派发侧 GGML_OPENCL_MOE_TILED=1 才走（默认旧核）。
+        std::string i3_t_opts = std::string("-cl-std=") + opencl_c_std + " -cl-mad-enable";
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src_CL_iq3xxs_t {
+            #include "gemv_moe_iq3_xxs_tiled.cl.h"
+        };
+#else
+        const std::string kernel_src_CL_iq3xxs_t = read_file("gemv_moe_iq3_xxs_tiled.cl");
+#endif
+        cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_iq3xxs_t.c_str(), i3_t_opts.c_str());
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_tiled = clCreateKernel(prog, "kernel_mul_mat_id_iq3_xxs_f32_tiled", &err), err));
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -36151,7 +36170,10 @@ static cl_mem tyl_moe_sort_build(ggml_backend_opencl_context * backend_ctx,
     }
     const size_t hist_bytes  = ((size_t)n_experts + 1) * sizeof(cl_int);
     const size_t perm_origin = (hist_bytes + 255) & ~(size_t)255;   // Adreno base-align
-    const size_t need = perm_origin + (size_t)n_cols * sizeof(cl_int);
+    // [R8 v4] perm 表长 8 对齐（tiled 核 TILE 组读 perm[colp+q] 不越界）；洞填 0
+    // （列 0 = 合法列，tiled 核越界 lane 有 guard，冗余值无人读）。
+    const int    n_cols_al = (n_cols + 7) & ~7;
+    const size_t need = perm_origin + (size_t)n_cols_al * sizeof(cl_int);
     if (backend_ctx->moe_sort_cap < need) {
         if (backend_ctx->moe_sort_buf) {
             CL_CHECK(clReleaseMemObject(backend_ctx->moe_sort_buf));
@@ -36167,6 +36189,8 @@ static cl_mem tyl_moe_sort_build(ggml_backend_opencl_context * backend_ctx,
     const cl_int zero  = 0;
     CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, sort_buf, &zero,
             sizeof(cl_int), 0, hist_bytes, 0, NULL, NULL));
+    CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, sort_buf, &zero,
+            sizeof(cl_int), perm_origin, (size_t)n_cols_al * sizeof(cl_int), 0, NULL, NULL));
     cl_uint a = 0;
     CL_CHECK(clSetKernelArg(kh, a++, sizeof(cl_mem), &sort_buf));
     CL_CHECK(clSetKernelArg(kh, a++, sizeof(cl_mem), &ids_mem));
@@ -36187,7 +36211,7 @@ static cl_mem tyl_moe_sort_build(ggml_backend_opencl_context * backend_ctx,
     backend_ctx->enqueue_ndrange_kernel(ks, 1, &gws_one, &lws_one, dst);
     cl_buffer_region region;
     region.origin = perm_origin;
-    region.size   = (size_t)n_cols * sizeof(cl_int);
+    region.size   = (size_t)n_cols_al * sizeof(cl_int);
     cl_mem perm_sub = nullptr;
     CL_CHECK((perm_sub = clCreateSubBuffer(sort_buf, 0, CL_BUFFER_CREATE_TYPE_REGION,
             &region, &err), err));
@@ -36530,6 +36554,17 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         int      i3_ids_off = (int)((extra2->offset + src2->view_offs) / sizeof(int));
         cl_ulong i3_dst_base = (cl_ulong)(extrad->offset + dst->view_offs);
         cl_kernel ki3 = backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_batched;
+        // [tongyi R8 2026-12-17] tiled 核（token-tile 解码复用，prefill 战役主武器）：
+        // GGML_OPENCL_MOE_TILED=1 且大 batch 才走；参数表与 gemv 版逐位同。
+        static const bool moe_tiled_en = [] {
+            const char * e = getenv("GGML_OPENCL_MOE_TILED");
+            return e && e[0] == '1';
+        }();
+        const bool i3_tiled = moe_tiled_en && i3_tok > 1 &&
+                              backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_tiled != nullptr;
+        if (i3_tiled) {
+            ki3 = backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_tiled;
+        }
         cl_uint ka = 0;
         CL_CHECK(clSetKernelArg(ki3, ka++, sizeof(cl_mem),  &i3_src0_raw));
         CL_CHECK(clSetKernelArg(ki3, ka++, sizeof(cl_ulong), &i3_src0_off));
@@ -36563,6 +36598,14 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         // 显式 local（Adreno 对 2D 网格 + NULL local 有挂死前科）
         size_t i3_gws[2] = { (size_t)i3_cols, (size_t)i3_M };
         size_t i3_lws[2] = { (i3_cols < 8) ? (size_t)i3_cols : 8, 4 };
+        if (i3_tiled) {
+            // v5：grid 两维对调（dim0=m 快维 → 同 col 相邻 m 并发，y 列 L1/L2 复用；
+            // dim1=perm col 段）。lws 显式（2D NULL 挂死判例），cols 8 对齐（perm 洞填 0）。
+            i3_gws[0] = (size_t)i3_M;
+            i3_lws[0] = 8;
+            i3_gws[1] = (size_t)((i3_cols + 7) & ~7);
+            i3_lws[1] = 4;
+        }
         backend_ctx->enqueue_ndrange_kernel(ki3, 2, i3_gws, i3_lws, dst);
         if (i3_perm_sub) { CL_CHECK(clReleaseMemObject(i3_perm_sub)); }
         if (i3_b_owned) {
