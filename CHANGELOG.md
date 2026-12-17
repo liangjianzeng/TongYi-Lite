@@ -10,6 +10,16 @@
 
 ### Added
 
+- **OpenCL batched MoE prefill L2 复用 perm（R6，2026-12-17）**：raw batched 三型
+  （iq3_xxs/iq3_s/q5_K）prefill 图接 q3_K P3 同款专家分桶排序（`tyl_moe_sort_build`：
+  hist/scan/scatter 三件套，每图列序按专家聚簇 → 同专家权重块 L2 复用）；decode 臂传
+  backend 常驻恒等表——**核侧 perm 永不为 NULL**（E031.47 perm-miscompile 判例绕行，
+  对照 q4_0/q4_K 撤参数旧案）；A/B 开关 `GGML_OPENCL_MOE_PERM=0`=恒等（逐字节旧行为）。
+  K90 金标 39 形状 0 FAIL，3 个新 tok64 大 batch 形状 `worst over 512 slots` **GPU
+  NMSE=0.000000**；同 app A/B：prefill 37.5s vs 35.5s（噪声级，8-token 实际批上排序无肉），
+  **perm 保留**（decode 零扰动 + 真大 batch 白赚）。战役翻案入册（R6-OVERTURN）：用户
+  "prefill 才 20"体感 = **UI t/s 口径（输出÷总耗时，prefill 计入）+ 首 Tok 50-66s 空窗**，
+  prefill 批图吞吐与 decode 11.4-11.7 tok/s 均无灾难；后续战场 = 首 Token 体验专项。
 - **OpenCL batched MoE 收 IQ3_S + Q5_K 量化（R1/R3 全 GPU 收官，2026-12-17）**：新内核
   `kernel_mul_mat_id_iq3_s_f32_batched`（`[E][M][K/256×110B]`）与
   `kernel_mul_mat_id_q5_k_f32_batched`（`[E][M][K/256×176B]`，SoA 平面免装填、raw 块直读）入列
