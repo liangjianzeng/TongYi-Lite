@@ -437,6 +437,7 @@ set(GGML_OPENCL_KERNELS
     gemv_moe_iq3_xxs_batched
     gemv_moe_iq3_xxs_tiled
     gemm_moe_iq3_xxs_f32
+    moe_i3x_pack
     gemv_moe_iq3_s_batched
     gemv_moe_q5_k_batched
     gemv_noshuffle_ptq1_0_f32

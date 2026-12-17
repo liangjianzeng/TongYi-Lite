@@ -257,8 +257,15 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
             const int slot = t * n_used + j;
             std::vector<float> got(out.begin() + (size_t)slot * N, out.begin() + ((size_t)slot + 1) * N);
             std::vector<float> cref(cout_.begin() + (size_t)slot * N, cout_.begin() + ((size_t)slot + 1) * N);
-            worst_gpu = worst_gpu > nmse(got, ref[slot]) ? worst_gpu : nmse(got, ref[slot]);
+            const double g = nmse(got, ref[slot]);
+            worst_gpu = worst_gpu > g ? worst_gpu : g;
             worst_cpu = worst_cpu > nmse(cref, ref[slot]) ? worst_cpu : nmse(cref, ref[slot]);
+            if (getenv("MOE_PROBE_WORSTIDX") && g > 1e-4) {
+                int badm = 0;
+                for (int m = 0; m < N; ++m) if (fabsf(got[m]-ref[slot][m]) > 1e-2f*(1.0f+fabsf(ref[slot][m]))) badm++;
+                printf("  BAD slot t=%d j=%d (e=%d) badm=%d/%d nmse=%.4f\n",
+                       t, j, ids[t*n_used+j], badm, N, g);
+            }
         }
     }
     printf("worst over %d slots: GPU NMSE=%.6f  CPU NMSE=%.6f\n",
