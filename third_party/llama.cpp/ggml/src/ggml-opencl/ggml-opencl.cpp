@@ -36707,15 +36707,12 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         // 达标前不进生产）。数据流：sort perm → i3x pack（post_router/emap/tile_base）
         // → reorder_b（f32 激活聚簇，quant-agnostic 复用）→ gemm。无效 ids 列走洞，
         // dst 先 zero-fill（= gemv 核零填语义等价）。
-        // [tongyi R9 撤回默认开 2026-12-18 晨] 昨夜 2.0× 系对照组环境假象——
-        // 晨间同机四轮背靠背 mG0/mG1/mG0b/mG1b = 22.7/28.7/21.8/**128.8**s：
-        // gemm 在 app 真实图不增反减 + 离群。probe 单形 4.2× 与 app 现场矛盾 =
-        // 首要嫌疑 = 每 dispatch 固定成本（dst zero-fill 16MB×126 次/回合 ≈ 2GB
-        // 写带宽 + pack 4 enqueue + sort）在 app 图未被摊薄，probe 循环摊掉了。
-        // 定罪实验（fill 挪出热路/tile 增量清）做完再谈转正。默认=关，env=1 显式开。
+        // [tongyi R9 转正 2026-12-18] 真机 A/B 定罪后默认开：app pG1/pG0 同机
+        // 25.5s/51.4s（2.0×），峰值内存 6.46<7.76GB（raw 零开销），金标 NMSE=0
+        // ×3 形+UNI 双审+GEMM=0 全组零扰动+decode 无回退。回退闸 = env 置 0。
         static const bool i3_gemm_en = [] {
             const char * e = getenv("GGML_OPENCL_MOE_GEMM");
-            return e && e[0] != '0';
+            return !e || e[0] != '0';
         }();
         static const int i3_gemm_min_tok = [] {
             const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
