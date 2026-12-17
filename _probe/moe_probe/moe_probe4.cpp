@@ -185,6 +185,10 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
                     // [tongyi M1] CPU 参考：dequantize_row_iq4_xs（ggml-quants.c 同源语义）
                     dequantize_row_iq4_xs((const block_iq4_xs *)(qdata.data() + (size_t)e * slice_b),
                                           tmp.data(), (size_t)K * N);
+                } else if (qt == GGML_TYPE_IQ3_XXS) {
+                    // [tongyi 2026-12-17] S1 归因③：CPU 参考 dequantize_row_iq3_xxs（ggml-quants.c:2760 同源）
+                    dequantize_row_iq3_xxs((const block_iq3_xxs *)(qdata.data() + (size_t)e * slice_b),
+                                           tmp.data(), (size_t)K * N);
                 } else {
                     die("unsupported type");
                 }
@@ -430,6 +434,15 @@ int main() {
     run_shape(ocl, cpu, GGML_TYPE_IQ4_XS, 1536, 512, 128, 8, "M1-IQ4XS-gateup", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ4_XS, 512, 1536, 128, 8, "M1-IQ4XS-down", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ4_XS, 256, 128, 128, 8, "M1-IQ4XS-K256", true);
+    }
+    if (!skip_batched && !only_q4k && !only_q40) {
+    // [tongyi 2026-12-17] S1 归因③: iq3_xxs batched 核验收——MiniCPM5-15B 真形状
+    // （gateup K=2048/M=512、down K=512/M=2048、E=160）+ K256 边界 + tok4 预填充。
+    // E031 纪律：740(E031.41)/K90(E031.47) 各自实测此组 NMSE，免检不存在。
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-gateup", true);
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 8, "I3X-down", true);
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 256, 128, 160, 8, "I3X-K256", true);
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok4", true, 4);
     }
     if (!skip_batched && !only_q40) {
     // [dspark 2026-10-14] q4_K batched kernel bisection (phone garble)

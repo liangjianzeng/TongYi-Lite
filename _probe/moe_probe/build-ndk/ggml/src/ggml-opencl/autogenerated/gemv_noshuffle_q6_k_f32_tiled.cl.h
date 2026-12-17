@@ -210,15 +210,15 @@ R"(}
 )"
 R"(
 )"
-R"(// Multi-column (N=3) variant of the tiled q6_K decode GEMV, for the speculative/
+R"(// Multi-column (ne1 in [2..4]) variant of the tiled q6_K decode GEMV, for the
 )"
-R"(// MTP VERIFY lm_head/embed (ne1=3 = 2 drafts + 1 bonus). Identical tiled weight
+R"(// speculative/MTP VERIFY lm_head/embed (drafts + 1 bonus). Identical tiled weight
 )"
-R"(// layout + unpack as the ne1=1 kernel above; each WI computes 3 output columns,
+R"(// layout + unpack as the ne1=1 kernel above; each WI computes up to 4 output columns,
 )"
 R"(// streaming the (large) lm_head weight ONCE per superblock and reusing it across
 )"
-R"(// the 3 verify activation columns (dequant once per code, MAC into 3 accs). This
+R"(// the verify activation columns (dequant once per code, MAC into 4 accs). This
 )"
 R"(// is the lm_head analogue of the per-layer mc3 GEMV; the multiply order matches
 )"
@@ -248,7 +248,9 @@ R"(    ulong offsetd,
 )"
 R"(    int ne00,
 )"
-R"(    int ne01
+R"(    int ne01,
+)"
+R"(    int ne1
 )"
 R"() {
 )"
@@ -268,7 +270,17 @@ R"(    int col_stride = ne00 / 4;          // activation float4 pixels per colum
 )"
 R"(
 )"
-R"(    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
+R"(    // columns past ne1 re-read the last column and are not stored
+)"
+R"(    int col1 = min(1, ne1 - 1) * col_stride;
+)"
+R"(    int col2 = min(2, ne1 - 1) * col_stride;
+)"
+R"(    int col3 = min(3, ne1 - 1) * col_stride;
+)"
+R"(
+)"
+R"(    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 )"
 R"(
 )"
@@ -316,11 +328,13 @@ R"(        #pragma unroll
 )"
 R"(        for (int e4 = 0; e4 < 64; ++e4) {
 )"
-R"(            float4 a0 = read_imagef(src1, 0*col_stride + act_base + e4);
+R"(            float4 a0 = read_imagef(src1, act_base + e4);
 )"
-R"(            float4 a1 = read_imagef(src1, 1*col_stride + act_base + e4);
+R"(            float4 a1 = read_imagef(src1, col1 + act_base + e4);
 )"
-R"(            float4 a2 = read_imagef(src1, 2*col_stride + act_base + e4);
+R"(            float4 a2 = read_imagef(src1, col2 + act_base + e4);
+)"
+R"(            float4 a3 = read_imagef(src1, col3 + act_base + e4);
 )"
 R"(            #pragma unroll
 )"
@@ -344,11 +358,15 @@ R"(                float av1 = (t == 0) ? a1.x : (t == 1) ? a1.y : (t == 2) ? a1
 )"
 R"(                float av2 = (t == 0) ? a2.x : (t == 1) ? a2.y : (t == 2) ? a2.z : a2.w;
 )"
+R"(                float av3 = (t == 0) ? a3.x : (t == 1) ? a3.y : (t == 2) ? a3.z : a3.w;
+)"
 R"(                acc0 += w * av0;
 )"
 R"(                acc1 += w * av1;
 )"
 R"(                acc2 += w * av2;
+)"
+R"(                acc3 += w * av3;
 )"
 R"(            }
 )"
@@ -360,7 +378,7 @@ R"(
 )"
 R"(    local float4 reduce_lm[NSUBGROUPS * TILE_ROWS];
 )"
-R"(    reduce_lm[grp * TILE_ROWS + rit] = (float4)(acc0, acc1, acc2, 0.0f);
+R"(    reduce_lm[grp * TILE_ROWS + rit] = (float4)(acc0, acc1, acc2, acc3);
 )"
 R"(    barrier(CLK_LOCAL_MEM_FENCE);
 )"
@@ -378,13 +396,15 @@ R"(                     + reduce_lm[3 * TILE_ROWS + rit];
 )"
 R"(        dst = (global float*)((global char*)dst + offsetd);
 )"
-R"(        // dst column-major [ne01 rows x 3 cols]: (row, col) at col*ne01 + row
+R"(        // dst column-major [ne01 rows x ne1 cols]: (row, col) at col*ne01 + row
 )"
 R"(        dst[0*ne01 + row] = total.x;
 )"
 R"(        dst[1*ne01 + row] = total.y;
 )"
-R"(        dst[2*ne01 + row] = total.z;
+R"(        if (ne1 > 2) dst[2*ne01 + row] = total.z;
+)"
+R"(        if (ne1 > 3) dst[3*ne01 + row] = total.w;
 )"
 R"(    }
 )"

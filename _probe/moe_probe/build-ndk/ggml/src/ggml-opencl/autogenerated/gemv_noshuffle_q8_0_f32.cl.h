@@ -458,6 +458,170 @@ R"(}
 )"
 R"(
 )"
+R"(// Multi-column (n_cols in [2..4]) variant of the decode GEMV below, for the spec/MTP
+)"
+R"(// verify batch: each block's weights are loaded once and reused across the columns.
+)"
+R"(// Per column the operand order matches the decode GEMV.
+)"
+R"(#define MC_COL_Q8_0(ts, c) \
+)"
+R"(    { if (slid < 4) { regB.s0123 = read_imagef(src1, (c)*COL_STRIDE     + slid*2 + k*8); \
+)"
+R"(                      regB.s4567 = read_imagef(src1, (c)*COL_STRIDE + 1 + slid*2 + k*8); } \
+)"
+R"(      dequantizeBlockAccum_ns_sgbroadcast_1(ts, regA, scale, regB); }
+)"
+R"(#ifdef ADRENO_GPU
+)"
+R"(REQD_SUBGROUP_SIZE_64
+)"
+R"(#endif
+)"
+R"(__kernel void kernel_gemv_noshuffle_q8_0_f32_mc(
+)"
+R"(        __read_only  image1d_buffer_t src0_q,  // quantized A
+)"
+R"(        global half  * src0_d,                 // A scales
+)"
+R"(        __read_only  image1d_buffer_t src1,    // B, n_cols columns of K
+)"
+R"(        global float * dst,                    // C, column-major [M x n_cols]
+)"
+R"(        ulong offsetd,
+)"
+R"(        int ne00,                              // K
+)"
+R"(        int ne01,                              // M
+)"
+R"(        int n_cols)
+)"
+R"({
+)"
+R"(    uint groupId = get_local_id(1);
+)"
+R"(    uint gid     = get_global_id(0);
+)"
+R"(    ushort slid  = get_sub_group_local_id();
+)"
+R"(
+)"
+R"(    uint K = ne00;
+)"
+R"(    uint M = ne01;
+)"
+R"(
+)"
+R"(    uint LINE_STRIDE_A  = M;
+)"
+R"(    // Keep tail lanes active for subgroup ops, but read a valid weight row.
+)"
+R"(    uint gid_s = min(gid, LINE_STRIDE_A - 1);
+)"
+R"(    uint BLOCK_STRIDE_A = 8 * M;
+)"
+R"(    uint COL_STRIDE     = K / 4;   // float4 pixels per activation column
+)"
+R"(
+)"
+R"(    __private uint8  regA;
+)"
+R"(    __private float8 regB;
+)"
+R"(
+)"
+R"(    __private float ts0 = 0.0f;
+)"
+R"(    __private float ts1 = 0.0f;
+)"
+R"(    __private float ts2 = 0.0f;
+)"
+R"(    __private float ts3 = 0.0f;
+)"
+R"(
+)"
+R"(    #pragma unroll 1
+)"
+R"(    for (uint k = groupId; k < (K / QK8_0); k += N_SIMDGROUP) {
+)"
+R"(        float scale = convert_float(src0_d[gid_s + k * LINE_STRIDE_A]);
+)"
+R"(
+)"
+R"(        regA.s0 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 0)).x;
+)"
+R"(        regA.s1 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 1)).x;
+)"
+R"(        regA.s2 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 2)).x;
+)"
+R"(        regA.s3 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 3)).x;
+)"
+R"(        regA.s4 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 4)).x;
+)"
+R"(        regA.s5 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 5)).x;
+)"
+R"(        regA.s6 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 6)).x;
+)"
+R"(        regA.s7 = read_imageui(src0_q, (gid_s + k * BLOCK_STRIDE_A + LINE_STRIDE_A * 7)).x;
+)"
+R"(
+)"
+R"(        MC_COL_Q8_0(ts0, 0);
+)"
+R"(        MC_COL_Q8_0(ts1, 1);
+)"
+R"(        if (n_cols > 2) MC_COL_Q8_0(ts2, 2);
+)"
+R"(        if (n_cols > 3) MC_COL_Q8_0(ts3, 3);
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    // reduction in local memory, assumes #wave=4
+)"
+R"(    __local float4 reduceLM[SIMDGROUP_WIDTH * 3];
+)"
+R"(    float4 acc = (float4)(ts0, ts1, ts2, ts3);
+)"
+R"(    if (groupId == 1) reduceLM[SIMDGROUP_WIDTH * 0 + slid] = acc;
+)"
+R"(    if (groupId == 2) reduceLM[SIMDGROUP_WIDTH * 1 + slid] = acc;
+)"
+R"(    if (groupId == 3) reduceLM[SIMDGROUP_WIDTH * 2 + slid] = acc;
+)"
+R"(    barrier(CLK_LOCAL_MEM_FENCE);
+)"
+R"(    if (groupId == 0) {
+)"
+R"(        acc += reduceLM[SIMDGROUP_WIDTH * 0 + slid];
+)"
+R"(        acc += reduceLM[SIMDGROUP_WIDTH * 1 + slid];
+)"
+R"(        acc += reduceLM[SIMDGROUP_WIDTH * 2 + slid];
+)"
+R"(        dst = (global float*)((global char*)dst + offsetd);
+)"
+R"(        if (gid < M) {
+)"
+R"(            dst[0 * M + gid] = acc.s0;
+)"
+R"(            dst[1 * M + gid] = acc.s1;
+)"
+R"(            if (n_cols > 2) dst[2 * M + gid] = acc.s2;
+)"
+R"(            if (n_cols > 3) dst[3 * M + gid] = acc.s3;
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(}
+)"
+R"(#undef MC_COL_Q8_0
+)"
+R"(
+)"
 R"(REQD_SUBGROUP_SIZE_64
 )"
 R"(

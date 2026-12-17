@@ -495,8 +495,11 @@ FFI 进程内推理，完全离线（飞行模式可验证）；与推理模型�
 - **🚀 OpenCL batched MoE**：上游 MUL_MAT_ID 在 Adreno 830 全量化数值损坏（驱动级 bug）→ 自研  
   `kernel_mul_mat_id_*_batched` 单 dispatch gather + 设备端 ids 直读 + 专家桶排序（L2 复用）。  
   **内核级通用能力**：按量化类型逐个验证上线——**q4_0（v0.3.0）→ q4_K（v0.3.1 host 预计算有效 scale）→  
-  q4_1（v0.3.5 路由行）→ IQ4_XS（v0.3.5 M1 首条 sub-3bpw 路由）→ q3_K（v0.3.7 三平面 dodge + 专家桶排序）**，  
-  其余量化在路线图（`kernel_mul_mat_id_*_f32_batched` 实测在册：q4_0 / q4_K / q3_K / IQ4_XS，q4_1 走通用派发器）；  
+  q4_1（v0.3.5 路由行）→ IQ4_XS（v0.3.5 M1 首条 sub-3bpw 路由）→ q3_K（v0.3.7 三平面 dodge + 专家桶排序）→  
+  IQ3_XXS（2026-12-17 raw 块直读 + grid image，S1 归因③）**，  
+  其余量化在路线图（`kernel_mul_mat_id_*_f32_batched` 实测在册：q4_0 / q4_K / q3_K / IQ4_XS / IQ3_XXS，q4_1 走通用派发器）；  
+  IQ3_XXS 一役：MiniCPM5-15B-A2.5B（160 专家、84% 权重在此量化）此前路由表无行整跑 CPU 去量化，  
+  入表后 Adreno 830 真机 App 实测纯解码 **1.7 → 7.7 t/s**（App 表显 8.3；NMSE=0 金标 + UNI 同征双验，GATE-FAIL 0）；  
   未验证量化自动回退。配套 KV checkpoint/restore、  
   BUFT placement 探针默认批量 1、M-R1 融合路由算子 `GGML_FUSED_MOE_TOPK`（CLI kernel 1498→1199、  
   host 提交 -24%、+6~20% tok/s；App 侧 env 门默认关待验收）。

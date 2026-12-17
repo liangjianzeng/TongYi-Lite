@@ -258,9 +258,89 @@ R"(                const int kbase = loadr_a * LOAD_VEC_A;
 )"
 R"(
 )"
-R"(                for (int b = 0; b < LOAD_VEC_A; ++b) {
+R"(                // [tongyi 2026-11-08] A 侧装载重写（同 decode GEMV v2 手术）。
 )"
-R"(                    buf_a[(kbase + b) * BM + loadc_a + l] = d * block_ptq1_0_value(qb, v0 + kbase + b);
+R"(                // 8 个连续值 V..V+7（V = v0+kbase，stride_a%128==0 且 BK=32 ⇒
+)"
+R"(                // V 恒为 8 的倍数）→ 恒整段同槽：V<80 段字节 qs[V&15..]（V&15∈{0,8}），
+)"
+R"(                // 80≤V<112..119 段字节 qs[16..23]，V==120 段 qh 交替。
+)"
+R"(                // 一次 4B 对齐 uint×2 读替代 8 次分支标量读（块基址 28B mod4=0，
+)"
+R"(                // 偏移 {0,8,16,24} mod4=0 ⇒ 对齐恒成立）；-1 在 float 域
+)"
+R"(                // （无符号下溢案见 GEMV v2）。
+)"
+R"(                const int V = v0 + kbase;
+)"
+R"(                if (V < 80) {
+)"
+R"(                    const uint p3 = (V >> 4) == 4 ? 81u : (V >> 4) == 3 ? 27u :
+)"
+R"(                                    (V >> 4) == 2 ? 9u  : (V >> 4) == 1 ? 3u  : 1u;
+)"
+R"(                    global const uchar * qb_b = (global const uchar *)qb + (V & 15);
+)"
+R"(                    const uint uv_lo = *(global const uint *)qb_b;
+)"
+R"(                    const uint uv_hi = *(global const uint *)(qb_b + 4);
+)"
+R"(                    for (int b = 0; b < LOAD_VEC_A; ++b) {
+)"
+R"(                        const uint byte_v = (b < 4) ? ((uv_lo >> (8*b)) & 0xFFU)
+)"
+R"(                                                    : ((uv_hi >> (8*(b-4))) & 0xFFU);
+)"
+R"(                        buf_a[(kbase + b) * BM + loadc_a + l] =
+)"
+R"(                            d * ((float)(((byte_v * p3) & 0xFFU) * 3U >> 8) - 1.0f);
+)"
+R"(                    }
+)"
+R"(                } else if (V < 120) {
+)"
+R"(                    const uint nn = (uint)(V - 80) >> 3;
+)"
+R"(                    const uint p3 = nn == 4 ? 81u : nn == 3 ? 27u : nn == 2 ? 9u : nn == 1 ? 3u : 1u;
+)"
+R"(                    global const uchar * qb_b = (global const uchar *)qb + 16;
+)"
+R"(                    const uint uv_lo = *(global const uint *)qb_b;
+)"
+R"(                    const uint uv_hi = *(global const uint *)(qb_b + 4);
+)"
+R"(                    for (int b = 0; b < LOAD_VEC_A; ++b) {
+)"
+R"(                        const uint byte_v = (b < 4) ? ((uv_lo >> (8*b)) & 0xFFU)
+)"
+R"(                                                    : ((uv_hi >> (8*(b-4))) & 0xFFU);
+)"
+R"(                        buf_a[(kbase + b) * BM + loadc_a + l] =
+)"
+R"(                            d * ((float)(((byte_v * p3) & 0xFFU) * 3U >> 8) - 1.0f);
+)"
+R"(                    }
+)"
+R"(                } else {
+)"
+R"(                    // V==120：值 120..127 = qh[0/1] 交替，n = j>>1 ∈ 0..3
+)"
+R"(                    const ushort uvqh = *(global const ushort *)((global const uchar *)qb + 24);
+)"
+R"(                    for (int b = 0; b < LOAD_VEC_A; ++b) {
+)"
+R"(                        const uint byte_v = (uvqh >> (8*(b & 1))) & 0xFFU;
+)"
+R"(                        const uint nn = (uint)b >> 1;
+)"
+R"(                        const uint p3 = nn == 3 ? 27u : nn == 2 ? 9u : nn == 1 ? 3u : 1u;
+)"
+R"(                        buf_a[(kbase + b) * BM + loadc_a + l] =
+)"
+R"(                            d * ((float)(((byte_v * p3) & 0xFFU) * 3U >> 8) - 1.0f);
+)"
+R"(                    }
 )"
 R"(                }
 )"

@@ -242,6 +242,12 @@ R"(
 )"
 R"(    uint expert_id = src2[i20];
 )"
+R"(    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+)"
+R"(        return;
+)"
+R"(    }
+)"
 R"(    uint expert_offset = expert_id * ne00 * ne01 / 32;
 )"
 R"(
@@ -439,6 +445,12 @@ R"(    uint i11 = i20 % ne11;
 R"(
 )"
 R"(    uint expert_id = src2[i20];
+)"
+R"(    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+)"
+R"(        return;
+)"
+R"(    }
 )"
 R"(    uint expert_offset = expert_id * ne00 * ne01 / 32;
 )"

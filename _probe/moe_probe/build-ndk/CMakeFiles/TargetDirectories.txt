@@ -2,6 +2,12 @@
 /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe2.dir
 /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe3.dir
 /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe4.dir
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe5.dir
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe6.dir
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe7.dir
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe8.dir
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/moe_probe9.dir
+/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/svm_probe.dir
 /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/ssm_probe.dir
 /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/graph_ops_export.dir
 /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/_probe/moe_probe/build-ndk/CMakeFiles/minicpm_e2e.dir

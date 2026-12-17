@@ -57,6 +57,15 @@ static const RouteSpec kSpecs[] = {
         "cpu",
         "tongyi-m1",
     },
+    {   // [tongyi 2026-12-17] iq3_xxs batched-only（S1 归因③：MiniCPM5-15B 84% 专家此前
+        // 三条 GPU 路全无行 → no_route → CPU 去量化，K90 实测 1.7 t/s）：
+        // 直读原始块布局 [E][M][K/256×98B]（无平面，骨架=iq4_xs raw 分支）；
+        // view 禁入（无 es_base，M1 领地同）；门集镜像 iq4_xs（K%256/M%128/E>1）
+        "mmid_iq3_xxs_batched", BATCHED_MOE, RTYPE_IQ3_XXS,
+        { 256, 128, 0, true, NAME_FFN_EXPS_OR_AS, true, true, true, false, 1LL << 20 },
+        "cpu",
+        "tongyi-iq3",
+    },
     {   // [tongyi tern 2026-11-04] PTQ1_0 batched-only（决策档 F-1，三元超大 MoE 专家）：
         // 直读原始块布局（无平面，骨架= iq4_xs raw 分支 + mul_mv_ptq1_0 的 trit 解码）；
         // K%128（group-128 三元块，无 superblock scale）；view 允许但必须槽位对齐
@@ -187,7 +196,7 @@ static bool batched_static_ok(RType t, const RouteQuery & q, const RouteContext 
     // q4_1：2026-10-25 故意扩展（见 kSpecs mmid_q4_1_batched 行注），非 legacy 等价；
     // ptq1_0：2026-11-04 三元 batched-only 行（同族语义，见 mmid_ptq1_0_batched 行注）
     if (t != RTYPE_Q4_0 && t != RTYPE_Q4_1 && t != RTYPE_Q4_K && t != RTYPE_Q3_K &&
-        t != RTYPE_IQ4_XS && t != RTYPE_PTQ1_0) { if (why) *why = "quant_type"; return false; }
+        t != RTYPE_IQ4_XS && t != RTYPE_IQ3_XXS && t != RTYPE_PTQ1_0) { if (why) *why = "quant_type"; return false; }
     const char * gwhy = nullptr;
     if (!moe_admission_gate(q, ctx, &gwhy)) { if (why) *why = gwhy; return false; }
     if (!q.contiguous0 || !q.contiguous1) { if (why) *why = "contiguity"; return false; }
@@ -208,9 +217,9 @@ static bool batched_static_ok(RType t, const RouteQuery & q, const RouteContext 
         }
     }
     if (q.K % 32 != 0 || q.M % 128 != 0) { if (why) *why = "shape_align K%32/M%128"; return false; }
-    if ((t == RTYPE_Q4_K || t == RTYPE_Q3_K || t == RTYPE_IQ4_XS) && q.K % 256 != 0) { if (why) *why = "shape_align K%256"; return false; }
+    if ((t == RTYPE_Q4_K || t == RTYPE_Q3_K || t == RTYPE_IQ4_XS || t == RTYPE_IQ3_XXS) && q.K % 256 != 0) { if (why) *why = "shape_align K%256"; return false; }
     if (t == RTYPE_PTQ1_0 && q.K % 128 != 0) { if (why) *why = "shape_align K%128 (ptq1_0 group)"; return false; }
-    if ((t == RTYPE_Q3_K || t == RTYPE_IQ4_XS || t == RTYPE_PTQ1_0) && q.E <= 1) { if (why) *why = "e_le_1 (batched-only 家族)"; return false; }
+    if ((t == RTYPE_Q3_K || t == RTYPE_IQ4_XS || t == RTYPE_IQ3_XXS || t == RTYPE_PTQ1_0) && q.E <= 1) { if (why) *why = "e_le_1 (batched-only 家族)"; return false; }
     const long long n_cols = (long long)q.n_used * (long long)q.n_tok;
     if (q.n_used < 1 || q.n_tok < 1 || n_cols > (1LL << 20)) { if (why) *why = "cols_range"; return false; }
     if (why) *why = nullptr;
@@ -263,6 +272,20 @@ RouteResult resolve_admission(const RouteQuery & q, const RouteContext & ctx) {
             return r;
         }
         return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs"), "iq4_xs branch refused");
+    }
+    if (q.type == RTYPE_IQ3_XXS && !ctx.batched_off) {
+        // [tongyi 2026-12-17] S1 归因③: iq3_xxs 准入——镜像 iq4_xs 支（batched-only 家族）。
+        // 故意不查 view/cols（派发侧 gate 6/8）；hazard 窗由测试族 A pin 记录。
+        const RouteSpec * s = find_spec(RTYPE_IQ3_XXS, BATCHED_MOE);
+        const char * why = nullptr;
+        const bool ok = q.src1_f32 && q.src2_i32 && q.contiguous0 && q.contiguous1 &&
+                        q.E > 1 && moe_admission_gate(q, ctx, &why) &&
+                        q.K % 256 == 0 && q.M % 128 == 0;
+        if (ok) {
+            RouteResult r; r.spec = s; r.attempted = s; r.refuse_gate = nullptr; r.refuse_detail = nullptr;
+            return r;
+        }
+        return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs"), "iq3_xxs branch refused");
     }
     if (q.type == RTYPE_PTQ1_0 && !ctx.batched_off) {
         // [tongyi tern 2026-11-04] PTQ1_0 准入：镜像 q3_K（batched-only 家族），
@@ -368,6 +391,19 @@ RouteResult resolve(const RouteQuery & q, const RouteContext & ctx) {
             return make_cpu(s, why, "iq4_xs batched refused");
         }
         return make_cpu(s, "batched_off", "iq4_xs 无 dense 路线");
+    }
+    if (q.type == RTYPE_IQ3_XXS) {
+        // [tongyi 2026-12-17] S1 归因③ 记账分支（batched-only 家族成员，同 iq4_xs 构）
+        const RouteSpec * s = find_spec(RTYPE_IQ3_XXS, BATCHED_MOE);
+        if (!ctx.batched_off && s) {
+            const char * why = nullptr;
+            if (batched_static_ok(RTYPE_IQ3_XXS, q, ctx, &why)) {
+                RouteResult r; r.spec = s; r.attempted = s; r.refuse_gate = nullptr; r.refuse_detail = nullptr;
+                return r;
+            }
+            return make_cpu(s, why, "iq3_xxs batched refused");
+        }
+        return make_cpu(s, "batched_off", "iq3_xxs 无 dense 路线");
     }
     if (q.type == RTYPE_Q3_K) {
         const RouteSpec * s = find_spec(RTYPE_Q3_K, BATCHED_MOE);

@@ -266,7 +266,7 @@ R"(
 )"
 R"(        #pragma unroll
 )"
-R"(        for (short row = 0; row < N_R0_MXFP4; row++) {
+R"(        for (short row = 0; row < N_R0_MXFP4 && first_row + row < ne0; row++) {
 )"
 R"(            uchar xb_e = x_e[row * nb + ib];
 )"

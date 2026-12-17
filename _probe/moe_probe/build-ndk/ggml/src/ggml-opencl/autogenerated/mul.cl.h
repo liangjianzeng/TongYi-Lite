@@ -302,3 +302,79 @@ R"(    dst[gid] = src0[gid] * src1[idx1];
 )"
 R"(}
 )"
+R"(
+)"
+R"(kernel void kernel_mul_mat_scale(
+)"
+R"(        global char * dst,
+)"
+R"(        ulong offsetd,
+)"
+R"(        global const char * scale,
+)"
+R"(        ulong offsets,
+)"
+R"(        ulong channel_stride,
+)"
+R"(        ulong expert_stride,
+)"
+R"(        global const char * ids,
+)"
+R"(        ulong offseti,
+)"
+R"(        ulong ids_nb0,
+)"
+R"(        ulong ids_nb1,
+)"
+R"(        long n_expert,
+)"
+R"(        int ne0,
+)"
+R"(        int ne1
+)"
+R"() {
+)"
+R"(    const int slot  = get_group_id(1);
+)"
+R"(    const int batch = get_group_id(2);
+)"
+R"(    int expert = 0;
+)"
+R"(    if (ids) {
+)"
+R"(        expert = *(global const int *)(ids + offseti + slot*ids_nb0 + batch*ids_nb1);
+)"
+R"(        if (expert < 0 || expert >= n_expert) {
+)"
+R"(            return;
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(    global float * d = (global float *)(dst + offsetd) + (ulong)ne0*(slot + (ulong)ne1*batch);
+)"
+R"(    global const char * s = scale + offsets + expert*expert_stride;
+)"
+R"(    if (channel_stride == 0) {
+)"
+R"(        const float v = *(global const float *) s;
+)"
+R"(        for (int i = get_global_id(0); i < ne0; i += get_global_size(0)) {
+)"
+R"(            d[i] *= v;
+)"
+R"(        }
+)"
+R"(    } else {
+)"
+R"(        for (int i = get_global_id(0); i < ne0; i += get_global_size(0)) {
+)"
+R"(            d[i] *= *(global const float *)(s + i*channel_stride);
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(}
+)"

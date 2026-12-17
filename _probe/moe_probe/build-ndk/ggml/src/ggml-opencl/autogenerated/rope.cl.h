@@ -1042,7 +1042,7 @@ R"(    src1 = (global int*)((global char*)src1 + offset1);
 )"
 R"(    src2 = (global float*)((global char*)src2 + offset2);
 )"
-R"(    dst = (global float*)((global char*)dst + offsetd);
+R"(    dst = (global half*)((global char*)dst + offsetd);
 )"
 R"(
 )"
@@ -1430,7 +1430,7 @@ R"(    src1 = (global int*)((global char*)src1 + offset1);
 )"
 R"(    src2 = (global float*)((global char*)src2 + offset2);
 )"
-R"(    dst = (global float*)((global char*)dst + offsetd);
+R"(    dst = (global half*)((global char*)dst + offsetd);
 )"
 R"(
 )"

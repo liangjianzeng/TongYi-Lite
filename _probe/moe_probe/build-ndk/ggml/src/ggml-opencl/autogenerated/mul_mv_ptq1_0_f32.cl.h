@@ -252,35 +252,119 @@ R"(    float sumf[N_R0_PTQ1_0] = { 0.f };
 )"
 R"(
 )"
-R"(    // Each subgroup owns N_R0_PTQ1_0 rows and must visit every block itself:
+R"(    // [tongyi 2026-11-08] v2 重写：per-lane 恒量外提 + 对齐 ushort 读 + 寄存器解包。
 )"
-R"(    // sub_group_reduce_add cannot cross subgroups.
+R"(    //  -1 在 float 域（无符号 -1U 下溢 = 2^32-1，740/830 双机 2^33 级乱值定罪）。
 )"
-R"(    for (int ib = 0; ib < nb; ++ib) {
+R"(    //  pow3 外提为标量 select（830 __constant 数组第 5 项误编档案 2026-09-27 勿回退）。
+)"
+R"(    //  740 驱动对动态索引字节读+select 链误编（旧内核 740 单 trit 错，本版向量读绕开）。
+)"
+R"(    //  每个 lane 的 (byte_off, p3) 在全部 K 块上恒定。
+)"
+R"(    uint byte_off; uint p3;
+)"
+R"(    if (v0 < 80) {
+)"
+R"(        byte_off = (uint)(v0 & 15);
+)"
+R"(        const uint n = (uint)v0 >> 4;
+)"
+R"(        p3 = (n == 4) ? 81u : (n == 3) ? 27u : (n == 2) ? 9u : (n == 1) ? 3u : 1u;
+)"
+R"(    } else if (v0 < 120) {
+)"
+R"(        byte_off = 16u + (uint)((v0 - 80) & 7);
+)"
+R"(        const uint n = (uint)(v0 - 80) >> 3;
+)"
+R"(        p3 = (n == 4) ? 81u : (n == 3) ? 27u : (n == 2) ? 9u : (n == 1) ? 3u : 1u;
+)"
+R"(    } else {
+)"
+R"(        byte_off = 24u;
+)"
+R"(        const uint n = (uint)(v0 - 120) >> 1;
+)"
+R"(        p3 = (n == 3) ? 27u : (n == 2) ? 9u : (n == 1) ? 3u : 1u;
+)"
+R"(    }
+)"
+R"(    global const uchar * lane_base[N_R0_PTQ1_0];
+)"
+R"(    for (int row = 0; row < N_R0_PTQ1_0; ++row) {
+)"
+R"(        lane_base[row] = (global const uchar *)(ax[row]) + byte_off;
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    const int nb2 = nb & ~1;
+)"
+R"(    int ib = 0;
+)"
+R"(    for (; ib < nb2; ib += 2) {
+)"
+R"(        float yl0[N_V_PTQ1_0], yl1[N_V_PTQ1_0];
+)"
+R"(        {
+)"
+R"(            global float * yb0 = y + (ulong)ib*QK_PTQ1_0 + v0;
+)"
+R"(            global float * yb1 = yb0 + QK_PTQ1_0;
+)"
+R"(            for (int v = 0; v < N_V_PTQ1_0; ++v) { yl0[v] = yb0[v]; yl1[v] = yb1[v]; }
+)"
+R"(        }
+)"
+R"(        for (short row = 0; row < N_R0_PTQ1_0; ++row) {
+)"
+R"(            global const uchar * lb = lane_base[row] + (ulong)ib*28;
+)"
+R"(            global block_ptq1_0 * qb0 = ax[row] + ib;
+)"
+R"(            global block_ptq1_0 * qb1 = qb0 + 1;
+)"
+R"(            // 对齐 ushort：A 字节 = 低、B 字节 = 高（byte_off 恒偶，块基址 28B 步进）
+)"
+R"(            const ushort uv0 = *(global const ushort *)lb;
+)"
+R"(            const ushort uv1 = *(global const ushort *)(lb + 28);
+)"
+R"(            const float acc0 = ((float)((((uv0 & 0xFFU) * p3) & 0xFFU) * 3U >> 8) - 1.0f) * yl0[0]
+)"
+R"(                             + ((float)((((uv0 >> 8)   * p3) & 0xFFU) * 3U >> 8) - 1.0f) * yl0[1];
+)"
+R"(            const float acc1 = ((float)((((uv1 & 0xFFU) * p3) & 0xFFU) * 3U >> 8) - 1.0f) * yl1[0]
+)"
+R"(                             + ((float)((((uv1 >> 8)   * p3) & 0xFFU) * 3U >> 8) - 1.0f) * yl1[1];
+)"
+R"(            sumf[row] += (float)qb0->d * acc0 + (float)qb1->d * acc1;
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(    for (; ib < nb; ++ib) {
 )"
 R"(        global float * yb = y + (ulong)ib*QK_PTQ1_0 + v0;
 )"
 R"(        float yl[N_V_PTQ1_0];
 )"
-R"(        for (int v = 0; v < N_V_PTQ1_0; ++v) {
-)"
-R"(            yl[v] = yb[v];
-)"
-R"(        }
-)"
-R"(
+R"(        for (int v = 0; v < N_V_PTQ1_0; ++v) yl[v] = yb[v];
 )"
 R"(        for (short row = 0; row < N_R0_PTQ1_0; ++row) {
 )"
+R"(            global const uchar * lb = lane_base[row] + (ulong)ib*28;
+)"
 R"(            global block_ptq1_0 * qb = ax[row] + ib;
 )"
-R"(            float acc = 0.f;
+R"(            const ushort uv = *(global const ushort *)lb;
 )"
-R"(            for (int v = 0; v < N_V_PTQ1_0; ++v) {
+R"(            const float acc = ((float)((((uv & 0xFFU) * p3) & 0xFFU) * 3U >> 8) - 1.0f) * yl[0]
 )"
-R"(                acc += block_ptq1_0_value(qb, v0 + v) * yl[v];
-)"
-R"(            }
+R"(                            + ((float)((((uv >> 8)   * p3) & 0xFFU) * 3U >> 8) - 1.0f) * yl[1];
 )"
 R"(            sumf[row] += (float)qb->d * acc;
 )"

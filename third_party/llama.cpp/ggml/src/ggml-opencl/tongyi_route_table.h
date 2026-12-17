@@ -46,6 +46,7 @@ enum RType { // 镜像 ggml_type（仅路由关心的成员）
     RTYPE_Q4_K = 12,
     RTYPE_Q5_K = 13,
     RTYPE_Q6_K = 14,
+    RTYPE_IQ3_XXS = 18, // [tongyi 2026-12-17] S1 归因③: MiniCPM5-15B IQ3_XXS 专家 (ggml.h:18)
     RTYPE_IQ4_XS = 23,
     RTYPE_MXFP4 = 39,
     RTYPE_PTQ1_0 = 143, // [tongyi tern 2026-11-04] Prism 三元 group-128（fork 私有高位 id）

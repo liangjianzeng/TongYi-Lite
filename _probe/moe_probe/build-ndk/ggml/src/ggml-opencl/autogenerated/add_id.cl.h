@@ -70,6 +70,22 @@ R"(    global float * dst_row  = (global float *)((global char *)dst  + i1*nb1 +
 )"
 R"(    global float * src0_row = (global float *)((global char *)src0 + i1*nb01 + i2*nb02);
 )"
+R"(
+)"
+R"(    if (i11 == -1) { // skipped slot, add nothing
+)"
+R"(        for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
+)"
+R"(            dst_row[i0] = src0_row[i0];
+)"
+R"(        }
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(
+)"
 R"(    global float * src1_row = (global float *)((global char *)src1 + i11*nb11);
 )"
 R"(

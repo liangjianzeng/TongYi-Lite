@@ -126,7 +126,11 @@ R"(    uint  ne00,
 )"
 R"(    uint  ne01,
 )"
-R"(    uint  ne11
+R"(    uint  ne11,
+)"
+R"(    uint  ne20,
+)"
+R"(    uint  ids_stride
 )"
 R"() {
 )"
@@ -148,11 +152,19 @@ R"(    }
 )"
 R"(
 )"
-R"(    uint i11 = i20 % ne11;
+R"(    // i20 runs over n_tokens x n_expert_used; src1 has ne11 = 1 (shared) or ne20 rows per token
+)"
+R"(    uint i11 = (i20 / ne20) * ne11 + (i20 % ne20) % ne11;
 )"
 R"(
 )"
-R"(    uint expert_id = src2[i20];
+R"(    uint expert_id = src2[(i20 / ne20) * ids_stride + i20 % ne20];
+)"
+R"(    if ((int)expert_id == -1) { // skipped slot, the dst row is zeroed by kernel_moe_zero_dst
+)"
+R"(        return;
+)"
+R"(    }
 )"
 R"(    uint expert_offset = expert_id * ne00 * ne01 / 32;
 )"

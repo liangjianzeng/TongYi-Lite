@@ -3,8 +3,8 @@
 #include <cstdio>
 #include <string>
 
-int LLAMA_BUILD_NUMBER = 571;
-char const * LLAMA_COMMIT = "a744928f";
+int LLAMA_BUILD_NUMBER = 946;
+char const * LLAMA_COMMIT = "5b5781f3";
 char const * LLAMA_COMPILER = "Clang 18.0.3";
 char const * LLAMA_BUILD_TARGET = "Android aarch64";
 
