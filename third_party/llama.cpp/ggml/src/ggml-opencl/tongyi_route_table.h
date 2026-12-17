@@ -47,6 +47,7 @@ enum RType { // 镜像 ggml_type（仅路由关心的成员）
     RTYPE_Q5_K = 13,
     RTYPE_Q6_K = 14,
     RTYPE_IQ3_XXS = 18, // [tongyi 2026-12-17] S1 归因③: MiniCPM5-15B IQ3_XXS 专家 (ggml.h:18)
+    RTYPE_IQ3_S   = 21, // [tongyi 2026-12-17] R1 全GPU: MiniCPM5-15B iq3_s down 专家 blk.2/3/4 (ggml.h:21)
     RTYPE_IQ4_XS = 23,
     RTYPE_MXFP4 = 39,
     RTYPE_PTQ1_0 = 143, // [tongyi tern 2026-11-04] Prism 三元 group-128（fork 私有高位 id）
@@ -133,6 +134,11 @@ struct RouteContext {
     bool     dense_off;      // GGML_OPENCL_DENSE_MOE=0
     bool     dense_force;    // GGML_OPENCL_DENSE_MOE=1
     bool     batched_off;    // GGML_OPENCL_BATCHED_MOE=0
+    // [tongyi 2026-12-17] R3 q5_K batched 核 opt-in 门（GGML_OPENCL_MOE_Q5K=1 才上 GPU）。
+    // 新核金标未过 = 默认 CPU 现状：K90 首测该核挂 GPU（三轮复现，见台账 Q5K-HANG），
+    // 金标过审前不许无条件派发——opt-in 也是所有新 batched 核的长期正确形态。
+    bool     q5k_on;         // GGML_OPENCL_MOE_Q5K!=0（2026-12-17 平反后默认 true，=0 紧急刹车；
+                             //  判例反转见台账 Q5K-EXONERATED：挂死=HyperOS 级联非内核）
     // [tongyi TYL-UNLOCK-R4 2026-10-28] A 路 view 槽位平移（GGML_OPENCL_MOE_VIEW_SLOT=1，
     // 仅 Mesa/rusticl；一处真源 = ggml-opencl.cpp moe_view_slot_unlock）。
     // true = q4_0/q4_K 的 view 允许 batched，但**必须**槽位对齐（view_slot_aligned）：

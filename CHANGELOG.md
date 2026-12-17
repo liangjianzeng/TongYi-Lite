@@ -10,6 +10,22 @@
 
 ### Added
 
+- **OpenCL batched MoE 收 IQ3_S + Q5_K 量化（R1/R3 全 GPU 收官，2026-12-17）**：新内核
+  `kernel_mul_mat_id_iq3_s_f32_batched`（`[E][M][K/256×110B]`）与
+  `kernel_mul_mat_id_q5_k_f32_batched`（`[E][M][K/256×176B]`，SoA 平面免装填、raw 块直读）入列
+  batched 家族（独立 program + soft-adreno 注册，E031 纪律；iq3_s 复用 grid 表，q5_K
+  d/dmin 走 `vload_half(0/1)` 直读——`&vector_elem` Adreno 编译拒判例绕行）；路由表
+  `mmid_iq5k` 行 + 刹车门 `GGML_OPENCL_MOE_Q5K=0`（默认 GPU，平反案 Q5K-EXONERATED：
+  K90 五轮"挂 GPU"实为 HyperOS system_server 级联崩溃，守望 logcat 铁证，非内核之罪）；
+  `set_tensor` Q5_K SoA 3D raw 放行。真雷判例两条入册：OpenCL `vload4(offset,p)` 读
+  `p[4*offset]` 语义越界（host harness guard-page 实锤，修 `vload4(l>>2)`）、`&vector_elem`
+  取址编译拒。主机对拍 **42618 例 0 fail**（表规模 pin +2）；K90（Adreno 830 / E031.47）
+  金标：I3S 4 形状 + Q5K 5 形状（含 TINY 引信）× `MOE_PROBE_UNI` 同征双审
+  **GPU NMSE=0.000000**；装机 buft-probe 747 行（MUL_MAT 504 + MUL_MAT_ID 243）**CPU 回退
+  0 行 / GATE-FAIL 0**——`blk.27.ffn_up/down_exps` q5_K 全落 GPU，MiniCPM5-15B-A2.5B 专家
+  **100% GPU**；App 实测纯解码 **7.7 → 11.4–12.0 tok/s**（+48~55%，超 10–11 预判）。
+  `GGML_FUSED_MOE_TOPK=1` A/B 同文对照：首 Tok 8.4→8.1s、decode 11.4→11.7 tok/s（双正向）。
+  欠账在册：pool-8 纯解码窗差分、launch-tax 打点静默、740（E031.41）iq3_xxs/q5_K 双机补验。
 - **OpenCL batched MoE 收 IQ3_XXS 量化（S1 归因③，2026-12-17）**：新内核
   `kernel_mul_mat_id_iq3_xxs_f32_batched`（独立 program + soft-adreno 注册，E031 纪律）直读
   `[E][M][K/256×98B]` 原始块布局（零 repack），grid 表走 backend 常驻 `iq3_xxs_grid_image`

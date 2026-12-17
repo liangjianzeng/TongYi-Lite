@@ -57,7 +57,7 @@ TongYi-Lite 是一个**端侧优先、可完全离线运行**的 Android AI 应�
 | **📋 计划模式 + 无人值守** | `/plan <任务>` 只读规划 → 计划卡提交审批 → 批准后**自动逐轮续跑**（轮数可配）；对话内计划活卡 + 计划面板逐步推进 |
 | **⚙️ 端侧模型引擎** | llama.cpp 上游 **`v1.1.1` 基座**（2026-12 升级，fork 资产全量回贴）JNI 直调（无 HTTP Server，流式直通）：`spark2_5` / **dspark 整块投机** / **MTP 多 token 预测**（按模型开关）、**PTQ1_0 三元量化专用 GPU 内核**、FWHT、Turnip 直载、mtmd 视觉、OOM 内存守卫；mmap 加载 + 批量 prefill + 线程按 CPU 拓扑取核 |
 | **GPU / CPU 加速** | Vulkan + OpenCL 双 GPU 后端（启动探测 + 手动选择）+ KleidiAI dotprod CPU 内核；Adreno 推荐 OpenCL；**KV 精度三档**（Q4/Q8/F16）——**MLA 架构模型（Ling 系）自动强制 F16 K/V**（量化 MLA 潜缓存数值另案），用户设置无需关心 |
-| **🚀 OpenCL 量化内核** | 自研 batched MoE（单 dispatch gather 绕开 Adreno 驱动级 MUL_MAT_ID 数值 bug）+ 换树并入的上游原生内核，q4_0 / q4_K / q4_1 / Q2_K / Q2_0 / Q3_K / IQ4_XS / IQ2 / IQ3 / IQ1 系列；**Adreno 650/740/830 三档真机验证**（830 prefill 149 t/s / decode 14–22 t/s；740 ling-3.0-tiny App 实测 decode **5.9 t/s**；650 老编译器 E031.37 硬闸适配） |
+| **🚀 OpenCL 量化内核** | 自研 batched MoE（单 dispatch gather 绕开 Adreno 驱动级 MUL_MAT_ID 数值 bug）+ 换树并入的上游原生内核，q4_0 / q4_K / q4_1 / Q2_K / Q2_0 / Q3_K / IQ4_XS / IQ2 / IQ3 / IQ1 系列 + **raw 块直读家族 IQ3_XXS / IQ3_S / Q5_K**（零 repack，MiniCPM5-15B 专家 100% GPU，App 实测 7.7→12 t/s）；**Adreno 650/740/830 三档真机验证**（830 prefill 149 t/s / decode 14–22 t/s；740 ling-3.0-tiny App 实测 decode **5.9 t/s**；650 老编译器 E031.37 硬闸适配） |
 | **🧠 智能 MoE 拆分加载（split-MoE）** | 权重剥离 `.experts/` 或 **in-place GGUF 整包直读**（LFM2.5-24B 官方单文件直下直读，专家 I/O 1902 MiB/s）+ LES 前瞻调度（下一层 router 预测）；35B 级大模型上机 |
 | **🧩 扩散 LLM 推理（dLLM · 实验）** | **块扩散（block diffusion）模型端到端上机**：Clover-35B-A3B（GDN 循环 ×30 + 全注意力 ×10 + 256 专家 top-8 MoE + block_coreset，块长 32）llama 层模型类 + split-MoE 热专家整包流式（3 组 bank / 866 MiB 常驻 / 120+120 窗口），OpenCL q3_K batched MoE 路由实测；draft-self masked-block 自投机 + mask 防自复制双闸已入；catalog 实验条目 `Clover-35B-A3B-Preview-Q3Kexp`（Q3_K 专家整包 14.44 GB）；830 CLI 全栈判卷矩阵（全驻留/槽位 bank × greedy/采样链 × CPU/OpenCL）全数语义正确，App 内嵌 jinja 模板对齐 CLI `--jinja`；**实验线已于 2026-11-03 打结封存（留而不砍）**：加速假设实测为负（同机 AR 基线 1.6–2.3 t/s，draft-self CPU 0.879 / OpenCL 0.216 t/s），唯一正面项 draft 验收率 16/16 |
 | **⏩ 多轮 KV checkpoint/restore** | 长对话边界 checkpoint，恢复后仅对增量 token prefill——多轮对话二次 TTFT **34s → 4.4s** |
@@ -496,7 +496,9 @@ FFI 进程内推理，完全离线（飞行模式可验证）；与推理模型�
   `kernel_mul_mat_id_*_batched` 单 dispatch gather + 设备端 ids 直读 + 专家桶排序（L2 复用）。  
   **内核级通用能力**：按量化类型逐个验证上线——**q4_0（v0.3.0）→ q4_K（v0.3.1 host 预计算有效 scale）→  
   q4_1（v0.3.5 路由行）→ IQ4_XS（v0.3.5 M1 首条 sub-3bpw 路由）→ q3_K（v0.3.7 三平面 dodge + 专家桶排序）→  
-  IQ3_XXS（2026-12-17 raw 块直读 + grid image，S1 归因③）**，  
+  IQ3_XXS（2026-12-17 raw 块直读 + grid image，S1 归因③）→
+  **IQ3_S + Q5_K（2026-12-17 raw 直读收官，blk.27 清零＝MiniCPM5 专家全 GPU；Q5K 平反案
+  HyperOS 级联非内核，K90 金标 9 形状×双审 NMSE=0 + buft-probe 747 行 0 CPU）**，
   其余量化在路线图（`kernel_mul_mat_id_*_f32_batched` 实测在册：q4_0 / q4_K / q3_K / IQ4_XS / IQ3_XXS，q4_1 走通用派发器）；  
   IQ3_XXS 一役：MiniCPM5-15B-A2.5B（160 专家、84% 权重在此量化）此前路由表无行整跑 CPU 去量化，  
   入表后 Adreno 830 真机 App 实测纯解码 **1.7 → 7.7 t/s**（App 表显 8.3；NMSE=0 金标 + UNI 同征双验，GATE-FAIL 0）；  
