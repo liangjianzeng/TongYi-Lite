@@ -138,9 +138,37 @@ static double bench_moe(ggml_backend_dev_t dev, ggml_type qt,
     return us;
 }
 
+// [tongyi R7 2026-12-17] timing-only bench for large batches (no CPU reference:
+// O(K*N*n_used*n_tok) float RAM is infeasible at tok512; NMSE already certified
+// on tok64 shapes of the same kernels). Prints per-iter GPU us for MiniCPM5-15B
+// true shapes; MOE_PROBE_UNI=1 collapses all slots onto one expert (L2 best case)
+// — the ms ratio real/UNI bounds the L2-reuse headroom inside one graph.
+static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
+                      int K, int N, int E, int n_used, int n_tok, const char * label) {
+    std::vector<float> w((size_t)K * N * E);
+    for (auto & v : w) v = frand();
+    std::vector<uint8_t> qdata((size_t)N * E * K * ggml_type_size(qt) / ggml_blck_size(qt));
+    ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, (int64_t)N * E, K, NULL);
+    std::vector<float> x(K);
+    for (auto & v : x) v = frand();
+    const bool uni = getenv("MOE_PROBE_UNI") != nullptr;
+    std::vector<int32_t> ids((size_t)n_used * n_tok);
+    for (int t = 0; t < n_tok; ++t)
+        for (int j = 0; j < n_used; ++j)
+            ids[(size_t)t * n_used + j] = uni ? 3 : (int)((j + t * 3) * 7 % E);
+    double us = bench_moe(ocl, qt, K, N, E, n_used, n_tok, qdata, x, ids,
+                          label, true, n_tok >= 64 ? 20 : 200);
+    const double bytes = (double)N * E * K * ggml_type_size(qt) / ggml_blck_size(qt);
+    printf("[BENCH] %-28s tok=%-4d used=%-3d %10.0f us/iter  (weights=%.0fMB, %.1f GB/s eff)\n",
+           label, n_tok, n_used, us, bytes / 1e6, bytes / (us * 1e-6) / 1e9);
+    fflush(stdout);
+}
+
 static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type qt,
                       int K, int N, int E, int n_used, const char * label, bool broadcast = true,
                       int n_tok = 1) {
+    // (existing golden path — CPU-reference NMSE. For large n_tok*n_used the
+    // reference array is O(K*N*u*tok) RAM; use run_bench for timing there.)
     printf("\n===== %s: K=%d N=%d E=%d n_used=%d n_tok=%d (broadcast=%d) =====\n",
            label, K, N, E, n_used, n_tok, (int)broadcast);
     const size_t blk = ggml_blck_size(qt);
@@ -419,6 +447,19 @@ int main() {
     }
     if (!ocl || !cpu) die("backend missing");
 
+    // [tongyi R7 2026-12-17] MOE_PROBE_BENCH_ONLY=1：只跑 tok512 计时组（prefill
+    // 100 t/s 战役 kernel gap 定罪），跳过全部 CPU 参考金标。
+    if (getenv("MOE_PROBE_BENCH_ONLY")) {
+        run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, 1,   "I3X-decode-tok1-u16");
+        run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, 512, "I3X-prefill-tok512-u16");
+        run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, 512, "I3X-down-tok512-u16");
+        run_bench(ocl, GGML_TYPE_IQ3_S,   2048, 512, 160, 16, 512, "I3S-up-tok512-u16");
+        // K-scaling（R8 定罪）：K÷8 = dequant/FMA 量÷8、行数不变——时间线性跟 K 走
+        // 即 dequant-ALU/FMA-bound（与权重/y 流量无关）。
+        run_bench(ocl, GGML_TYPE_IQ3_XXS, 256, 512, 160, 16, 512, "I3X-K256-tok512-u16");
+        return 0;
+    }
+
     // [dspark 2026-10-14] MOE_PROBE_ONLY=Q4K|Q40 skips the other family: cache
     // isolation — the P4 activation cache is keyed (buffer,origin,size) and the
     // q_img lives on the tensor extra; running q4_K with zero prior q4_0 calls
@@ -454,6 +495,15 @@ int main() {
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok4", true, 4);
     // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收：perm 排序路 + identity 回归）
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok64", true, 64);
+    // [tongyi R7 2026-12-17] 纯计时大形：prefill 100 t/s 战役定 GPU kernel gap。
+    // MOE_PROBE_UNI=1 环境切"全同专家"（L2 上限），real/UNI 比值 = 复用余量。
+    // n_used=16：MiniCPM5-15B 真 top-k（此前 probe 全用 8，低估一半 slot）。
+    if (!getenv("MOE_PROBE_Q5K")) {  // bench 组只在 IQ3 组跑（Q5K 引信轮太慢，另计）
+        run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, 1,   "I3X-decode-tok1-u16");
+        run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, 512, "I3X-prefill-tok512-u16");
+        run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, 512, "I3X-down-tok512-u16");
+        run_bench(ocl, GGML_TYPE_IQ3_S,   2048, 512, 160, 16, 512, "I3S-up-tok512-u16");
+    }
     // [tongyi 2026-12-17] R1 全GPU: iq3_s batched 核验收——MiniCPM5-15B 真形状
     // down [512,2048,160]（blk.2/3/4）+ 反方向覆盖 + K256 边界 + tok4 预填充
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-down", true);
