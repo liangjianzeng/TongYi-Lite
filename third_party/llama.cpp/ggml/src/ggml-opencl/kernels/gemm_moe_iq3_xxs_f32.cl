@@ -9,22 +9,20 @@
 #ifdef cl_qcom_extra_vector_types
 #pragma OPENCL EXTENSION cl_qcom_extra_vector_types : enable
 #endif
-// [tongyi R9 2026-12-17] iq3_xxs MoE prefill GEMM — gemm_moe_q4_k_f32_ns 家族移植。
+// [tongyi R9 2026-12-17 v2] iq3_xxs MoE prefill GEMM —— gemm_moe_q4_k_f32_ns 家族移植。
 // 战役（台账 R8-TILED）：gemv 式核 tok512 dequant/FMA-bound（42% ALU 峰值，K 比例
 // 实验定罪），token 维 tile 复用是唯一解；四轮原创 tiled 全灭于 Adreno 调度墙，本核
 // 走 E031 已接纳的家族先例：TILE M64×N32(tokens)×K16 + __local half4 shared_b +
 // half8 dot + float32 寄存器累加（qcom extra_vector_types；generic 后端 ext_vector 替身）。
-// 权重侧：iq3_xxs 三平面 {qs, sas, d}（load 期 convert_block+inplace transpose，k-major，
-// dense noshuffle 家族同款基建）+ backend 常驻 grid image（__constant 误编判例规避）。
-// 平面契约（cvt.cl kernel_convert_block_iq3_xxs 为准）：
-//   qs  : 1B/值，qs[row + (k/4)*ne01]（转置后）—— 一次 vload4 = 4 值
-//   sas : 1 uint/32值子块，[31:28]=aux，[27:0]=4×7bit 符号码组（第 l 组 = >>7l &127，
-//         组内 8 值 bit0..7 + parity<<7）——与 gemv batched 核 aux32 逐位同
-//   d   : 1 half/256值块，d[row + (k/256)*ne01]
-// 数学镜像 gemv batched：scale=d*(0.5+aux/2^28)*0.5；w=grid[byte]*sign*scale（half 舍入，
-// 金标 NMSE 口径，族内 q4_K gemm 同）。
-// 打包契约同 q4_K：src2=post_router（token 按专家聚簇，0xFFFFFFFF 尾填充），
-// src2_emap=每 32-col tile 专家 id，total_tiles[0]=有效 tile 数。
+// 权重平面（kernel_convert_block_iq3_xxs 真身 + gemv_moe_iq3_xxs_batched 判例）：
+//   块 98B = d(2B) + qs(64B) + aux/sas(32B)；qs 字节 = 4bit grid 索引 —— **1 字节查
+//   256 表返 uint = 4 值幅度**（read_imageui(grid_img, byte)，(g>>(8j))&0xFF 取值）；
+//   sas uint/32值子块 = [31:28]aux + 4×7bit 符号码组（8 值/组，parity<<7）。
+//   平面 k-major：qs 行 64B（qs[row + (k/4)*M] 字节）、sas 行 K/32 uint、d 行 K/256 half。
+// 数学镜像 gemv batched 核：db = d*(0.5+aux>>28)*0.5；值 = (db*grid)*(±1)（half 舍入，
+// 金标 NMSE 口径担保，族内 q4_K gemm 同）。
+// 打包契约同 q4_K：src2=post_router（token 聚簇，0xFFFFFFFF 尾填充），src2_emap=每
+// 32-col tile 专家，total_tiles[0]=有效 tile 数；洞列由 host ZERO-FILL 语义覆盖。
 
 #ifdef GGML_GENERIC_SUBGROUP_SHUFFLE
 typedef float __attribute__((ext_vector_type(8))) float8;
@@ -88,26 +86,37 @@ typedef float __attribute__((ext_vector_type(32))) float32;
     acc8.s7 += dot(a_reg.scdef, b_lm[lm_offset + 103]); \
     c_reg += convert_float8(acc8);
 
-// 半块（16 值）dequant：g0..g3=4×uint4（16 字节 grid 索引），sg=8bit 符号码
-//（组选择+parity 已在上游完成）；lane 值 = grid[byte]*sign*scale。
-#define IQ3_DEQ16(gl0, gl1, gl2, gl3, sg, scale, ra) \
+inline uint iq3_moe_bsigns(uint code) {
+    return code | ((popcount(code) & 1u) << 7);
+}
+
+// 半块 16 值（8 值组 ×2）dequant → half16。qb0..qb3 = 4 个 grid 字节（每字节查表
+// 出 4 值）；aux32 = 本 32 值子块 sas；l0 = 前半组号（0/2 → 组 l0,l0+1）。
+// 值 = (db*grid)*(±1)：sign 折叠乘法（gemv 核 (db*grid_byte)*sign 舍入序）。
+#define IQ3_DEQ16H(qb0, qb1, qb2, qb3, aux32, l0, db, ra) \
     do { \
-        ra.s0  = (half)((float)read_imageui(grid_img, (int)(gl0).s0).x * ((((sg) >> 0) & 1u) ? -scale : scale)); \
-        ra.s1  = (half)((float)read_imageui(grid_img, (int)(gl0).s1).x * ((((sg) >> 1) & 1u) ? -scale : scale)); \
-        ra.s2  = (half)((float)read_imageui(grid_img, (int)(gl0).s2).x * ((((sg) >> 2) & 1u) ? -scale : scale)); \
-        ra.s3  = (half)((float)read_imageui(grid_img, (int)(gl0).s3).x * ((((sg) >> 3) & 1u) ? -scale : scale)); \
-        ra.s4  = (half)((float)read_imageui(grid_img, (int)(gl1).s0).x * ((((sg) >> 4) & 1u) ? -scale : scale)); \
-        ra.s5  = (half)((float)read_imageui(grid_img, (int)(gl1).s1).x * ((((sg) >> 5) & 1u) ? -scale : scale)); \
-        ra.s6  = (half)((float)read_imageui(grid_img, (int)(gl1).s2).x * ((((sg) >> 6) & 1u) ? -scale : scale)); \
-        ra.s7  = (half)((float)read_imageui(grid_img, (int)(gl1).s3).x * ((((sg) >> 7) & 1u) ? -scale : scale)); \
-        ra.s8  = (half)((float)read_imageui(grid_img, (int)(gl2).s0).x * ((((sg) >> 0) & 1u) ? -scale : scale)); \
-        ra.s9  = (half)((float)read_imageui(grid_img, (int)(gl2).s1).x * ((((sg) >> 1) & 1u) ? -scale : scale)); \
-        ra.sa  = (half)((float)read_imageui(grid_img, (int)(gl2).s2).x * ((((sg) >> 2) & 1u) ? -scale : scale)); \
-        ra.sb  = (half)((float)read_imageui(grid_img, (int)(gl2).s3).x * ((((sg) >> 3) & 1u) ? -scale : scale)); \
-        ra.sc  = (half)((float)read_imageui(grid_img, (int)(gl3).s0).x * ((((sg) >> 4) & 1u) ? -scale : scale)); \
-        ra.sd  = (half)((float)read_imageui(grid_img, (int)(gl3).s1).x * ((((sg) >> 5) & 1u) ? -scale : scale)); \
-        ra.se  = (half)((float)read_imageui(grid_img, (int)(gl3).s2).x * ((((sg) >> 6) & 1u) ? -scale : scale)); \
-        ra.sf  = (half)((float)read_imageui(grid_img, (int)(gl3).s3).x * ((((sg) >> 7) & 1u) ? -scale : scale)); \
+        const uint sA = iq3_moe_bsigns(((aux32) >> (7 * (l0))) & 127u); \
+        const uint sB = iq3_moe_bsigns(((aux32) >> (7 * ((l0) + 1))) & 127u); \
+        const uint gA = read_imageui(grid_img, (int)(qb0)).x; \
+        const uint gB = read_imageui(grid_img, (int)(qb1)).x; \
+        const uint gC = read_imageui(grid_img, (int)(qb2)).x; \
+        const uint gD = read_imageui(grid_img, (int)(qb3)).x; \
+        ra.s0  = (half)((db * (float)( gA        & 0xFFu)) * ((sA & 0x01u) ? -1.f : 1.f)); \
+        ra.s1  = (half)((db * (float)((gA >>   8) & 0xFFu)) * ((sA & 0x02u) ? -1.f : 1.f)); \
+        ra.s2  = (half)((db * (float)((gA >>  16) & 0xFFu)) * ((sA & 0x04u) ? -1.f : 1.f)); \
+        ra.s3  = (half)((db * (float)((gA >>  24) & 0xFFu)) * ((sA & 0x08u) ? -1.f : 1.f)); \
+        ra.s4  = (half)((db * (float)( gB        & 0xFFu)) * ((sA & 0x10u) ? -1.f : 1.f)); \
+        ra.s5  = (half)((db * (float)((gB >>   8) & 0xFFu)) * ((sA & 0x20u) ? -1.f : 1.f)); \
+        ra.s6  = (half)((db * (float)((gB >>  16) & 0xFFu)) * ((sA & 0x40u) ? -1.f : 1.f)); \
+        ra.s7  = (half)((db * (float)((gB >>  24) & 0xFFu)) * ((sA & 0x80u) ? -1.f : 1.f)); \
+        ra.s8  = (half)((db * (float)( gC        & 0xFFu)) * ((sB & 0x01u) ? -1.f : 1.f)); \
+        ra.s9  = (half)((db * (float)((gC >>   8) & 0xFFu)) * ((sB & 0x02u) ? -1.f : 1.f)); \
+        ra.sa  = (half)((db * (float)((gC >>  16) & 0xFFu)) * ((sB & 0x04u) ? -1.f : 1.f)); \
+        ra.sb  = (half)((db * (float)((gC >>  24) & 0xFFu)) * ((sB & 0x08u) ? -1.f : 1.f)); \
+        ra.sc  = (half)((db * (float)( gD        & 0xFFu)) * ((sB & 0x10u) ? -1.f : 1.f)); \
+        ra.sd  = (half)((db * (float)((gD >>   8) & 0xFFu)) * ((sB & 0x20u) ? -1.f : 1.f)); \
+        ra.se  = (half)((db * (float)((gD >>  16) & 0xFFu)) * ((sB & 0x40u) ? -1.f : 1.f)); \
+        ra.sf  = (half)((db * (float)((gD >>  24) & 0xFFu)) * ((sB & 0x80u) ? -1.f : 1.f)); \
     } while (0)
 
 kernel void kernel_gemm_moe_iq3_xxs_f32(
@@ -150,7 +159,7 @@ kernel void kernel_gemm_moe_iq3_xxs_f32(
     const uint row = block_id_m * TILESIZE_M;
     const uint col = block_id_n * TILESIZE_N;
 
-    uint sub_block_id_m = get_local_id(0);          // 0..63：本 lane 的行内相位
+    uint sub_block_id_m = get_local_id(0);          // 0..63：行内相位（y 装载用）
     uint2 b_global_offset;
     b_global_offset.x = ((sub_block_id_m & 3) << 2) + (sub_block_id_m >> 2) * ne00;
     b_global_offset.y = b_global_offset.x + (16 * ne00);
@@ -158,34 +167,39 @@ kernel void kernel_gemm_moe_iq3_xxs_f32(
                                                      + (sub_block_id_m >> 2)];
 
     const uint row_idx = row + get_global_id(0);
-    const uint row_clamped = min(row_idx, ne01 - 1u);   // M 非 64 倍数：读 clamp 行，值弃
+    const uint row_clamped = min(row_idx, ne01 - 1u);   // M 非 64 倍数：clamp 读，值弃
+
+    // 平面行基址（k-major，[e][kq][M] 三段式）—— expert 漏乘是初版错值根因
+    const uint eid = src2_emap[block_id_n];
+    const ulong e_qs  = (ulong)eid * (ne01 * (ne00 / 4));
+    const ulong e_sas = (ulong)eid * (ne01 * (ne00 / 32));
+    const ulong e_d   = (ulong)eid * (ne01 * (ne00 / 256));
+    const __global const uchar * qs_row = src0_qs + e_qs  + row_clamped;   // [byte + kq*M]
+    const __global const uint  * sas_row = src0_sas + e_sas + row_clamped; // [sub + ..*M]
+    const __global const half  * d_row   = src0_d   + e_d   + row_clamped; // [sb + ..*M]
 
     for (uint sub = 0; sub < ne00 / 32; ++sub) {
-        const uint step = sub * 32;
-        const uint sb   = sub >> 3;
-        const uint jsb  = sub & 7;
+        const uint sb  = sub >> 3;
+        const uint aux32 = sas_row[sub * ne01];
+        const float d = (float)vload_half(0, d_row + sb * ne01);
+        const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
 
-        const half d_val = src0_d[row_clamped + sb * ne01];
-        const uint sas   = src0_sas[row_clamped + sub * ne01];
-        const float scale = (float)d_val * (0.5f + (float)(sas >> 28)) * 0.5f;
-        const uint  sg   = (sas >> (7 * (jsb & 3))) & 127u;
-        const uint  sgn  = sg | ((popcount(sg) & 1u) << 7);
-        // 8bit 码组 → 前后两 16 值半块共享（组内 8 值循环符号位；bitidx&7 展开）
+        // 本 32 值子块 = 8 grid 字节（stride M，k-major）
+        const uint qb = sub << 3;
+        const uchar q0 = qs_row[(qb + 0) * ne01];
+        const uchar q1 = qs_row[(qb + 1) * ne01];
+        const uchar q2 = qs_row[(qb + 2) * ne01];
+        const uchar q3 = qs_row[(qb + 3) * ne01];
+        const uchar q4 = qs_row[(qb + 4) * ne01];
+        const uchar q5 = qs_row[(qb + 5) * ne01];
+        const uchar q6 = qs_row[(qb + 6) * ne01];
+        const uchar q7 = qs_row[(qb + 7) * ne01];
 
-        const __global const uint * qsb = src0_qs + row_clamped + (step >> 2) * ne01;
-        uint4 a0 = vload4(0, qsb + 0 * ne01);
-        uint4 a1 = vload4(0, qsb + 1 * ne01);
-        uint4 a2 = vload4(0, qsb + 2 * ne01);
-        uint4 a3 = vload4(0, qsb + 3 * ne01);
-        uint4 b0 = vload4(0, qsb + 4 * ne01);
-        uint4 b1 = vload4(0, qsb + 5 * ne01);
-        uint4 b2 = vload4(0, qsb + 6 * ne01);
-        uint4 b3 = vload4(0, qsb + 7 * ne01);
-
-        // ---- 前 16 值半块 ----
+        // ---- 前 16 值半块（码组 jsb, jsb+1）----
         half16 ra;
-        IQ3_DEQ16(a0, a1, a2, a3, sgn, scale, ra);
+        IQ3_DEQ16H(q0, q1, q2, q3, aux32, 0, db, ra);   // 前 16 值 = 码组 0,1
         {
+            const uint step = sub * 32;
             float8 bx8_f32;
             bx8_f32.lo = read_imagef(src1, (col * ne00 + step + b_global_offset.x) / 4);
             bx8_f32.hi = read_imagef(src1, (col * ne00 + step + b_global_offset.y) / 4);
@@ -202,11 +216,11 @@ kernel void kernel_gemm_moe_iq3_xxs_f32(
             if (!skip_g3) { dotx8_reduce4(ra, shared_b, REGC_Q11, 24); }
         }
 
-        // ---- 后 16 值半块（同 sub 同 sg）----
+        // ---- 后 16 值半块（码组 jsb+2, jsb+3）----
         half16 rb;
-        IQ3_DEQ16(b0, b1, b2, b3, sgn, scale, rb);
+        IQ3_DEQ16H(q4, q5, q6, q7, aux32, 2, db, rb);   // 后 16 值 = 码组 2,3
         {
-            const uint step2 = step + TILESIZE_K;
+            const uint step2 = sub * 32 + TILESIZE_K;
             float8 bx8_f32;
             bx8_f32.lo = read_imagef(src1, (col * ne00 + step2 + b_global_offset.x) / 4);
             bx8_f32.hi = read_imagef(src1, (col * ne00 + step2 + b_global_offset.y) / 4);
