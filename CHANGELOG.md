@@ -10,6 +10,37 @@
 
 ### Added
 
+- **OpenCL MoE prefill GEMM：iq3_xxs token-tile 核（R9，2026-12-18）**：新核
+  `kernel_gemm_moe_iq3_xxs_f32`（`kernels/gemm_moe_iq3_xxs_f32.cl`）移植
+  `gemm_moe_q4_k_f32_ns` 家族骨架（TILE M64×N32tok×K16 + `__local half4 shared_b` +
+  dotx8_reduce4 + float32 reg_c 四象限 + ragged skip + out_idx scatter），权重 **raw
+  块直读**（98B=d+qs+sas 块行主序，gemv 核寻址镜像，**零额外内存**）。打包链复用
+  R6 perm：`kernel_moe_i3x_tilebase`（分桶计数 align32）+ `kernel_moe_i3x_scatter`
+  （post_router/emap）+ `kernel_moe_reorder_b`（激活聚簇，quant-agnostic 复用）。
+  开关 `GGML_OPENCL_MOE_GEMM=1`（**默认关**，`GGML_OPENCL_MOE_GEMM_MIN_TOK=64`）；
+  dst 洞列走 host zero-fill（= gemv 核零填语义等价）。**K90 真机
+  `I3X-prefill/down-tok512-u16` 154ms→36.3/39.7ms（4.2×）、K256 19→6.5ms、
+  decode tok1 544µs 零扰动；金标 tok64×3 形 `worst over 512 slots` GPU NMSE=0.000000
+  （含 UNI 双审）**。战役判例两条入册：①R8 定罪 gemv 式核 tok512 dequant/FMA-bound
+  （K 比例实验严格线性，42% ALU 峰值），token 维 tile 复用是唯一解；②**平面版判死
+  （R9-RAW-DIRECT）**：`{qs,sas,d}` SoA 平面 = 权重全量副本，整模 68 专家张量 ≈
+  +6.4GB → K90 app OOM 崩（probe 少张量金标测不出 = 验收盲区）——新纪律：**上机前
+  必须过整模内存预算闸**；q4_K 家族本就 raw 直读，平面系 dense 家族错搬的伪前提。
+- **OpenCL tiled MoE 核四轮全灭与 gemm 定向（R8，2026-12-17）**：原创 token-tile
+  核四轮迭代（v1 local 协作 604ms / v3 wave-local 914ms / v4 寄存器复用 spill
+  6857ms / v5 grid 对调 203ms vs gemv 基线 154ms）全部败于 E031 调度墙（local-
+  barrier 流水线与大寄存器 TILE 形态毒杀），tiled 资产 `GGML_OPENCL_MOE_TILED`
+  默认关休眠；**K 比例实验定罪 dequant/FMA-bound**（K256 形 18.97ms≈154/8.1 严格
+  线性 → gemv 已在 42% ALU 峰值，y/权重流量模型被 v5 否决）→ 正解定向 = 移植
+  q4_K gemm 家族（R9 落地）。遗产：sort perm 8 对齐洞填 0（gemv 零扰动）、probe
+  bench 通道（`MOE_PROBE_BENCH_ONLY`/`MOE_PROBE_UNI`）、暗雷在册 **R8-DENSE-Q4K-
+  TOK4**（q4_K dense tok4 NMSE=20.03 既有漏计，app logits-last-only 不触发，MTP
+  启用前必修）。
+- **OpenCL prefill chunk 32→512（R7，2026-12-17）**：MoE 批图 chunk 上限经 JNI
+  `g_prefill_chunk_cap` 参数化并提至 512（`TONGYI_UBATCH=512` 通道），prefill
+  **20.7→30 t/s（+45%）**、decode 9.5→10.3 t/s 无回退；release v8 装机实测过
+  GATE-FAIL 0 / buft-probe 0 CPU 行闸。tok512 大形无 CPU 金标（34GB 不可行）=
+  以 tok64 金标 + UNI 双审 + 真机文本对账担保（R7 判例口径）。
 - **OpenCL batched MoE prefill L2 复用 perm（R6，2026-12-17）**：raw batched 三型
   （iq3_xxs/iq3_s/q5_K）prefill 图接 q3_K P3 同款专家分桶排序（`tyl_moe_sort_build`：
   hist/scan/scatter 三件套，每图列序按专家聚簇 → 同专家权重块 L2 复用）；decode 臂传
