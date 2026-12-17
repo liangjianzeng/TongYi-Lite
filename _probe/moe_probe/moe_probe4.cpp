@@ -452,12 +452,16 @@ int main() {
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 8, "I3X-down", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 256, 128, 160, 8, "I3X-K256", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok4", true, 4);
+    // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收：perm 排序路 + identity 回归）
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok64", true, 64);
     // [tongyi 2026-12-17] R1 全GPU: iq3_s batched 核验收——MiniCPM5-15B 真形状
     // down [512,2048,160]（blk.2/3/4）+ 反方向覆盖 + K256 边界 + tok4 预填充
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-down", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 2048, 512, 160, 8, "I3S-updir", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 256, 128, 160, 8, "I3S-K256", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok4", true, 4);
+    // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok64", true, 64);
     // [tongyi 2026-12-17] R3 全GPU: q5_K batched 核验收——K90 首测该核挂 GPU（三轮复现），
     // 金标前设引信：MOE_PROBE_Q5K=1 才跑，且 TINY（E=2,K256,M128，爆炸半径最小）先行，
     // TINY 存活才进真形状 up [2048,512,160] / down [512,2048,160]（blk.27）。
@@ -467,6 +471,8 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_Q5_K, 512, 2048, 160, 8, "Q5K-down", true);
         run_shape(ocl, cpu, GGML_TYPE_Q5_K, 256, 128, 160, 8, "Q5K-K256", true);
         run_shape(ocl, cpu, GGML_TYPE_Q5_K, 2048, 512, 160, 8, "Q5K-PREFILL-tok4", true, 4);
+        // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
+        run_shape(ocl, cpu, GGML_TYPE_Q5_K, 512, 2048, 160, 8, "Q5K-PREFILL-tok64", true, 64);
     } else {
         printf("Q5K shapes skipped (MOE_PROBE_Q5K unset — kernel hang under debug, 台账 Q5K-HANG)\n");
     }

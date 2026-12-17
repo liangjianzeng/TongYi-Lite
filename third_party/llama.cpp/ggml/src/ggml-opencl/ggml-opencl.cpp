@@ -2070,6 +2070,10 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_moe_sort_scatter;
     cl_mem   moe_sort_buf = nullptr;
     size_t   moe_sort_cap = 0;   // bytes
+    // [tongyi R6 2026-12-17] Identity perm table for the raw batched MoE arms' decode
+    // path. The kernel side reads perm UNCONDITIONALLY (never NULL) — the q4_0/q4_K
+    // E031.47 perm-miscompile precedent is dodged by never passing a NULL pointer.
+    cl_mem   moe_perm_ident = nullptr;
 
     // [dspark 2026-10-15] M2 GPU slot bank: raw->plane conversion kernel +
     // FGSVM capability (set at ggml_cl_init from CL_DEVICE_SVM_* queries).
@@ -36118,6 +36122,112 @@ static void tongyi_route_bookkeeping(const ggml_backend_opencl_context * backend
     }
 }
 
+// [tongyi R6 2026-12-17] prefill L2-reuse perm for the raw batched MoE arms
+// (kernel_mul_mat_id_{iq3_xxs,iq3_s,q5_k}_f32_batched). Same hist/scan/scatter
+// bucket-sort kernels as the q3_K P3 path; q3_K's own block below is untouched.
+// The returned sub-buffer is per-call (caller releases; the in-order queue holds
+// its ref). *perm_out == nullptr => sort unavailable (soft-missing kernels on old
+// drivers), caller falls back to the identity table (correct, just un-reused).
+static cl_mem tyl_moe_sort_build(ggml_backend_opencl_context * backend_ctx,
+        const ggml_tensor * dst, cl_mem ids_mem,
+        int ids_elem_off, int ids_row, int n_used, int n_experts, int n_cols,
+        cl_mem * perm_out) {
+    *perm_out = nullptr;
+    cl_int err;
+    // A/B switch: GGML_OPENCL_MOE_PERM=0 => always identity (pre-R6 behaviour),
+    // used to quantify the L2-reuse win on the same prompt/app build.
+    static const bool perm_en = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_PERM");
+        return !e || e[0] != '0';
+    }();
+    if (!perm_en) {
+        return nullptr;
+    }
+    cl_kernel kh = backend_ctx->kernel_moe_sort_hist;
+    cl_kernel ks = backend_ctx->kernel_moe_sort_scan;
+    cl_kernel kc = backend_ctx->kernel_moe_sort_scatter;
+    if (!kh || !ks || !kc || n_experts + 1 > 2048 || n_cols <= 0) {
+        return nullptr;
+    }
+    const size_t hist_bytes  = ((size_t)n_experts + 1) * sizeof(cl_int);
+    const size_t perm_origin = (hist_bytes + 255) & ~(size_t)255;   // Adreno base-align
+    const size_t need = perm_origin + (size_t)n_cols * sizeof(cl_int);
+    if (backend_ctx->moe_sort_cap < need) {
+        if (backend_ctx->moe_sort_buf) {
+            CL_CHECK(clReleaseMemObject(backend_ctx->moe_sort_buf));
+            backend_ctx->moe_sort_buf = nullptr;
+        }
+        CL_CHECK((backend_ctx->moe_sort_buf = clCreateBuffer(backend_ctx->context,
+                CL_MEM_READ_WRITE, need, NULL, &err), err));
+        backend_ctx->moe_sort_cap = need;
+    }
+    cl_mem sort_buf = backend_ctx->moe_sort_buf;
+    const int n_cols_i = n_cols;
+    const int E_i      = n_experts;
+    const cl_int zero  = 0;
+    CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, sort_buf, &zero,
+            sizeof(cl_int), 0, hist_bytes, 0, NULL, NULL));
+    cl_uint a = 0;
+    CL_CHECK(clSetKernelArg(kh, a++, sizeof(cl_mem), &sort_buf));
+    CL_CHECK(clSetKernelArg(kh, a++, sizeof(cl_mem), &ids_mem));
+    CL_CHECK(clSetKernelArg(kh, a++, sizeof(int),     &ids_elem_off));
+    CL_CHECK(clSetKernelArg(kh, a++, sizeof(int),     &ids_row));
+    CL_CHECK(clSetKernelArg(kh, a++, sizeof(int),     &n_used));
+    CL_CHECK(clSetKernelArg(kh, a++, sizeof(int),     &E_i));
+    CL_CHECK(clSetKernelArg(kh, a++, sizeof(int),     &n_cols_i));
+    size_t gws_cols = (size_t)n_cols;
+    size_t lws64    = 64;
+    backend_ctx->enqueue_ndrange_kernel(kh, 1, &gws_cols, &lws64, dst);
+    a = 0;
+    CL_CHECK(clSetKernelArg(ks, a++, sizeof(cl_mem), &sort_buf));
+    const int n_buckets = n_experts + 1;
+    CL_CHECK(clSetKernelArg(ks, a++, sizeof(int),    &n_buckets));
+    size_t gws_one = 1;
+    size_t lws_one = 1;
+    backend_ctx->enqueue_ndrange_kernel(ks, 1, &gws_one, &lws_one, dst);
+    cl_buffer_region region;
+    region.origin = perm_origin;
+    region.size   = (size_t)n_cols * sizeof(cl_int);
+    cl_mem perm_sub = nullptr;
+    CL_CHECK((perm_sub = clCreateSubBuffer(sort_buf, 0, CL_BUFFER_CREATE_TYPE_REGION,
+            &region, &err), err));
+    a = 0;
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(cl_mem), &sort_buf));
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(cl_mem), &perm_sub));
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(cl_mem), &ids_mem));
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(int),     &ids_elem_off));
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(int),     &ids_row));
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(int),     &n_used));
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(int),     &E_i));
+    CL_CHECK(clSetKernelArg(kc, a++, sizeof(int),     &n_cols_i));
+    backend_ctx->enqueue_ndrange_kernel(kc, 1, &gws_cols, &lws64, dst);
+    *perm_out = perm_sub;
+    // [tongyi R6 2026-12-17] firing proof (rate-limited: first 12 builds)
+    static int perm_dbg = 0;
+    if (perm_dbg < 12) {
+        GGML_LOG_INFO("[moe-perm] sort built cols=%d E=%d used=%d #%d\n",
+                      n_cols, n_experts, n_used, ++perm_dbg);
+    }
+    return perm_sub;
+}
+
+// [tongyi R6 2026-12-17] decode-arm perm: identity permutation, built once.
+// n_tok==1 => n_cols == n_used <= 64 << 4096, the full table always covers it.
+static cl_mem tyl_moe_perm_identity(ggml_backend_opencl_context * backend_ctx) {
+    if (!backend_ctx->moe_perm_ident) {
+        cl_int err;
+        std::vector<int> host(4096);
+        for (int i = 0; i < 4096; i++) { host[i] = i; }
+        cl_mem buf = nullptr;
+        CL_CHECK((buf = clCreateBuffer(backend_ctx->context,
+                CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                host.size() * sizeof(int), host.data(), &err), err));
+        backend_ctx->moe_perm_ident = buf;
+        GGML_LOG_INFO("[moe-perm] identity table built (decode arm)\n");
+    }
+    return backend_ctx->moe_perm_ident;
+}
+
 static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * src2, ggml_tensor * dst) {
@@ -36438,10 +36548,23 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         CL_CHECK(clSetKernelArg(ki3, ka++, sizeof(int),     &i3_ids_row));
         CL_CHECK(clSetKernelArg(ki3, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[1]));
         CL_CHECK(clSetKernelArg(ki3, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[2]));
+        // [tongyi R6 2026-12-17] prefill L2 reuse: expert-bucket col order (perm).
+        // decode (tok==1) => identity table; kernel side never sees NULL.
+        cl_mem i3_perm_sub = nullptr;
+        cl_mem i3_perm     = nullptr;
+        if (i3_tok > 1) {
+            i3_perm_sub = tyl_moe_sort_build(backend_ctx, dst, extra2->data_device,
+                    i3_ids_off, i3_ids_row, i3_used, i3_E, (int)i3_cols, &i3_perm);
+        }
+        if (!i3_perm) {
+            i3_perm = tyl_moe_perm_identity(backend_ctx);
+        }
+        CL_CHECK(clSetKernelArg(ki3, ka++, sizeof(cl_mem), &i3_perm));
         // 显式 local（Adreno 对 2D 网格 + NULL local 有挂死前科）
         size_t i3_gws[2] = { (size_t)i3_cols, (size_t)i3_M };
         size_t i3_lws[2] = { (i3_cols < 8) ? (size_t)i3_cols : 8, 4 };
         backend_ctx->enqueue_ndrange_kernel(ki3, 2, i3_gws, i3_lws, dst);
+        if (i3_perm_sub) { CL_CHECK(clReleaseMemObject(i3_perm_sub)); }
         if (i3_b_owned) {
             CL_CHECK(clReleaseMemObject(i3_bimg));
             CL_CHECK(clReleaseMemObject(bsub));
@@ -36552,10 +36675,23 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_ids_row));
         CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[1]));
         CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[2]));
+        // [tongyi R6 2026-12-17] prefill L2 reuse: expert-bucket col order (perm).
+        // decode (tok==1) => identity table; kernel side never sees NULL.
+        cl_mem i3s_perm_sub = nullptr;
+        cl_mem i3s_perm     = nullptr;
+        if (i3s_tok > 1) {
+            i3s_perm_sub = tyl_moe_sort_build(backend_ctx, dst, extra2->data_device,
+                    i3s_ids_off, i3s_ids_row, i3s_used, i3s_E, (int)i3s_cols, &i3s_perm);
+        }
+        if (!i3s_perm) {
+            i3s_perm = tyl_moe_perm_identity(backend_ctx);
+        }
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_mem), &i3s_perm));
         // 显式 local（Adreno 对 2D 网格 + NULL local 有挂死前科）
         size_t i3s_gws[2] = { (size_t)i3s_cols, (size_t)i3s_M };
         size_t i3s_lws[2] = { (i3s_cols < 8) ? (size_t)i3s_cols : 8, 4 };
         backend_ctx->enqueue_ndrange_kernel(ki3s, 2, i3s_gws, i3s_lws, dst);
+        if (i3s_perm_sub) { CL_CHECK(clReleaseMemObject(i3s_perm_sub)); }
         if (i3s_b_owned) {
             CL_CHECK(clReleaseMemObject(i3s_bimg));
             CL_CHECK(clReleaseMemObject(bsub));
@@ -36659,10 +36795,23 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_ids_row));
         CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[1]));
         CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[2]));
+        // [tongyi R6 2026-12-17] prefill L2 reuse: expert-bucket col order (perm).
+        // decode (tok==1) => identity table; kernel side never sees NULL.
+        cl_mem q5k_perm_sub = nullptr;
+        cl_mem q5k_perm     = nullptr;
+        if (q5k_tok > 1) {
+            q5k_perm_sub = tyl_moe_sort_build(backend_ctx, dst, extra2->data_device,
+                    q5k_ids_off, q5k_ids_row, q5k_used, q5k_E, (int)q5k_cols, &q5k_perm);
+        }
+        if (!q5k_perm) {
+            q5k_perm = tyl_moe_perm_identity(backend_ctx);
+        }
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_mem), &q5k_perm));
         // 显式 local（Adreno 对 2D 网格 + NULL local 有挂死前科）
         size_t q5k_gws[2] = { (size_t)q5k_cols, (size_t)q5k_M };
         size_t q5k_lws[2] = { (q5k_cols < 8) ? (size_t)q5k_cols : 8, 4 };
         backend_ctx->enqueue_ndrange_kernel(kq5k, 2, q5k_gws, q5k_lws, dst);
+        if (q5k_perm_sub) { CL_CHECK(clReleaseMemObject(q5k_perm_sub)); }
         if (q5k_b_owned) {
             CL_CHECK(clReleaseMemObject(q5k_bimg));
             CL_CHECK(clReleaseMemObject(bsub));
