@@ -189,6 +189,14 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
                     // [tongyi 2026-12-17] S1 归因③：CPU 参考 dequantize_row_iq3_xxs（ggml-quants.c:2760 同源）
                     dequantize_row_iq3_xxs((const block_iq3_xxs *)(qdata.data() + (size_t)e * slice_b),
                                            tmp.data(), (size_t)K * N);
+                } else if (qt == GGML_TYPE_IQ3_S) {
+                    // [tongyi 2026-12-17] R1 全GPU：CPU 参考 dequantize_row_iq3_s（ggml-quants.c:2794 同源）
+                    dequantize_row_iq3_s((const block_iq3_s *)(qdata.data() + (size_t)e * slice_b),
+                                         tmp.data(), (size_t)K * N);
+                } else if (qt == GGML_TYPE_Q5_K) {
+                    // [tongyi 2026-12-17] R3 全GPU：CPU 参考 dequantize_row_q5_K（ggml-quants.c:1796 同源）
+                    dequantize_row_q5_K((const block_q5_K *)(qdata.data() + (size_t)e * slice_b),
+                                        tmp.data(), (size_t)K * N);
                 } else {
                     die("unsupported type");
                 }
@@ -399,6 +407,7 @@ static void run_dense(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
 }
 
 int main() {
+    setbuf(stdout, NULL);   // [tongyi 2026-12-17] 无缓冲：GPU 挂死时日志尾部=肇事形状（曾被缓冲骗两次）
     ggml_backend_load_all();
     ggml_backend_dev_t ocl = nullptr, cpu = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -443,6 +452,24 @@ int main() {
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 8, "I3X-down", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 256, 128, 160, 8, "I3X-K256", true);
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok4", true, 4);
+    // [tongyi 2026-12-17] R1 全GPU: iq3_s batched 核验收——MiniCPM5-15B 真形状
+    // down [512,2048,160]（blk.2/3/4）+ 反方向覆盖 + K256 边界 + tok4 预填充
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-down", true);
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 2048, 512, 160, 8, "I3S-updir", true);
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 256, 128, 160, 8, "I3S-K256", true);
+    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok4", true, 4);
+    // [tongyi 2026-12-17] R3 全GPU: q5_K batched 核验收——K90 首测该核挂 GPU（三轮复现），
+    // 金标前设引信：MOE_PROBE_Q5K=1 才跑，且 TINY（E=2,K256,M128，爆炸半径最小）先行，
+    // TINY 存活才进真形状 up [2048,512,160] / down [512,2048,160]（blk.27）。
+    if (getenv("MOE_PROBE_Q5K")) {
+        run_shape(ocl, cpu, GGML_TYPE_Q5_K, 256, 128, 2, 2, "Q5K-TINY", true);
+        run_shape(ocl, cpu, GGML_TYPE_Q5_K, 2048, 512, 160, 8, "Q5K-up", true);
+        run_shape(ocl, cpu, GGML_TYPE_Q5_K, 512, 2048, 160, 8, "Q5K-down", true);
+        run_shape(ocl, cpu, GGML_TYPE_Q5_K, 256, 128, 160, 8, "Q5K-K256", true);
+        run_shape(ocl, cpu, GGML_TYPE_Q5_K, 2048, 512, 160, 8, "Q5K-PREFILL-tok4", true, 4);
+    } else {
+        printf("Q5K shapes skipped (MOE_PROBE_Q5K unset — kernel hang under debug, 台账 Q5K-HANG)\n");
+    }
     }
     if (!skip_batched && !only_q40) {
     // [dspark 2026-10-14] q4_K batched kernel bisection (phone garble)

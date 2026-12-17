@@ -435,6 +435,8 @@ set(GGML_OPENCL_KERNELS
     mul_mm_ptq1_0_f32_l4_lm
     gemv_noshuffle_iq4_xs_plane_f32
     gemv_moe_iq3_xxs_batched
+    gemv_moe_iq3_s_batched
+    gemv_moe_q5_k_batched
     gemv_noshuffle_ptq1_0_f32
     gemv_noshuffle_q3_k_plane_f32
     g1_ssm_layer

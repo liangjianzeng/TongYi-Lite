@@ -193,6 +193,8 @@ static_assert((int) tongyi::RTYPE_Q8_0  == (int) GGML_TYPE_Q8_0,  "route type mi
 static_assert((int) tongyi::RTYPE_MXFP4 == (int) GGML_TYPE_MXFP4, "route type mirror");
 static_assert((int) tongyi::RTYPE_IQ4_XS == (int) GGML_TYPE_IQ4_XS, "route type mirror");
 static_assert((int) tongyi::RTYPE_IQ3_XXS == (int) GGML_TYPE_IQ3_XXS, "route type mirror");
+static_assert((int) tongyi::RTYPE_IQ3_S == (int) GGML_TYPE_IQ3_S, "route type mirror"); // [tongyi 2026-12-17] R1
+static_assert((int) tongyi::RTYPE_Q5_K  == (int) GGML_TYPE_Q5_K,  "route type mirror"); // [tongyi 2026-12-17] R3
 
 static size_t align_to(size_t value, size_t to_alignment) {
     GGML_ASSERT(to_alignment && "Invalid alignment (must be non-zero)");
@@ -2016,6 +2018,8 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemv_q3_k_f32 = nullptr;      // [tongyi R-284 2026-11-05] dense q3_K decode GEMV (same planes, E=1)
     cl_kernel kernel_mul_mat_id_iq4_xs_f32_batched;  // [tongyi M1 2026-10-25] batched MoE gather (iq4_xs, G-733 M1)
     cl_kernel kernel_mul_mat_id_iq3_xxs_f32_batched = nullptr;  // [tongyi 2026-12-17] batched MoE gather (iq3_xxs, S1 归因③)
+    cl_kernel kernel_mul_mat_id_iq3_s_f32_batched = nullptr;    // [tongyi 2026-12-17] batched MoE gather (iq3_s, R1 全GPU)
+    cl_kernel kernel_mul_mat_id_q5_k_f32_batched = nullptr;     // [tongyi 2026-12-17] batched MoE gather (q5_K, R3 全GPU)
 
     // [dspark 2026-10-14] P4: batched MoE activation image cache. The dense-loop
     // fixed q_img is cached on the weight tensor's extra, but the activation
@@ -8289,6 +8293,41 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
+    // gemv_moe_iq3_s_batched
+    {
+        // [tongyi 2026-12-17] R1 全GPU: iq3_s batched MoE（MiniCPM5-15B blk.2/3/4.ffn_down_exps
+        // 此前 no_route → CPU）。E031 同源纪律：独立 program、最小 opts（无 VSB/SIMDGROUP define）
+        std::string i3s_m1_opts = std::string("-cl-std=") + opencl_c_std + " -cl-mad-enable";
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src_CL_iq3s_m1 {
+            #include "gemv_moe_iq3_s_batched.cl.h"
+        };
+#else
+        const std::string kernel_src_CL_iq3s_m1 = read_file("gemv_moe_iq3_s_batched.cl");
+#endif
+        cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_iq3s_m1.c_str(), i3s_m1_opts.c_str());
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_iq3_s_f32_batched = clCreateKernel(prog, "kernel_mul_mat_id_iq3_s_f32_batched", &err), err));
+        CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+    // gemv_moe_q5_k_batched
+    {
+        // [tongyi 2026-12-17] R3 全GPU: q5_K batched MoE（MiniCPM5-15B blk.27.ffn_up/down_exps
+        // 此前 no_route → CPU）。E031 同源纪律：独立 program、最小 opts。
+        // ★ q5_K 解码复杂度高于 q4_K（qh 高位+dmin 双标度），740/E031.41 金标必跑。
+        std::string q5k_m1_opts = std::string("-cl-std=") + opencl_c_std + " -cl-mad-enable";
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src_CL_q5k_m1 {
+            #include "gemv_moe_q5_k_batched.cl.h"
+        };
+#else
+        const std::string kernel_src_CL_q5k_m1 = read_file("gemv_moe_q5_k_batched.cl");
+#endif
+        cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_q5k_m1.c_str(), q5k_m1_opts.c_str());
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_q5_k_f32_batched = clCreateKernel(prog, "kernel_mul_mat_id_q5_k_f32_batched", &err), err));
+        CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
     // gemv_noshuffle_q4_k_f32
     {
         std::string CL_gemv_compile_opts = std::string("-cl-std=") + opencl_c_std +
@@ -14388,6 +14427,11 @@ static tongyi::RouteContext tongyi_route_context(const ggml_backend_opencl_conte
     static const bool dense_off  = [] { const char * e = getenv("GGML_OPENCL_DENSE_MOE");         return e && e[0] == '0'; }();
     static const bool dense_on   = [] { const char * e = getenv("GGML_OPENCL_DENSE_MOE");         return e && e[0] == '1'; }();
     static const bool batched_off= [] { const char * e = getenv("GGML_OPENCL_BATCHED_MOE");       return e && e[0] == '0'; }();
+    // [tongyi 2026-12-17 平反] R3 q5_K 默认上 GPU：五轮"挂 GPU"实为 HyperOS system_server
+    // 级联崩溃（守望 logcat 实录 killCore 空转+DEAD_REPLY，无 kgsl fault；台账 Q5K-EXONERATED）。
+    // 真雷 vload4 offset 语义已修（harness guard-page 实锤）+ 5/5 NMSE=1e-13。
+    // env=0 保留为紧急刹车（同族 batched_off 形态）。
+    static const bool q5k_on     = [] { const char * e = getenv("GGML_OPENCL_MOE_Q5K");           return !e || e[0] != '0'; }();
     tongyi::RouteContext c = {};
     c.gen = backend_ctx ? (tongyi::RGen)backend_ctx->adreno_gen : tongyi::RGEN_UNKNOWN;
     c.compiler = (backend_ctx && backend_ctx->gpu_family == GPU_FAMILY::ADRENO)
@@ -14400,6 +14444,7 @@ static tongyi::RouteContext tongyi_route_context(const ggml_backend_opencl_conte
     c.dense_off = dense_off;
     c.dense_force = dense_on;
     c.batched_off = batched_off;
+    c.q5k_on = q5k_on;   // [tongyi 2026-12-17] R3 opt-in
     // [TYL-UNLOCK-R4] A 路 view 闸（默认 false = G-740 原判据；仅 Mesa + env=1）
     c.moe_view_slot = moe_view_slot_unlock(backend_ctx);
     return c;
@@ -17288,7 +17333,12 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_S) {
+    // [tongyi 2026-12-17] 2D 门（镜像 iq4_xs/iq3_xxs 门，R1 全GPU）：仅 2D 权重做 SoA——
+    // 3D MoE 专家权重必须保持 raw 直读：batched-MoE 内核消费 generic extra 的 raw 字节
+    //（raw0->data_device），若被 iq3_s SoA extra 替换 extra，派发侧 (ggml_tensor_extra_cl*)
+    // 强转即错读指针。batched-only 契约：准入/派发同门（路由表 mmid_iq3_s_batched 行，
+    // set_tensor/support 失配走 GGML_ABORT 不静默）。
+    if (tensor->type == GGML_TYPE_IQ3_S && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -19686,7 +19736,8 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_S) {
+    // [tongyi 2026-12-17] 2D 门（死孪生逐字同步，同活分支——R1 全GPU）
+    if (tensor->type == GGML_TYPE_IQ3_S && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -20657,7 +20708,11 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
     // (R-029: #endif removed together with its #ifdef above)
         return;
     }
-    if (tensor->type == GGML_TYPE_Q5_K) {
+    // [tongyi 2026-12-17] 2D 门（镜像 iq4_xs/iq3_xxs/iq3_s 门，R3 全GPU）：仅 2D 权重做 SoA——
+    // 3D MoE 专家权重必须保持 raw 直读（batched 内核消费 generic extra raw 字节；
+    // 若被 SoA extra 替换，派发侧强转错读）。get_tensor 下载路径的 SoA 重构对本型 3D
+    // 不可达：route=CPU 时张量根本不落 OpenCL；route=GPU 失配走 GGML_ABORT 不静默。
+    if (tensor->type == GGML_TYPE_Q5_K && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         // [TYL-OPENCL-FIX 2026-10-28] See ggml_opencl_soa_check_parent(): validate
         // the SoA parent before deriving subbuffers from it. This replaces the bare
@@ -21535,7 +21590,9 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_S) {
+    // [tongyi 2026-12-17] 3D 守卫：3D 专家权重 set_tensor 侧已被 2D 门留 raw（generic extra），
+    // 下载必须走通用 raw 路径；若进本支会把 generic extra 当 SoA 平面指针错读（错 mem 崩）。
+    if (tensor->type == GGML_TYPE_IQ3_S && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -21595,7 +21652,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ3_XXS) {
+    if (tensor->type == GGML_TYPE_IQ3_XXS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {  // [tongyi 2026-12-17] 3D 守卫，同上
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -22674,7 +22731,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         CL_CHECK(clReleaseMemObject(data_device));
         return;
     }
-    if (tensor->type == GGML_TYPE_IQ4_XS) {
+    if (tensor->type == GGML_TYPE_IQ4_XS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {  // [tongyi 2026-12-17] 3D 守卫，同上
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -22982,7 +23039,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         CL_CHECK(clReleaseMemObject(data_device));
         return;
     }
-    if (tensor->type == GGML_TYPE_Q5_K) {
+    if (tensor->type == GGML_TYPE_Q5_K && tensor->ne[2] == 1 && tensor->ne[3] == 1) {  // [tongyi 2026-12-17] 3D 守卫，同上（R3 配套）
         ggml_tensor_extra_cl_q5_K * extra = (ggml_tensor_extra_cl_q5_K *)tensor->extra;
 
         cl_mem data_device = ggml_cl_create_temp_download_buffer(context, queue, ggml_nbytes(tensor), tensor->name);
@@ -36084,7 +36141,9 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
     const bool is_iq4xs = src0->type == GGML_TYPE_IQ4_XS;
     // [tongyi 2026-12-17] iq3_xxs 入表（batched-only 家族；S1 归因③，raw 直读同 iq4_xs）
     const bool is_iq3xxs = src0->type == GGML_TYPE_IQ3_XXS;
-    if (!is_q4_0 && !is_q4_k && !is_q3_k && !is_iq4xs && !is_iq3xxs) {
+    const bool is_iq3s   = src0->type == GGML_TYPE_IQ3_S;   // [tongyi 2026-12-17] R1 全GPU
+    const bool is_iq5k   = src0->type == GGML_TYPE_Q5_K;    // [tongyi 2026-12-17] R3 全GPU
+    if (!is_q4_0 && !is_q4_k && !is_q3_k && !is_iq4xs && !is_iq3xxs && !is_iq3s && !is_iq5k) {
         ggml_cl_mmid_gate_fail(1, "quant_type", src0, src1, src2, "batched covers q4_0/q4_K/q3_K/iq4_xs/iq3_xxs only");
         return false;
     }
@@ -36389,14 +36448,235 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         }
         return true;
     }
+    // [tongyi 2026-12-17] R1 全GPU: iq3_s batched（骨架=同日 iq3_xxs 支）：直读原始块布局
+    // （[E][M][K/256*110B]），无平面无 q_img——必须在族平面解引用（wq/wq_img_slot）之前
+    // 分流。grid 表复用 backend 常驻 iq3_s_grid_image（同 gemv_noshuffle_iq3_s 家族手法）。
+    if (is_iq3s) {
+        const int    i3s_K    = (int)src0->ne[0];
+        const int    i3s_M    = (int)src0->ne[1];
+        const int    i3s_E    = (int)src0->ne[2];
+        const int    i3s_used = (int)src2->ne[0];
+        const int    i3s_tok  = (int)src2->ne[1];
+        const int    i3s_ne11 = (int)src1->ne[1];
+        const int    i3s_ids_row = (int)(src2->nb[1] / sizeof(int));
+        const long long i3s_cols = (long long)i3s_used * i3s_tok;
+        cl_int       err;
+        if (i3s_K % 256 != 0) {
+            ggml_cl_mmid_gate_fail(7, "shape_align", src0, src1, src2, "iq3_s K%256 (block_iq3_s)");
+            return false;
+        }
+        if (!backend_ctx->kernel_mul_mat_id_iq3_s_f32_batched) {
+            ggml_cl_mmid_gate_fail(2, "kernel_iq3s", src0, src1, src2, "batched kernel not registered (soft-adreno/compile fail)");
+            return false;
+        }
+        if (!backend_ctx->iq3_s_grid_image) {
+            ggml_cl_mmid_gate_fail(2, "grid_iq3s", src0, src1, src2, "iq3_s grid image missing (context init)");
+            return false;
+        }
+        ggml_tensor_extra_cl * i3s_raw0 = (ggml_tensor_extra_cl *)soa0->extra;
+        if (!i3s_raw0 || !i3s_raw0->data_device) {
+            ggml_cl_mmid_gate_fail(2, "planes_iq3s", src0, src1, src2, "raw tensor buffer missing (set_tensor 2D gate?)");
+            return false;
+        }
+        const cl_ulong b_org = (cl_ulong)(extra1->offset + src1->view_offs);
+        const size_t   b_sz  = (size_t)src1->ne[2] * (size_t)i3s_ne11 * (size_t)i3s_K * sizeof(float);
+        // b 图与 iq3_xxs 支共用 moe_b_cache（键 (src,origin,size) 与权重型无关，K 相同即命中）
+        static const bool i3s_bcache = [] { const char * e = getenv("GGML_OPENCL_MOE_BCACHE"); return !e || e[0] != '0'; }();
+        cl_mem bsub = nullptr, i3s_bimg = nullptr;
+        bool   i3s_b_owned = false;
+        int    i3s_slot = -1;
+        if (i3s_bcache) {
+            for (int ci = 0; ci < 160; ++ci) {
+                auto & ce = backend_ctx->moe_b_cache[ci];
+                if (ce.sub && ce.src == extra1->data_device && ce.origin == (size_t)b_org && ce.size == b_sz) {
+                    bsub = ce.sub;
+                    i3s_bimg = ce.img;
+                    break;
+                }
+            }
+        }
+        if (i3s_bimg == nullptr) {
+            cl_buffer_region breg = { (size_t)b_org, b_sz };
+            CL_CHECK((bsub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &breg, &err), err));
+            if (i3s_bcache) {
+                i3s_slot = backend_ctx->moe_b_cache_next;
+                backend_ctx->moe_b_cache_next = (backend_ctx->moe_b_cache_next + 1) % 160;
+                auto & slot = backend_ctx->moe_b_cache[i3s_slot];
+                if (slot.sub) {
+                    CL_CHECK(clReleaseMemObject(slot.img));
+                    CL_CHECK(clReleaseMemObject(slot.sub));
+                    slot.sub = nullptr; slot.img = nullptr; slot.src = nullptr;
+                    slot.origin = 0; slot.size = 0;
+                }
+                slot.sub = bsub;
+            } else {
+                i3s_b_owned = true;
+            }
+            cl_image_format bfmt = { CL_RGBA, CL_FLOAT };
+            cl_image_desc bdesc;
+            memset(&bdesc, 0, sizeof(bdesc));
+            bdesc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            bdesc.image_width = b_sz / 16;   // float4 像素（同族 b_img）
+            bdesc.buffer      = bsub;
+            CL_CHECK((i3s_bimg = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &bfmt, &bdesc, NULL, &err), err));
+            if (i3s_slot >= 0) {
+                auto & slot = backend_ctx->moe_b_cache[i3s_slot];
+                slot.src = extra1->data_device;
+                slot.origin = (size_t)b_org;
+                slot.size = b_sz;
+                slot.img = i3s_bimg;
+            }
+        }
+
+        cl_mem   i3s_src0_raw = i3s_raw0->data_device;
+        cl_ulong i3s_src0_off = (cl_ulong)(i3s_raw0->offset + soa0->view_offs);
+        cl_mem   i3s_grid_img = backend_ctx->iq3_s_grid_image;
+        int      i3s_ids_off = (int)((extra2->offset + src2->view_offs) / sizeof(int));
+        cl_ulong i3s_dst_base = (cl_ulong)(extrad->offset + dst->view_offs);
+        cl_kernel ki3s = backend_ctx->kernel_mul_mat_id_iq3_s_f32_batched;
+        cl_uint ka = 0;
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_mem),  &i3s_src0_raw));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_ulong), &i3s_src0_off));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_mem),  &i3s_grid_img));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_mem),  &i3s_bimg));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_mem),  &extra2->data_device));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_ids_off));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_mem),  &extrad->data_device));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_ulong),&i3s_dst_base));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_K));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_M));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_used));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_tok));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_ne11));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_E));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(int),     &i3s_ids_row));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[1]));
+        CL_CHECK(clSetKernelArg(ki3s, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[2]));
+        // 显式 local（Adreno 对 2D 网格 + NULL local 有挂死前科）
+        size_t i3s_gws[2] = { (size_t)i3s_cols, (size_t)i3s_M };
+        size_t i3s_lws[2] = { (i3s_cols < 8) ? (size_t)i3s_cols : 8, 4 };
+        backend_ctx->enqueue_ndrange_kernel(ki3s, 2, i3s_gws, i3s_lws, dst);
+        if (i3s_b_owned) {
+            CL_CHECK(clReleaseMemObject(i3s_bimg));
+            CL_CHECK(clReleaseMemObject(bsub));
+        }
+        return true;
+    }
+    // [tongyi 2026-12-17] R3 全GPU: q5_K batched（骨架=同日 iq3_s 支，无 grid 表参数
+    // ——同 iq4_xs M1 支构）：直读原始块布局（[E][M][K/256*176B]），族平面解引用前分流。
+    if (is_iq5k) {
+        const int    q5k_K    = (int)src0->ne[0];
+        const int    q5k_M    = (int)src0->ne[1];
+        const int    q5k_E    = (int)src0->ne[2];
+        const int    q5k_used = (int)src2->ne[0];
+        const int    q5k_tok  = (int)src2->ne[1];
+        const int    q5k_ne11 = (int)src1->ne[1];
+        const int    q5k_ids_row = (int)(src2->nb[1] / sizeof(int));
+        const long long q5k_cols = (long long)q5k_used * q5k_tok;
+        cl_int       err;
+        if (q5k_K % 256 != 0) {
+            ggml_cl_mmid_gate_fail(7, "shape_align", src0, src1, src2, "q5_K K%256 (block_q5_K)");
+            return false;
+        }
+        if (!backend_ctx->kernel_mul_mat_id_q5_k_f32_batched) {
+            ggml_cl_mmid_gate_fail(2, "kernel_q5k", src0, src1, src2, "batched kernel not registered (soft-adreno/compile fail)");
+            return false;
+        }
+        ggml_tensor_extra_cl * q5k_raw0 = (ggml_tensor_extra_cl *)soa0->extra;
+        if (!q5k_raw0 || !q5k_raw0->data_device) {
+            ggml_cl_mmid_gate_fail(2, "planes_q5k", src0, src1, src2, "raw tensor buffer missing (set_tensor 2D gate?)");
+            return false;
+        }
+        const cl_ulong b_org = (cl_ulong)(extra1->offset + src1->view_offs);
+        const size_t   b_sz  = (size_t)src1->ne[2] * (size_t)q5k_ne11 * (size_t)q5k_K * sizeof(float);
+        // b 图与同族支共用 moe_b_cache（键 (src,origin,size) 与权重型无关）
+        static const bool q5k_bcache = [] { const char * e = getenv("GGML_OPENCL_MOE_BCACHE"); return !e || e[0] != '0'; }();
+        cl_mem bsub = nullptr, q5k_bimg = nullptr;
+        bool   q5k_b_owned = false;
+        int    q5k_slot = -1;
+        if (q5k_bcache) {
+            for (int ci = 0; ci < 160; ++ci) {
+                auto & ce = backend_ctx->moe_b_cache[ci];
+                if (ce.sub && ce.src == extra1->data_device && ce.origin == (size_t)b_org && ce.size == b_sz) {
+                    bsub = ce.sub;
+                    q5k_bimg = ce.img;
+                    break;
+                }
+            }
+        }
+        if (q5k_bimg == nullptr) {
+            cl_buffer_region breg = { (size_t)b_org, b_sz };
+            CL_CHECK((bsub = clCreateSubBuffer(extra1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &breg, &err), err));
+            if (q5k_bcache) {
+                q5k_slot = backend_ctx->moe_b_cache_next;
+                backend_ctx->moe_b_cache_next = (backend_ctx->moe_b_cache_next + 1) % 160;
+                auto & slot = backend_ctx->moe_b_cache[q5k_slot];
+                if (slot.sub) {
+                    CL_CHECK(clReleaseMemObject(slot.img));
+                    CL_CHECK(clReleaseMemObject(slot.sub));
+                    slot.sub = nullptr; slot.img = nullptr; slot.src = nullptr;
+                    slot.origin = 0; slot.size = 0;
+                }
+                slot.sub = bsub;
+            } else {
+                q5k_b_owned = true;
+            }
+            cl_image_format bfmt = { CL_RGBA, CL_FLOAT };
+            cl_image_desc bdesc;
+            memset(&bdesc, 0, sizeof(bdesc));
+            bdesc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            bdesc.image_width = b_sz / 16;   // float4 像素（同族 b_img）
+            bdesc.buffer      = bsub;
+            CL_CHECK((q5k_bimg = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &bfmt, &bdesc, NULL, &err), err));
+            if (q5k_slot >= 0) {
+                auto & slot = backend_ctx->moe_b_cache[q5k_slot];
+                slot.src = extra1->data_device;
+                slot.origin = (size_t)b_org;
+                slot.size = b_sz;
+                slot.img = q5k_bimg;
+            }
+        }
+
+        cl_mem   q5k_src0_raw = q5k_raw0->data_device;
+        cl_ulong q5k_src0_off = (cl_ulong)(q5k_raw0->offset + soa0->view_offs);
+        int      q5k_ids_off = (int)((extra2->offset + src2->view_offs) / sizeof(int));
+        cl_ulong q5k_dst_base = (cl_ulong)(extrad->offset + dst->view_offs);
+        cl_kernel kq5k = backend_ctx->kernel_mul_mat_id_q5_k_f32_batched;
+        cl_uint ka = 0;
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_mem),  &q5k_src0_raw));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_ulong), &q5k_src0_off));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_mem),  &q5k_bimg));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_mem),  &extra2->data_device));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_ids_off));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_mem),  &extrad->data_device));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_ulong),&q5k_dst_base));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_K));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_M));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_used));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_tok));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_ne11));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_E));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(int),     &q5k_ids_row));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[1]));
+        CL_CHECK(clSetKernelArg(kq5k, ka++, sizeof(cl_ulong),(cl_ulong *)&dst->nb[2]));
+        // 显式 local（Adreno 对 2D 网格 + NULL local 有挂死前科）
+        size_t q5k_gws[2] = { (size_t)q5k_cols, (size_t)q5k_M };
+        size_t q5k_lws[2] = { (q5k_cols < 8) ? (size_t)q5k_cols : 8, 4 };
+        backend_ctx->enqueue_ndrange_kernel(kq5k, 2, q5k_gws, q5k_lws, dst);
+        if (q5k_b_owned) {
+            CL_CHECK(clReleaseMemObject(q5k_bimg));
+            CL_CHECK(clReleaseMemObject(bsub));
+        }
+        return true;
+    }
     // [tongyi M1 2026-10-25] iq4_xs 走下方 M1 原始布局分支，不消费族平面——
     // 这里必须给 nullptr，否则三元链落到 pextra3k（NULL）解引用 SEGV（真机实锤）
-    cl_mem wq = is_q4_0 ? pextra40->q : (is_q4_k ? pextra4k->q : ((is_iq4xs || is_iq3xxs) ? nullptr : pextra3k->q));
+    cl_mem wq = is_q4_0 ? pextra40->q : (is_q4_k ? pextra4k->q : ((is_iq4xs || is_iq3xxs || is_iq3s || is_iq5k) ? nullptr : pextra3k->q));
     // q4_0: one d plane; q4_K: two precomputed effective-scale planes;
     // q3_K: two host-decoded dl planes (row-even/row-odd)
-    cl_mem wd = is_q4_0 ? pextra40->d : (is_q4_k ? pextra4k->seff : ((is_iq4xs || is_iq3xxs) ? nullptr : pextra3k->se0));
-    cl_mem we = is_q4_0 ? nullptr     : (is_q4_k ? pextra4k->meff : ((is_iq4xs || is_iq3xxs) ? nullptr : pextra3k->se1));
-    cl_mem * wq_img_slot = is_q4_0 ? &pextra40->q_img : (is_q4_k ? &pextra4k->q_img : ((is_iq4xs || is_iq3xxs) ? nullptr : &pextra3k->q_img));
+    cl_mem wd = is_q4_0 ? pextra40->d : (is_q4_k ? pextra4k->seff : ((is_iq4xs || is_iq3xxs || is_iq3s || is_iq5k) ? nullptr : pextra3k->se0));
+    cl_mem we = is_q4_0 ? nullptr     : (is_q4_k ? pextra4k->meff : ((is_iq4xs || is_iq3xxs || is_iq3s || is_iq5k) ? nullptr : pextra3k->se1));
+    cl_mem * wq_img_slot = is_q4_0 ? &pextra40->q_img : (is_q4_k ? &pextra4k->q_img : ((is_iq4xs || is_iq3xxs || is_iq3s || is_iq5k) ? nullptr : &pextra3k->q_img));
     // the per-expert transposed layout only exists when set_tensor's dense-MoE
     // branch ran — same name/shape gate, both sides stay consistent
     // [tongyi TYL-UNLOCK R-112] 配对闸③: batched 派发与平面装填同闸 (解封后 R-084 的 gen/shape
@@ -44556,6 +44836,20 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
             return;
         }
         GGML_ABORT("iq3_xxs batched MoE: precondition failed (set_tensor/support gate mismatch)");
+    }
+    // [tongyi 2026-12-17] R1: iq3_s batched-only (same contract as q3_K/iq4_xs/iq3_xxs)
+    if (src0->type == GGML_TYPE_IQ3_S) {
+        if (batched_moe_enabled && ggml_cl_mul_mat_id_batched(backend, src0, src1, src2, dst)) {
+            return;
+        }
+        GGML_ABORT("iq3_s batched MoE: precondition failed (set_tensor/support gate mismatch)");
+    }
+    // [tongyi 2026-12-17] R3: q5_K batched-only (same contract as q3_K/iq4_xs/iq3_xxs/iq3_s)
+    if (src0->type == GGML_TYPE_Q5_K) {
+        if (batched_moe_enabled && ggml_cl_mul_mat_id_batched(backend, src0, src1, src2, dst)) {
+            return;
+        }
+        GGML_ABORT("q5_K batched MoE: precondition failed (set_tensor/support gate mismatch)");
     }
 
     // the matmul kernels only write the rows an expert owns, so zero the skipped rows here
