@@ -195,6 +195,7 @@ static_assert((int) tongyi::RTYPE_IQ4_XS == (int) GGML_TYPE_IQ4_XS, "route type 
 static_assert((int) tongyi::RTYPE_IQ3_XXS == (int) GGML_TYPE_IQ3_XXS, "route type mirror");
 static_assert((int) tongyi::RTYPE_IQ3_S == (int) GGML_TYPE_IQ3_S, "route type mirror"); // [tongyi 2026-12-17] R1
 static_assert((int) tongyi::RTYPE_Q5_K  == (int) GGML_TYPE_Q5_K,  "route type mirror"); // [tongyi 2026-12-17] R3
+static_assert((int) tongyi::RTYPE_IQ2_XS == (int) GGML_TYPE_IQ2_XS, "route type mirror"); // [tongyi R10]
 
 static size_t align_to(size_t value, size_t to_alignment) {
     GGML_ASSERT(to_alignment && "Invalid alignment (must be non-zero)");
@@ -8365,6 +8366,24 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
+    // [tongyi R10 2026-12-18] iq2_xs gemm 独立 program 段（gemm_moe_iq2_xs_f32.cl：
+    // 74B raw 直读 + 设备表内嵌 const）；默认关不注册（新核纪律，tongyi::iq2xs_gemm_on
+    // 唯一真源 = 路由表准入同源，防注册/派发错位契约 ABORT）。
+    if (tongyi::iq2xs_gemm_on()) {
+        std::string i2x_g_opts = std::string("-cl-std=") + opencl_c_std +
+            " -cl-mad-enable -cl-fast-relaxed-math";
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src_CL_gemm_i2x {
+            #include "gemm_moe_iq2_xs_f32.cl.h"
+        };
+#else
+        const std::string kernel_src_CL_gemm_i2x = read_file("gemm_moe_iq2_xs_f32.cl");
+#endif
+        cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_gemm_i2x.c_str(), i2x_g_opts.c_str());
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq2_xs_f32 = clCreateKernel(prog, "kernel_gemm_moe_iq2_xs_f32", &err), err));
+        CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
     // moe_i3x_pack（打包两件核：perm→post_router/emap/tile_base，无特殊 opts）
     {
         std::string i3x_p_opts = std::string("-cl-std=") + opencl_c_std + " -cl-mad-enable";
@@ -9400,7 +9419,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source_adreno(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
 
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_q6_k_f32_ns = clCreateKernel(prog, "kernel_gemm_moe_q6_k_f32_ns", &err), err));
-        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq2_xs_f32 = clCreateKernel(prog, "kernel_gemm_moe_iq2_xs_f32", &err), err));
+        // [tongyi R10 判例] iq2_xs gemm 核注册曾误放在本 q6_k program 段（-46 静默 null，
+        // SOFT_ADRENO 吞错）——独立 program 段注册见下（gemm_moe_iq2_xs_f32.cl.h）。
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -14521,6 +14541,7 @@ static tongyi::RouteContext tongyi_route_context(const ggml_backend_opencl_conte
     // 真雷 vload4 offset 语义已修（harness guard-page 实锤）+ 5/5 NMSE=1e-13。
     // env=0 保留为紧急刹车（同族 batched_off 形态）。
     static const bool q5k_on     = [] { const char * e = getenv("GGML_OPENCL_MOE_Q5K");           return !e || e[0] != '0'; }();
+    static const bool iq2xs_on   = tongyi::iq2xs_gemm_on();   // [tongyi R10] 唯一真源（注册/派发同源）
     tongyi::RouteContext c = {};
     c.gen = backend_ctx ? (tongyi::RGen)backend_ctx->adreno_gen : tongyi::RGEN_UNKNOWN;
     c.compiler = (backend_ctx && backend_ctx->gpu_family == GPU_FAMILY::ADRENO)
@@ -14534,6 +14555,7 @@ static tongyi::RouteContext tongyi_route_context(const ggml_backend_opencl_conte
     c.dense_force = dense_on;
     c.batched_off = batched_off;
     c.q5k_on = q5k_on;   // [tongyi 2026-12-17] R3 opt-in
+    c.iq2xs_on = iq2xs_on;   // [tongyi R10] 默认 false（新核金标纪律）
     // [TYL-UNLOCK-R4] A 路 view 闸（默认 false = G-740 原判据；仅 Mesa + env=1）
     c.moe_view_slot = moe_view_slot_unlock(backend_ctx);
     return c;
@@ -17835,7 +17857,11 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    // [tongyi R10 2026-12-18] 3D 守卫（ixxs 判例 17552/19949/21772 镜像）：dense SoA
+    // planes 只接 2D；3D MoE 专家（ne[2]=E>1）必须保持 generic extra raw 直读，
+    // 否则 batched gemm 消费 generic extra 的 data_device 被 planes extra 替换 = null
+    // → 派发侧契约 GGML_ABORT（判例：dev=0 案）。
+    if (tensor->type == GGML_TYPE_IQ2_XS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -19685,7 +19711,11 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    // [tongyi R10 2026-12-18] 3D 守卫（ixxs 判例 17552/19949/21772 镜像）：dense SoA
+    // planes 只接 2D；3D MoE 专家（ne[2]=E>1）必须保持 generic extra raw 直读，
+    // 否则 batched gemm 消费 generic extra 的 data_device 被 planes extra 替换 = null
+    // → 派发侧契约 GGML_ABORT（判例：dev=0 案）。
+    if (tensor->type == GGML_TYPE_IQ2_XS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -20232,7 +20262,11 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    // [tongyi R10 2026-12-18] 3D 守卫（ixxs 判例 17552/19949/21772 镜像）：dense SoA
+    // planes 只接 2D；3D MoE 专家（ne[2]=E>1）必须保持 generic extra raw 直读，
+    // 否则 batched gemm 消费 generic extra 的 data_device 被 planes extra 替换 = null
+    // → 派发侧契约 GGML_ABORT（判例：dev=0 案）。
+    if (tensor->type == GGML_TYPE_IQ2_XS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");
@@ -21587,7 +21621,11 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    // [tongyi R10 2026-12-18] 3D 守卫（ixxs 判例 17552/19949/21772 镜像）：dense SoA
+    // planes 只接 2D；3D MoE 专家（ne[2]=E>1）必须保持 generic extra raw 直读，
+    // 否则 batched gemm 消费 generic extra 的 data_device 被 planes extra 替换 = null
+    // → 派发侧契约 GGML_ABORT（判例：dev=0 案）。
+    if (tensor->type == GGML_TYPE_IQ2_XS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -21954,7 +21992,11 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XS) {
+    // [tongyi R10 2026-12-18] 3D 守卫（ixxs 判例 17552/19949/21772 镜像）：dense SoA
+    // planes 只接 2D；3D MoE 专家（ne[2]=E>1）必须保持 generic extra raw 直读，
+    // 否则 batched gemm 消费 generic extra 的 data_device 被 planes extra 替换 = null
+    // → 派发侧契约 GGML_ABORT（判例：dev=0 案）。
+    if (tensor->type == GGML_TYPE_IQ2_XS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -36436,14 +36478,8 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
     // 新成员纪律：默认关，金标五闸过 + app 定罪后转正（R9 判例继承）。
     if (src0->type == GGML_TYPE_IQ2_XS) {
         ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
-        static const bool i2x_en = [] {
-            const char * e = getenv("GGML_OPENCL_MOE_GEMM_IQ2XS");
-            return e && e[0] != '0';
-        }();
-        static const int i2x_min_tok = [] {
-            const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
-            return e ? atoi(e) : 64;
-        }();
+        const bool i2x_en = tongyi::iq2xs_gemm_on();   // 唯一真源
+        const int i2x_min_tok = tongyi::iq2xs_gemm_min_tok();   // 与路由表唯一真源（防契约错位）
         const int    i2x_K    = (int)src0->ne[0];
         const int    i2x_M    = (int)src0->ne[1];
         const int    i2x_E    = (int)src0->ne[2];
@@ -36458,6 +36494,15 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 !backend_ctx->kernel_moe_i3x_tilebase ||
                 !backend_ctx->kernel_moe_i3x_scatter ||
                 !backend_ctx->kernel_moe_reorder_b) {
+            // [tongyi R10 契约诊断] supports_op 准入到此 = 上面任一拒 = 路由表/dispatch
+            // 错位（顶层 ABORT 家族前最后一站），拒因必须可观测（判例：静默错位难查）
+            GGML_LOG_WARN("%s: [R10-REFUSE] en=%d tok=%d<%d M%%64=%d K%%256=%d cols_ovf=%d gemm_k=%d tb=%d sc=%d rb=%d\n",
+                __func__, (int)i2x_en, i2x_tok, i2x_min_tok, (int)(i2x_M % 64), (int)(i2x_K % 256),
+                (int)(i2x_cols > (long long)INT_MAX),
+                (int)(backend_ctx->kernel_gemm_moe_iq2_xs_f32 != nullptr),
+                (int)(backend_ctx->kernel_moe_i3x_tilebase != nullptr),
+                (int)(backend_ctx->kernel_moe_i3x_scatter != nullptr),
+                (int)(backend_ctx->kernel_moe_reorder_b != nullptr));
             return false;   // generic 路兜底（无 gate_fail：这是设计内的性能分流）
         }
         ggml_tensor_extra_cl * i2x_s0   = (ggml_tensor_extra_cl *)src0->extra;
@@ -36465,6 +36510,9 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         ggml_tensor_extra_cl * i2x_e2   = (ggml_tensor_extra_cl *)src2->extra;
         ggml_tensor_extra_cl * i2x_ed   = (ggml_tensor_extra_cl *)dst->extra;
         if (!i2x_s0 || !i2x_s0->data_device || !i2x_e1 || !i2x_e2 || !i2x_ed) {
+            GGML_LOG_WARN("%s: [R10-REFUSE] extras s0=%d dev=%d e1=%d e2=%d ed=%d\n", __func__,
+                (int)(i2x_s0 != nullptr), (int)(i2x_s0 && i2x_s0->data_device != nullptr),
+                (int)(i2x_e1 != nullptr), (int)(i2x_e2 != nullptr), (int)(i2x_ed != nullptr));
             return false;
         }
         cl_int err;
@@ -45614,6 +45662,16 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
             return;
         }
         GGML_ABORT("q5_K batched MoE: precondition failed (set_tensor/support gate mismatch)");
+    }
+
+    // [tongyi R10 2026-12-18] iq2_xs：此前 OpenCL 无实现（supports_op 无行 = CPU
+    // 回落 = buft-probe 盲区判例）。gemm-only prefill 臂准入（路由表镜像同门）；
+    // decode 臂（tok<min）不满足准入不会到这里——到了 = 契约腐化，ABORT 家族同构。
+    if (src0->type == GGML_TYPE_IQ2_XS) {
+        if (batched_moe_enabled && ggml_cl_mul_mat_id_batched(backend, src0, src1, src2, dst)) {
+            return;
+        }
+        GGML_ABORT("iq2_xs gemm MoE: precondition failed (set_tensor/support gate mismatch)");
     }
 
     // the matmul kernels only write the rows an expert owns, so zero the skipped rows here

@@ -1,3 +1,5 @@
+// [tongyi R10] cstdlib for iq2xs_gemm_min_tok（独立单测无依赖，仅 stdlib 合法）
+#include <cstdlib>
 // tongyi_route_table.h —— MoE MUL_MAT_ID 路由表（tongyi 自研，R1 骨架）
 // [tongyi R1 2026-10-25] 唯一事实源 = docs/OpenCL路由表_tongyi_route_table_设计稿_2026-10-24.md
 // 纪律（设计稿头部）：本表落地后禁止新增任何 env 逃生门；表外不允许新的 if(getenv(...))。
@@ -48,6 +50,9 @@ enum RType { // 镜像 ggml_type（仅路由关心的成员）
     RTYPE_Q6_K = 14,
     RTYPE_IQ3_XXS = 18, // [tongyi 2026-12-17] S1 归因③: MiniCPM5-15B IQ3_XXS 专家 (ggml.h:18)
     RTYPE_IQ3_S   = 21, // [tongyi 2026-12-17] R1 全GPU: MiniCPM5-15B iq3_s down 专家 blk.2/3/4 (ggml.h:21)
+    RTYPE_IQ2_XS  = 17, // [tongyi R10 2026-12-18] iq2_xs 专家（MiniCPM5 8 张；此前无
+                        // OpenCL 实现 = CPU 回落，buft-probe 盲区判例）；值 = ggml_type，
+                        // static_assert 对镜（ggml-opencl.cpp:197 组）
     RTYPE_IQ4_XS = 23,
     RTYPE_MXFP4 = 39,
     RTYPE_PTQ1_0 = 143, // [tongyi tern 2026-11-04] Prism 三元 group-128（fork 私有高位 id）
@@ -105,6 +110,27 @@ struct KnownBadKernel {
 
 // ---- 查询与上下文 ----
 
+// [tongyi R10] iq2_xs gemm 准入的 token 门槛唯一真源：supports_op（路由表）与
+// dispatch（batched 分支）必须同源判定，否则准入后 dispatch return false = 顶层
+// batched-only 契约 GGML_ABORT（q3_K 家族判例）。env GGML_OPENCL_MOE_GEMM_MIN_TOK。
+// [tongyi R10] 开关注册/派发唯一真源（ctx 装配与 dispatch 分流同源，判例：注册侧
+// 早缓存 false → 派发侧永见 gemm_k=0 契约错位）。
+inline bool iq2xs_gemm_on() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM_IQ2XS");
+        return e && e[0] != '0';
+    }();
+    return v;
+}
+
+inline int iq2xs_gemm_min_tok() {
+    static const int v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
+        return e ? atoi(e) : 64;
+    }();
+    return v;
+}
+
 struct RouteQuery {
     RouteOp op;
     RType   type;
@@ -137,6 +163,9 @@ struct RouteContext {
     // [tongyi 2026-12-17] R3 q5_K batched 核 opt-in 门（GGML_OPENCL_MOE_Q5K=1 才上 GPU）。
     // 新核金标未过 = 默认 CPU 现状：K90 首测该核挂 GPU（三轮复现，见台账 Q5K-HANG），
     // 金标过审前不许无条件派发——opt-in 也是所有新 batched 核的长期正确形态。
+    // [tongyi R10 2026-12-18] iq2_xs gemm 准入（GGML_OPENCL_MOE_GEMM_IQ2XS=1 显式开，
+    // 默认 false = CPU 现状零扰动；金标五闸过 + app 定罪后仿 R9 转正默认开）。
+    bool     iq2xs_on;
     bool     q5k_on;         // GGML_OPENCL_MOE_Q5K!=0（2026-12-17 平反后默认 true，=0 紧急刹车；
                              //  判例反转见台账 Q5K-EXONERATED：挂死=HyperOS 级联非内核）
     // [tongyi TYL-UNLOCK-R4 2026-10-28] A 路 view 槽位平移（GGML_OPENCL_MOE_VIEW_SLOT=1，
