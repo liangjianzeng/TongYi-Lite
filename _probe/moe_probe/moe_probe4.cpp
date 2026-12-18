@@ -609,14 +609,17 @@ int main() {
             run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-GEMV-down-tok8", true, 8);
         }
     }
-    // [tongyi R11 2026-12-18] q6_K gemm 金标（gemm-only = 仅 tok64 形；decode tok1 由
-    // 表 tok 门 no_route 落 CPU，probe 直推 ocl 会撞 generic assert = 形缺席是设计）。
+    // [tongyi R11/R11b 2026-12-18] q6_K 双臂金标（gemm tok64 三形 + gemv tok1/8 三形）。
     // MOE_PROBE_Q6K_ONLY 单组快跑（quant 重判例）；组入口 LCG 重置（R10 组间独立判例）。
     if (!getenv("MOE_PROBE_SKIP_Q6K")) {
         rng_state = 4242;
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMM-down-tok64", true, 64);
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 2048, 512, 160, 8, "Q6K-GEMM-updir-tok64", true, 64);
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 256, 128, 160, 8, "Q6K-GEMM-K256-tok64", true, 64);
+        // [tongyi R11b] gemv 臂金标形（表 tok 门已放开 = decode gather 核，R10b 判例同构）
+        run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMV-down-tok1", true, 1);
+        run_shape(ocl, cpu, GGML_TYPE_Q6_K, 2048, 512, 160, 8, "Q6K-GEMV-updir-tok1", true, 1);
+        run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMV-down-tok8", true, 8);
     }
     // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok64", true, 64);
@@ -629,16 +632,6 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_Q5_K, 512, 2048, 160, 8, "Q5K-down", true);
         run_shape(ocl, cpu, GGML_TYPE_Q5_K, 256, 128, 160, 8, "Q5K-K256", true);
         run_shape(ocl, cpu, GGML_TYPE_Q5_K, 2048, 512, 160, 8, "Q5K-PREFILL-tok4", true, 4);
-        // [tongyi R11 2026-12-18] q6_K gemm 金标（gemm-only = 仅 tok64 形；decode tok1 由
-    // 表 tok 门 no_route 落 CPU，probe 直推 ocl 会撞 generic assert = 形缺席是设计）。
-    // MOE_PROBE_Q6K_ONLY 单组快跑（quant 重判例）；组入口 LCG 重置（R10 组间独立判例）。
-    if (!getenv("MOE_PROBE_SKIP_Q6K")) {
-        rng_state = 4242;
-        run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMM-down-tok64", true, 64);
-        run_shape(ocl, cpu, GGML_TYPE_Q6_K, 2048, 512, 160, 8, "Q6K-GEMM-updir-tok64", true, 64);
-        run_shape(ocl, cpu, GGML_TYPE_Q6_K, 256, 128, 160, 8, "Q6K-GEMM-K256-tok64", true, 64);
-    }
-    // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
         run_shape(ocl, cpu, GGML_TYPE_Q5_K, 512, 2048, 160, 8, "Q5K-PREFILL-tok64", true, 64);
     } else {
         printf("Q5K shapes skipped (MOE_PROBE_Q5K unset — kernel hang under debug, 台账 Q5K-HANG)\n");

@@ -1599,6 +1599,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemm_moe_iq2_xs_f32;   // [tongyi R10] iq2_xs MoE gemm（raw 直读）
     cl_kernel kernel_mul_mat_id_iq2_xs_f32_batched = nullptr;   // [tongyi R10b] iq2_xs MoE gather（decode/小图臂，同文件共享设备表）
     cl_kernel kernel_gemm_moe_q6k_f32 = nullptr;   // [tongyi R11] q6_K MoE gemm（raw 直读 210B）
+    cl_kernel kernel_mul_mat_id_q6_k_f32_batched = nullptr;   // [tongyi R11b] q6_K MoE gather（decode/小图臂）
     cl_kernel kernel_gemm_moe_q6_k_q8_1_dp4a = nullptr;    // dp4a (int8) q6_K MoE prefill GEMM
     cl_kernel kernel_gemv_moe_mxfp4_f32, kernel_gemm_moe_mxfp4_f32;
     cl_kernel kernel_gemv_moe_mxfp4_f32_ns, kernel_gemm_moe_mxfp4_f32_ns, kernel_gemm_moe_mxfp4_f32_ns_bin;
@@ -8403,6 +8404,21 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_gemm_q6k.c_str(), q6k_g_opts.c_str());
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_q6k_f32 = clCreateKernel(prog, "kernel_gemm_moe_q6k_f32", &err), err));
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
+        GGML_LOG_CONT(".");
+    }
+    // [tongyi R11b] q6_K gemv batched（decode/小图臂，独立 program，同开关同源注册）
+    if (tongyi::q6k_gemm_on()) {
+        std::string q6k_v_opts = std::string("-cl-std=") + opencl_c_std + " -cl-mad-enable";
+#ifdef GGML_OPENCL_EMBED_KERNELS
+        const std::string kernel_src_CL_gemv_q6k {
+            #include "gemv_moe_q6k_batched.cl.h"
+        };
+#else
+        const std::string kernel_src_CL_gemv_q6k = read_file("gemv_moe_q6k_batched.cl");
+#endif
+        cl_program prog_v = build_program_from_source_adreno(backend_ctx, kernel_src_CL_gemv_q6k.c_str(), q6k_v_opts.c_str());
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_q6_k_f32_batched = clCreateKernel(prog_v, "kernel_mul_mat_id_q6_k_f32_batched", &err), err));
+        CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog_v));
         GGML_LOG_CONT(".");
     }
     // moe_i3x_pack（打包两件核：perm→post_router/emap/tile_base，无特殊 opts）
@@ -36884,6 +36900,47 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         cl_mem q6k_perm_sub = nullptr, q6k_perm_g = nullptr;
         q6k_perm_sub = tyl_moe_sort_build(backend_ctx, dst, q6k_e2->data_device,
                 q6k_ids_off, q6k_ids_row, q6k_used, q6k_E, (int)q6k_cols, &q6k_perm_g);
+        if (!q6k_gemm_ok) {
+            // [tongyi R11b] gemv 臂（decode/小图）：与 iq2_xs R10b 逐位同构。
+            if (!q6k_perm_g) {
+                q6k_perm_g = tyl_moe_perm_identity(backend_ctx);
+            }
+            cl_kernel kg = backend_ctx->kernel_mul_mat_id_q6_k_f32_batched;
+            cl_uint ka = 0;
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &q6k_src0_raw));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong),  &q6k_src0_off));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &q6k_bimg));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &q6k_e2->data_device));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_ids_off));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &q6k_ed->data_device));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong),  &q6k_dst_base));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_K));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_M));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_used));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_tok));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_ne11));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_E));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &q6k_ids_row));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong), (cl_ulong *)&dst->nb[1]));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong), (cl_ulong *)&dst->nb[2]));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &q6k_perm_g));
+            static bool q6k_gemv_logged = false;
+            if (!q6k_gemv_logged) {
+                q6k_gemv_logged = true;
+                GGML_LOG_INFO("%s: [R11-GEMV] q6_K ACTIVE K=%d M=%d E=%d tok=%d cols=%lld\n",
+                    __func__, q6k_K, q6k_M, q6k_E, q6k_tok, (long long)q6k_cols);
+            }
+            size_t gv_gws[2] = { (size_t)q6k_cols, (size_t)q6k_M };
+            size_t gv_lws[2] = { ((size_t)q6k_cols < 8) ? (size_t)q6k_cols : 8, 4 };
+            backend_ctx->enqueue_ndrange_kernel(kg, 2, gv_gws, gv_lws, dst);
+            if (q6k_perm_sub) { CL_CHECK(clReleaseMemObject(q6k_perm_sub)); }
+            CL_CHECK(clReleaseMemObject(q6k_raw_sub));
+            if (q6k_b_owned) {
+                CL_CHECK(clReleaseMemObject(q6k_bimg));
+                CL_CHECK(clReleaseMemObject(bsub));
+            }
+            return true;
+        }
         // ---- gemm 臂（token-tile 大 tok）：sort→tilebase→scatter→reorder→dst fill→gemm
         const int n_tile_max = (int)((q6k_cols + 31) / 32) + q6k_E;
         const size_t pr_bytes = (size_t)n_tile_max * 32 * sizeof(cl_uint);
