@@ -83,6 +83,23 @@
   （image 表法复用 backend 常驻 iq3_s_grid_image，prefill 提速项——iq3_s×3 自 R1
   gemv batched 已在 GPU，账面"欠账"系 gemm 未覆盖之误记，已在台账澄清）。
 
+  - **OpenCL MoE prefill GEMM：iq3_s gemm 臂接线（R12，2026-12-18）**：
+   `kernel_gemm_moe_iq3_s_f32`（8dbb6f84 出生即坏案破案核，= down×3 ≈4% 权重）
+   派发四件套落地：RouteContext.`iq3s_on` + 注册段（`tongyi::iq3s_gemm_on()`
+   唯一真源，新核纪律 = **默认关** `GGML_OPENCL_MOE_GEMM_IQ3S=1` 显式开）+
+   is_iq3s 双臂 gate（gemm: tok≥MIN_TOK(64) & M%64==0 & 核+i3x 三件套；否则
+   静默落 R1 gemv batched = 正确性路径不变）+ gemm 臂（q6k 臂克隆，差异 =
+   raw_nb 110B/块 + 11 参含第 2 参 grid_img 复用常驻 `iq3_s_grid_image`）。
+   **K90 金标双证同轮**（i3sg4）：`[R12-GEMM] ACTIVE K=2048 M=512 E=160 tok=512
+   cols=8192` 派发铁证 + 三形 tok64 GPU NMSE=0.000000/0.000000/0.000001（K256
+   边界形，低于 CPU 参考噪声 0.000025）。判例三条入册：①patchelf
+   `--replace-needed` 源名精确匹配（`libOpenCL.so` vs `.so.1` 差一字符静默不替换，
+   改后必 `--print-needed` 复核）；②设备调试目录禁盲 cp——`cp stub libOpenCL.so.1`
+   覆盖 device kit 真件致 "platform IDs not available"（主机 kit 副本恢复）；
+   ③probe 分流钩子插入后 `grep -c` 验落点（apply_patch 短锚撞 run_bench/run_shape
+   同名串 = 分流全进 run_bench，I2X 组漏网 quantize 内存压死，shell RC=0 假绿）。
+   route-test 42620/0、topk 2660009/0 回归绿；转正待测量窗数据（同 R11 纪律）。
+
   - **OpenCL MoE prefill GEMM：iq2_xs token-tile 核（R10，2026-12-18）**：
   `kernels/gemm_moe_iq2_xs_f32.cl` raw 直读 74B 块（d/qs 全字节组装 = 奇数
   stride 对齐雷；qs u16 = 10bit 码查 iq2xs_grid 512×8 表 + 7bit 索引 ksigns

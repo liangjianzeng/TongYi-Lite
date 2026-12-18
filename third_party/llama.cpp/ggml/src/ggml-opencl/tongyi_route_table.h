@@ -152,6 +152,26 @@ inline int iq2xs_gemm_min_tok() {
     return v;
 }
 
+// [tongyi R12 2026-12-18] iq3_s gemm 开关唯一真源（注册/派发同源判例同 q6k/i2x）。
+// 新核纪律 = 默认关显式开（GGML_OPENCL_MOE_GEMM_IQ3S=1）；真机金标全绿后按
+// ixxs R9/q6k R11c 判例转正默认开。核出生即坏案（漏抄四连环，真主犯=pragma 头
+// 缺失）见 CHANGELOG/台账，err=0 于 8dbb6f84。
+inline bool iq3s_gemm_on() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM_IQ3S");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
+inline int iq3s_gemm_min_tok() {
+    static const int v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
+        return e ? atoi(e) : 64;
+    }();
+    return v;
+}
+
 struct RouteQuery {
     RouteOp op;
     RType   type;
@@ -187,6 +207,7 @@ struct RouteContext {
     // [tongyi R10 2026-12-18] iq2_xs gemm 准入（GGML_OPENCL_MOE_GEMM_IQ2XS=1 显式开，
     // 默认 false = CPU 现状零扰动；金标五闸过 + app 定罪后仿 R9 转正默认开）。
     bool     q6k_on;       // [tongyi R11] GGML_OPENCL_MOE_GEMM_Q6K 显式开（新核默认关纪律）
+    bool     iq3s_on;      // [tongyi R12] GGML_OPENCL_MOE_GEMM_IQ3S 显式开（同纪律，核 8dbb6f84）
     bool     iq2xs_on;
     bool     q5k_on;         // GGML_OPENCL_MOE_Q5K!=0（2026-12-17 平反后默认 true，=0 紧急刹车；
                              //  判例反转见台账 Q5K-EXONERATED：挂死=HyperOS 级联非内核）
