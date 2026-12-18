@@ -11,7 +11,9 @@ cd "$B" || { echo "build dir missing"; exit 1; }
 ABS="$PWD/../../oclstub_build/opencl-stub/libopencl_stub.so"
 patchelf --replace-needed "$ABS" libOpenCL.so.1 ggml/src/ggml-opencl/libggml-opencl.so 2>/dev/null
 patchelf --replace-needed libopencl_stub.so libOpenCL.so.1 ggml/src/ggml-opencl/libggml-opencl.so 2>/dev/null
-timeout 120 adb -s "$D" push moe_probe4 ggml/src/ggml-opencl/libggml-opencl.so /data/local/tmp/iq3moe/ || exit 1
+# 三件套全推（K30 预跑判例 2026-12-18：干净目录缺 libggml-base.so = CANNOT LINK；
+# patchelf 漏跑 = libopencl_stub.so 悬挂依赖，两坑都在这行前防住）
+timeout 120 adb -s "$D" push moe_probe4 ggml/src/ggml-opencl/libggml-opencl.so ggml/src/libggml-base.so /data/local/tmp/iq3moe/ || exit 1
 echo "=== ROUND A: Q6K 双臂（env on）==="
 timeout 900 adb -s "$D" shell "cd /data/local/tmp/iq3moe && MOE_PROBE_Q5K=1 MOE_PROBE_SKIP_I2X=1 GGML_OPENCL_MOE_GEMM_Q6K=1 LD_LIBRARY_PATH=. ./moe_probe4 > q6k_gold.log 2>&1; echo RC=\$?; tr -d '\\000' < q6k_gold.log | grep -aE 'Q6K-|R11-GEMM|R11-GEMV|R11-REFUSE|worst over' | tail -20"
 echo "=== ROUND B: 默认关零扰动（无 Q6K env，全家桶应无 R11 行）==="

@@ -196,6 +196,9 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
 static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type qt,
                       int K, int N, int E, int n_used, const char * label, bool broadcast = true,
                       int n_tok = 1) {
+    // [tongyi R11 2026-12-18] MOE_PROBE_Q6K_ONLY=1 = 只跑 Q6_K 形（quant 重判例的
+    // 单组快跑引信，R11 注释欠账补齐；K30 烟测/K90 收网共用）。
+    if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
     // (existing golden path — CPU-reference NMSE. For large n_tok*n_used the
     // reference array is O(K*N*u*tok) RAM; use run_bench for timing there.)
     printf("\n===== %s: K=%d N=%d E=%d n_used=%d n_tok=%d (broadcast=%d) =====\n",
