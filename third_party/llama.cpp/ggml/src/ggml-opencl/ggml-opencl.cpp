@@ -37389,12 +37389,14 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         // 达标前不进生产）。数据流：sort perm → i3x pack（post_router/emap/tile_base）
         // → reorder_b（f32 激活聚簇，quant-agnostic 复用）→ gemm。无效 ids 列走洞，
         // dst 先 zero-fill（= gemv 核零填语义等价）。
-        // [tongyi R9 转正 2026-12-18] 真机 A/B 定罪后默认开：app pG1/pG0 同机
-        // 25.5s/51.4s（2.0×），峰值内存 6.46<7.76GB（raw 零开销），金标 NMSE=0
-        // ×3 形+UNI 双审+GEMM=0 全组零扰动+decode 无回退。回退闸 = env 置 0。
+        // [tongyi R9 转正→【撤回 2026-12-18 夜】] 转正当时金标只测了 tok64 形
+        // （NMSE=0×3+UNI）——**tok≥1K 大形状未对拍**。app 正确性 QA 定罪：1.4K tok
+        // 故事理解题，gemm 开=答空/乱码（prefill 23.9→13.5s 的 2× 快是拿正确性换
+        // 的，「UI 12s」战绩作废），gemm 关=「老管理员」正解。默认关回退（显式 =1
+        // 起，R12 iq3_s 同纪律：达标前不进生产），修复须大形状 tok1K CPU 对拍过。
         static const bool i3_gemm_en = [] {
             const char * e = getenv("GGML_OPENCL_MOE_GEMM");
-            return !e || e[0] != '0';
+            return e && e[0] == '1';
         }();
         static const int i3_gemm_min_tok = [] {
             const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
