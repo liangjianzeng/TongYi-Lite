@@ -30,7 +30,9 @@
 //   dst[row*K + k]              = weights[k]   (plane 0)
 //   dst[K*nt + row*K + k]       = (float)id[k] (plane 1)
 //
-// Launch: ONE workgroup per token row, local_size = 128 (one thread/expert).
+// Launch: ONE workgroup per token row, local_size = ROUNDUP32(E)（一线程一专家；
+// 派发侧形参化，R2'-prep 2026-12-18：E≤256/G≤16/gu≤8/K≤32 契约，upper bounds
+// 与 dispatch GGML_ASSERT 同源——本表列 = 核内 __local 静态数组尺寸，扩容须两处同改）。
 // Args (fork convention): base pointers + ulong offsets.
 
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
@@ -57,12 +59,12 @@ __kernel void kernel_moe_topk_fused(
     __global const float * bs = (__global const float *)((__global const char *) bias   + offset1);
     __global float * out = (__global float *)((__global char *) dst + offsetd);
 
-    __local float p_sel[128];    // sigmoid + bias (selection score)
-    __local float p_raw[128];    // sigmoid only (weight source)
-    __local float gsum[8];       // per-group top-2 sum
-    __local int   gsel[4];       // selected group ids (gu <= 4)
-    __local float masked[128];
-    __local int   topk[8];
+    __local float p_sel[256];    // sigmoid + bias (selection score)   [R2'-prep 128→256]
+    __local float p_raw[256];    // sigmoid only (weight source)       [R2'-prep]
+    __local float gsum[16];      // per-group top-2 sum (G <= 16)      [R2'-prep 8→16]
+    __local int   gsel[8];       // selected group ids (gu <= 8)       [R2'-prep 4→8]
+    __local float masked[256];   // group-masked selection scores     [R2'-prep 128→256]
+    __local int   topk[32];      // (K <= 32; MiniCPM5 K=16)           [R2'-prep 8→32]
 
     // 1) probs (bit-identical with kernel_sigmoid_f32)
     if (t < E) {

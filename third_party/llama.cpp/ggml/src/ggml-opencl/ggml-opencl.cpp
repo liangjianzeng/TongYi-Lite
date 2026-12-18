@@ -16137,7 +16137,12 @@ static bool ggml_opencl_supports_op_inner(ggml_backend_dev_t dev, const struct g
             const int epg_f = ggml_get_op_params_i32(op, 2);
             const int gu_f  = ggml_get_op_params_i32(op, 3);
             const int K_f   = ggml_get_op_params_i32(op, 4);
-            return E_f == 128 && G_f == 8 && epg_f == 16 && gu_f == 4 && K_f == 8;
+            // [tongyi R2'-prep] 第二 pin = MiniCPM5-15B（E=160 无分组 → G=1 退化
+            // 形：G=1 时 stage2/3 恒过，核体 = plain sigmoid+bias top-K，与
+            // build_moe_ffn 无分组路语义对拍待金标）。graph 门未放开前 = inert。
+            const bool pin_ling = E_f == 128 && G_f == 8 && epg_f == 16 && gu_f == 4 && K_f == 8;
+            const bool pin_cp5  = E_f == 160 && G_f == 1 && epg_f == 160 && gu_f == 1 && K_f == 16;
+            return pin_ling || pin_cp5;
         }
         case GGML_OP_IM2COL_3D:
             return true;
@@ -50637,7 +50642,11 @@ static void ggml_cl_moe_topk_fused(ggml_backend_t backend, const ggml_tensor * s
     const int nt  = (int) dst->ne[1];
     const float w_scale = ggml_get_op_params_f32(dst, 6);
 
-    GGML_ASSERT(E <= 128 && G <= 8 && gu <= 4 && K <= 8);
+    // [tongyi R2'-prep 2026-12-18] 上限放宽与核内 __local 静态尺寸同源
+    // （kernels/moe_topk_fused.cl p_sel/masked[256]、gsum[16]、gsel[8]、topk[32]）。
+    // graph 发射侧仍 pin E=128 家族形 = MiniCPM5 形走到这里需 graph 门放开，
+    // 本改动仅为 R2' A/B 铺路（env 默认关，零行为变化）。
+    GGML_ASSERT(E <= 256 && E > 0 && (E % 32) == 0 && G <= 16 && gu <= 8 && K <= 32);
 
     cl_kernel kernel = backend_ctx->kernel_moe_topk_fused;
 
@@ -50656,8 +50665,11 @@ static void ggml_cl_moe_topk_fused(ggml_backend_t backend, const ggml_tensor * s
     CL_CHECK(clSetKernelArg(kernel, 12, sizeof(int),      &has_bias));
     CL_CHECK(clSetKernelArg(kernel, 13, sizeof(float),    &w_scale));
 
-    size_t global_work_size[] = {(size_t)128, (size_t)nt, 1};
-    size_t local_work_size[]  = {(size_t)128, 1, 1};
+    // [tongyi R2'-prep] local_size 形参化：E 非 2 幂（160）取 ROUNDUP32（Adreno
+    // subgroup-32 对齐纪律；判例：2D 网格 NULL local 挂死 = lws 必显式）。
+    const size_t lws0 = ((size_t)E + 31) / 32 * 32;
+    size_t global_work_size[] = {lws0, (size_t)nt, 1};
+    size_t local_work_size[]  = {lws0, 1, 1};
 
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
