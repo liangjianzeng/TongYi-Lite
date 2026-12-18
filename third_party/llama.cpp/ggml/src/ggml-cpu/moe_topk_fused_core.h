@@ -39,10 +39,14 @@
 namespace moe_topk_core {
 
 // hard capacity (mirrors the OpenCL kernel's local memory arrays)
-static const int kMaxE  = 128;
-static const int kMaxG  = 8;
-static const int kMaxGu = 4;
-static const int kMaxK  = 8;
+// [tongyi R2' 2026-12-18] 上限与 opencl 核 __local 静态尺寸同源
+// （kernels/moe_topk_fused.cl p_sel/masked[256]、gsum[16]、gsel[8]、topk[32] +
+// ggml-opencl.cpp dispatch GGML_ASSERT 注释）——三处扩容必须同批改，任何一处落后
+// = E160 形对拍炸（probe tkf2 实证：CPU ref kMaxE=128 SIGABRT）。
+static const int kMaxE  = 256;
+static const int kMaxG  = 16;
+static const int kMaxGu = 8;
+static const int kMaxK  = 32;
 
 // smallest number representable by F16 -- the ggml_clamp in build_moe_ffn
 static const float kMinWeightSum = 6.103515625e-5f;
