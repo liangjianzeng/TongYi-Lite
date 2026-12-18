@@ -342,20 +342,20 @@ RouteResult resolve_admission(const RouteQuery & q, const RouteContext & ctx) {
         return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs"), "q5_K branch refused");
     }
     if (q.type == RTYPE_IQ2_XS && ctx.iq2xs_on && !ctx.batched_off) {
-        // [tongyi R10] iq2_xs gemm-only 准入（prefill 臂专属）：K%256（block_iq2_xs
-        // 256 值/块）+ M%64（gemm TILESIZE_M）+ n_tok≥min_tok（同 dispatch 唯一真源）。
-        // decode 臂（tok<64）此处 make_cpu = 现状（CPU）零扰动，待 gemv batched 补。
+        // [tongyi R10b] iq2_xs 双臂准入：K%256（block_iq2_xs 256 值/块）+ M%64（gemm
+        // TILESIZE_M；gemv 臂本身无此要求，表侧保留 = 比 dispatch 严， ⊆ 关系不毁契约，
+        // app 模型 M∈{512,2048} 恒满足）。n_tok 门已放开——decode/小图臂（R10b gemv
+        // batched gather）落地，不再落 CPU（本型 decode 欠账清零的表侧一步）。
         const RouteSpec * s = find_spec(RTYPE_IQ2_XS, BATCHED_MOE);
         const char * why = nullptr;
         const bool ok = q.src1_f32 && q.src2_i32 && q.contiguous0 && q.contiguous1 &&
                         q.E > 1 && moe_admission_gate(q, ctx, &why) &&
-                        q.K % 256 == 0 && q.M % 64 == 0 &&
-                        q.n_tok >= iq2xs_gemm_min_tok();
+                        q.K % 256 == 0 && q.M % 64 == 0;
         if (ok) {
             RouteResult r; r.spec = s; r.attempted = s; r.refuse_gate = nullptr; r.refuse_detail = nullptr;
             return r;
         }
-        return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs/tok"), "iq2_xs gemm branch refused");
+        return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs"), "iq2_xs gemm branch refused");
     }
     if (q.type == RTYPE_PTQ1_0 && !ctx.batched_off) {
         // [tongyi tern 2026-11-04] PTQ1_0 准入：镜像 q3_K（batched-only 家族），
