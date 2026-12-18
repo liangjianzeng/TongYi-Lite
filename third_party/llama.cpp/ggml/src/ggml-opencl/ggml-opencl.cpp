@@ -36490,22 +36490,28 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         const int    i2x_ne11 = (int)src1->ne[1];
         const int    i2x_ids_row = (int)(src2->nb[1] / sizeof(int));
         const long long i2x_cols = (long long)i2x_used * i2x_tok;
-        if (!i2x_en || i2x_tok < i2x_min_tok || (i2x_M % 64) != 0 || (i2x_K % 256) != 0 ||
-                i2x_cols > (long long)INT_MAX ||
-                !backend_ctx->kernel_gemm_moe_iq2_xs_f32 ||
-                !backend_ctx->kernel_moe_i3x_tilebase ||
-                !backend_ctx->kernel_moe_i3x_scatter ||
-                !backend_ctx->kernel_moe_reorder_b) {
-            // [tongyi R10 契约诊断] supports_op 准入到此 = 上面任一拒 = 路由表/dispatch
+        // [tongyi R10b] 双臂 gate：gemm（大 tok，token-tile）/ gemv（decode/小图 gather）。
+        // 公共拒（开关关/形状不支持）= 设计内分流，静默落 generic（正确性路径不变）。
+        if (!i2x_en || (i2x_K % 256) != 0 || i2x_cols > (long long)INT_MAX) {
+            return false;
+        }
+        const bool i2x_gemm_ok = i2x_tok >= i2x_min_tok && (i2x_M % 64) == 0 &&
+                backend_ctx->kernel_gemm_moe_iq2_xs_f32 &&
+                backend_ctx->kernel_moe_i3x_tilebase &&
+                backend_ctx->kernel_moe_i3x_scatter &&
+                backend_ctx->kernel_moe_reorder_b;
+        const bool i2x_gemv_ok = backend_ctx->kernel_mul_mat_id_iq2_xs_f32_batched != nullptr;
+        if (!i2x_gemm_ok && !i2x_gemv_ok) {
+            // [tongyi R10 契约诊断] supports_op 准入到此 = 两臂皆不可用 = 路由表/dispatch
             // 错位（顶层 ABORT 家族前最后一站），拒因必须可观测（判例：静默错位难查）
-            GGML_LOG_WARN("%s: [R10-REFUSE] en=%d tok=%d<%d M%%64=%d K%%256=%d cols_ovf=%d gemm_k=%d tb=%d sc=%d rb=%d\n",
-                __func__, (int)i2x_en, i2x_tok, i2x_min_tok, (int)(i2x_M % 64), (int)(i2x_K % 256),
-                (int)(i2x_cols > (long long)INT_MAX),
+            GGML_LOG_WARN("%s: [R10-REFUSE] en=%d tok=%d<%d M%%64=%d gemm_k=%d tb=%d sc=%d rb=%d gemv_k=%d\n",
+                __func__, (int)i2x_en, i2x_tok, i2x_min_tok, (int)(i2x_M % 64),
                 (int)(backend_ctx->kernel_gemm_moe_iq2_xs_f32 != nullptr),
                 (int)(backend_ctx->kernel_moe_i3x_tilebase != nullptr),
                 (int)(backend_ctx->kernel_moe_i3x_scatter != nullptr),
-                (int)(backend_ctx->kernel_moe_reorder_b != nullptr));
-            return false;   // generic 路兜底（无 gate_fail：这是设计内的性能分流）
+                (int)(backend_ctx->kernel_moe_reorder_b != nullptr),
+                (int)i2x_gemv_ok);
+            return false;
         }
         ggml_tensor_extra_cl * i2x_s0   = (ggml_tensor_extra_cl *)src0->extra;
         ggml_tensor_extra_cl * i2x_e1   = (ggml_tensor_extra_cl *)src1->extra;
@@ -36573,6 +36579,51 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         cl_mem i2x_perm_sub = nullptr, i2x_perm_g = nullptr;
         i2x_perm_sub = tyl_moe_sort_build(backend_ctx, dst, i2x_e2->data_device,
                 i2x_ids_off, i2x_ids_row, i2x_used, i2x_E, (int)i2x_cols, &i2x_perm_g);
+        if (!i2x_gemm_ok) {
+            // [tongyi R10b] gemv 臂（decode tok==1 / 小图 tok<MIN_TOK）：gather 逐行
+            // 直读 raw 74B 块（表内嵌核源，无 grid_img）+ R6 perm（tok>1 计数排序，
+            // tok==1 identity）——基建与 ixxs gemv batched 逐位同构（少 grid 参数）。
+            if (!i2x_perm_g) {
+                i2x_perm_g = tyl_moe_perm_identity(backend_ctx);
+            }
+            cl_kernel kg = backend_ctx->kernel_mul_mat_id_iq2_xs_f32_batched;
+            cl_uint ka = 0;
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &i2x_src0_raw));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong),  &i2x_src0_off));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &i2x_bimg));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &i2x_e2->data_device));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_ids_off));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &i2x_ed->data_device));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong),  &i2x_dst_base));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_K));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_M));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_used));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_tok));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_ne11));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_E));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(int),       &i2x_ids_row));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong), (cl_ulong *)&dst->nb[1]));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_ulong), (cl_ulong *)&dst->nb[2]));
+            CL_CHECK(clSetKernelArg(kg, ka++, sizeof(cl_mem),   &i2x_perm_g));
+            static bool i2x_gemv_logged = false;
+            if (!i2x_gemv_logged) {
+                i2x_gemv_logged = true;
+                GGML_LOG_INFO("%s: [R10-GEMV] iq2_xs ACTIVE K=%d M=%d E=%d tok=%d cols=%lld\n",
+                    __func__, i2x_K, i2x_M, i2x_E, i2x_tok, (long long)i2x_cols);
+            }
+            // 显式 local（Adreno 2D 网格 NULL local 挂死判例，族同款 lws）
+            size_t gv_gws[2] = { (size_t)i2x_cols, (size_t)i2x_M };
+            size_t gv_lws[2] = { ((size_t)i2x_cols < 8) ? (size_t)i2x_cols : 8, 4 };
+            backend_ctx->enqueue_ndrange_kernel(kg, 2, gv_gws, gv_lws, dst);
+            if (i2x_perm_sub) { CL_CHECK(clReleaseMemObject(i2x_perm_sub)); }
+            CL_CHECK(clReleaseMemObject(i2x_raw_sub));
+            if (i2x_b_owned) {
+                CL_CHECK(clReleaseMemObject(i2x_bimg));
+                CL_CHECK(clReleaseMemObject(bsub));
+            }
+            return true;
+        }
+        // ---- gemm 臂（token-tile 大 tok）：sort→tilebase→scatter→reorder→dst fill→gemm
         const int n_tile_max = (int)((i2x_cols + 31) / 32) + i2x_E;
         const size_t pr_bytes = (size_t)n_tile_max * 32 * sizeof(cl_uint);
         backend_ctx->prealloc_i3x_pr.allocate(backend_ctx->context, pr_bytes);

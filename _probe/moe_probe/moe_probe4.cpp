@@ -573,6 +573,13 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-GEMM-down-tok64", true, 64);
         run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 2048, 512, 160, 8, "I2X-GEMM-updir-tok64", true, 64);
         run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 256, 128, 160, 8, "I2X-GEMM-K256-tok64", true, 64);
+        // [tongyi R10b] gemv 臂金标形（tok<MIN_TOK 进 gather 核；路由表 tok 门已放开
+        // = 不再撞 48413；tok8 覆盖 R6 sort-perm 臂，tok1 = decode 主路 identity-perm）
+        if (!getenv("MOE_PROBE_I2X_GEMM_ONLY")) {
+            run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-GEMV-down-tok1", true, 1);
+            run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 2048, 512, 160, 8, "I2X-GEMV-updir-tok1", true, 1);
+            run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-GEMV-down-tok8", true, 8);
+        }
     }
     // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok64", true, 64);
