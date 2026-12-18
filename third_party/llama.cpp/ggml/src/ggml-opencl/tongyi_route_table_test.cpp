@@ -337,7 +337,7 @@ static void family_b() {
     CHECK(known_bad_lookup(RCOMP_E031, "mul_mat_adreno_wavepair"), "B4l K40/E031.37 wavepair 拒账可查");
     CHECK(!known_bad_lookup(RCOMP_E17, "mul_mat_adreno_wavepair"), "B4m E17 不在 wavepair 账");
     CHECK(!known_bad_lookup(RCOMP_E031, "mul_mat_adreno_wavekpair"), "B4n 名字不匹配不命中（prefix 精确性）");
-    CHECK(known_bad_count() == 8 && spec_count() == 15, "B4e 表规模 pin（15 行 + 8 坏账，R3 + q4_1 + ptq1_0 + iq3_xxs(S1③) + iq3_s(R1全GPU) + q5_K(R3全GPU) + aline-P1 740 batched + k40 E031.37 wavepair + iq2_xs gemm(R10)）");
+    CHECK(known_bad_count() == 8 && spec_count() == 16, "B4e 表规模 pin（15 行 + 8 坏账，R3 + q4_1 + ptq1_0 + iq3_xxs(S1③) + iq3_s(R1全GPU) + q5_K(R3全GPU) + aline-P1 740 batched + k40 E031.37 wavepair + iq2_xs gemm(R10) + q6_K gemm(R11)）");
     for (int i = 0; i < known_bad_count(); ++i) CHECK(known_bad()[i].evidence && known_bad()[i].evidence[0], "B4f 证据非空");
     for (int i = 0; i < spec_count(); ++i) CHECK(specs()[i].owner && specs()[i].owner[0], "B4g owner 非空");
 
