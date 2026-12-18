@@ -53,7 +53,11 @@ __kernel void kernel_moe_topk_fused(
         const int has_bias,
         const float w_scale) {
     const int t = get_local_id(0);
-    const int row = get_group_id(0);     // one workgroup per token
+    // [tongyi R2'-fix 2026-12-18] 出生即坏案（R12 同族，probe tkf4 金标定罪）：
+    // 派发 = global{lws0,nt,1}/local{lws0,1,1} → dim0 恒 1 workgroup，**token 在
+    // dim1** —— 原 get_group_id(0) 恒 0 = nt>1 全部写 row0（nt1 侥幸对/nt8+全错/
+    // Ling 形同错，真机零暴露 = 无 Ling 模型 + env 从未开）。
+    const int row = get_group_id(1);   // one workgroup per token
 
     __global const float * lg = (__global const float *)((__global const char *) logits + offset0);
     __global const float * bs = (__global const float *)((__global const char *) bias   + offset1);

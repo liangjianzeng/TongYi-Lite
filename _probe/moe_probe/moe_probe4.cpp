@@ -160,6 +160,7 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
     // ocl = i2x 顶层契约 ABORT，Q6K_ONLY 轮 I3X-prefill-tok512 46049 案）。
     if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
     if (getenv("MOE_PROBE_IQ3S_GEMM_ONLY") && qt != GGML_TYPE_IQ3_S) { return; }
+    if (getenv("MOE_PROBE_TOPKFUSED_ONLY")) { return; }  // R2' 单组快跑（run_topk_fused 不走此二函数）
     // [tongyi R11b-2 判例入册] 类型开关与组过滤：quant-新核家族（iq2_xs/q6_K）的
     // bench/UNI 形在对应 env 关时 = dispatch 静默 false → 顶层契约 ABORT（B 轮
     // 46049 案重演）。开关关 = 该类型所有强制 ocl 图形跳过（CPU 回落非本 probe 职责）。
@@ -213,6 +214,7 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     // run_bench/run_shape 两处同名串 = 分流全进 run_bench，I2X 组漏网 quantize 压死；
     // 分流插入后必须 grep -c 验证落点）
     if (getenv("MOE_PROBE_IQ3S_GEMM_ONLY") && qt != GGML_TYPE_IQ3_S) { return; }
+    if (getenv("MOE_PROBE_TOPKFUSED_ONLY")) { return; }  // R2' 单组快跑（run_topk_fused 不走此二函数）
     // [tongyi R11b-2 判例入册] 类型开关 = 组过滤同源：新核家族（iq2_xs/q6_K）形在
     // 对应 env 关时 dispatch 静默 false → 顶层契约 ABORT（B 轮 bench 46049 案 +
     // C 轮 I2X_ONLY 漏网 Q6K 组 45998 案）。开关关 = 跳过，CPU 回落非 probe 职责。
@@ -587,6 +589,62 @@ static int clbuild_mode(const char * path) {
     return err == 0 ? 0 : 1;
 }
 
+// [tongyi R2' 2026-12-18] fused MoE top-k 金标：ocl 核 vs CPU 参考后端对拍
+// （CPU ref = ops.cpp/moe_topk_fused_core.h 权威语义；host 侧「vs 模拟图路径」已有
+// moe_topk_fused_route_test 2.66M 断言在册，本函数 = 真机 ocl vs CPU ref）。
+// 引信 MOE_PROBE_TOPKFUSED=1（新核显式开纪律，Q5K/IQ3S 判例同构）。
+// alloc/compute 模板 = run_shape 逐行同构（1024MB no_alloc graph ctx + dev_init +
+// alloc_ctx_tensors；判例：漏 no_alloc/忘 free 泄漏在 E160×多形下 OOM）。
+static void run_topk_fused(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu,
+                           int E, int G, int epg, int gu, int K, int nt,
+                           const char * label) {
+    printf("\n===== %s: E=%d G=%d epg=%d gu=%d K=%d nt=%d =====\n",
+           label, E, G, epg, gu, K, nt); fflush(stdout);
+    std::vector<float> logits((size_t)E * nt), bias(E);
+    for (auto & v : logits) v = frand() * 4.0f - 2.0f;
+    for (auto & v : bias)   v = frand() * 0.2f - 0.1f;
+    auto run_on = [&](ggml_backend_dev_t dev) {
+        ggml_init_params ip = { 1024ULL * 1024 * 1024, nullptr, true };
+        ggml_context * ctx = ggml_init(ip);
+        if (!ctx) die("topkfused: ggml_init");
+        ggml_tensor * lg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, nt);
+        ggml_tensor * bs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+        ggml_tensor * op = ggml_moe_topk_fused(ctx, lg, bs, E, G, epg, gu, K, 1.0f);
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, op);
+        ggml_backend_t b = ggml_backend_dev_init(dev, nullptr);
+        if (!b) die("topkfused: dev_init");
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, b);
+        if (!buf) die("topkfused: alloc");
+        ggml_backend_tensor_set(lg, logits.data(), 0, logits.size() * sizeof(float));
+        ggml_backend_tensor_set(bs, bias.data(), 0, bias.size() * sizeof(float));
+        if (ggml_backend_graph_compute(b, gf) != GGML_STATUS_SUCCESS) die("topkfused: compute");
+        std::vector<float> out((size_t)K * nt * 2);
+        ggml_backend_tensor_get(op, out.data(), 0, out.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_free(b);
+        ggml_free(ctx);
+        return out;
+    };
+    auto a = run_on(ocl);
+    auto r = run_on(cpu);
+    // ids 平面逐位全等（离散选择，random fp32 无 tie）；weights 平面 NMSE
+    int id_mismatch = 0;
+    double num = 0.0, den = 0.0;
+    for (int t = 0; t < nt; ++t) {
+        for (int j = 0; j < K; ++j) {
+            const size_t wi = (size_t)t * K + j;
+            const size_t ii = (size_t)K * nt + wi;
+            if (a[ii] != r[ii]) ++id_mismatch;
+            num += (double)(a[wi] - r[wi]) * (a[wi] - r[wi]);
+            den += (double)r[wi] * r[wi];
+        }
+    }
+    printf("  ids mismatch=%d/%d   weights NMSE=%.8f\n",
+           id_mismatch, nt * K, den > 0 ? num / den : 0.0); fflush(stdout);
+}
+
+
 int main() {
     setbuf(stdout, NULL);   // [tongyi 2026-12-17] 无缓冲：GPU 挂死时日志尾部=肇事形状（曾被缓冲骗两次）
     if (const char * clf = getenv("MOE_PROBE_CLBUILD")) { return clbuild_mode(clf); }
@@ -723,6 +781,17 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 2048, 512, 160, 8, "I3S-GEMM-updir-tok64", true, 64);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 256, 128, 160, 8, "I3S-GEMM-K256-tok64", true, 64);
     }
+    // [tongyi R2' 2026-12-18] fused topk 金标组：MiniCPM5 pin_cp5 主形（nt 三档）
+    // + Ling pin_ling 回归形（防双 pin 改造伤旧契约）。CPU ref 对拍；ids 必须 0 分歧。
+    if (getenv("MOE_PROBE_TOPKFUSED")) {
+        rng_state = 99991;
+        run_topk_fused(ocl, cpu, 160, 1, 160, 1, 16, 1,  "TOPKFUSED-cp5-nt1");
+        run_topk_fused(ocl, cpu, 160, 1, 160, 1, 16, 8,  "TOPKFUSED-cp5-nt8");
+        run_topk_fused(ocl, cpu, 160, 1, 160, 1, 16, 64, "TOPKFUSED-cp5-nt64");
+        run_topk_fused(ocl, cpu, 128, 8, 16, 4, 8, 8,    "TOPKFUSED-ling-nt8");
+    }
+
+
     // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok64", true, 64);
     // [tongyi 2026-12-17] R3 全GPU: q5_K batched 核验收——K90 首测该核挂 GPU（三轮复现），
