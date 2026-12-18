@@ -22,6 +22,17 @@ static float frand() {
 }
 static void die(const char * msg) { fprintf(stderr, "FATAL: %s\n", msg); exit(1); }
 
+// [tongyi R10b] iq2_xs 量化块 d(half@块首, stride 74) 有限性筛查：frand 数据 + 全 1
+// imatrix 下 search 算法偶发 inf/NaN d 块（expert-3 K256 案铁证：CPU/GPU 双侧同步
+// nan = 逐块语义一致的反证，但污染 NMSE 统计）→ 量化点重采样重试。
+static bool iq2xs_blocks_finite(const std::vector<uint8_t> & q, size_t n_blk) {
+    for (size_t b = 0; b < n_blk; ++b) {
+        const uint16_t h = (uint16_t)q[b * 74] | ((uint16_t)q[b * 74 + 1] << 8);
+        if ((h & 0x7C00u) == 0x7C00u) return false;   // fp16 exp 全 1 = inf/NaN
+    }
+    return true;
+}
+
 static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
     double num = 0, den = 0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -159,7 +170,13 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
         const float * imat = (qt == GGML_TYPE_IQ2_XS || qt == GGML_TYPE_IQ2_S ||
                               qt == GGML_TYPE_IQ1_S || qt == GGML_TYPE_IQ1_M)
                                  ? ones_for_imat.data() : nullptr;
-        ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, (int64_t)N * E, K, imat);
+        for (int tries = 0; tries < 8; ++tries) {
+            if (tries) for (auto & v : w) v = frand();   // 整阵重采样（块级重量化不可达）
+            ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, (int64_t)N * E, K, imat);
+            if (qt != GGML_TYPE_IQ2_XS ||
+                    iq2xs_blocks_finite(qdata, (size_t)N * E * (size_t)(K / 256))) break;
+            if (tries == 7) fprintf(stderr, "WARN: iq2_xs non-finite d persists after 8 tries\n");
+        }
     }
     std::vector<float> x(K);
     for (auto & v : x) v = frand();
@@ -194,8 +211,14 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     {   // [tongyi R10] 同 imatrix 兜底（iq2_xs 族断言）
         static std::vector<float> ones2;
         if (qt == GGML_TYPE_IQ2_XS && ones2.size() < (size_t)K) ones2.assign((size_t)K, 1.0f);
-        ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, N * E, K,
-                            qt == GGML_TYPE_IQ2_XS ? ones2.data() : NULL);
+        for (int tries = 0; tries < 8; ++tries) {
+            if (tries) for (auto & v : w) v = frand();   // 整阵重采样（块级重量化不可达）
+                    ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, N * E, K,
+                                        qt == GGML_TYPE_IQ2_XS ? ones2.data() : NULL);
+            if (qt != GGML_TYPE_IQ2_XS ||
+                    iq2xs_blocks_finite(qdata, (size_t)N * E * (size_t)(K / 256))) break;
+            if (tries == 7) fprintf(stderr, "WARN: iq2_xs non-finite d persists after 8 tries\n");
+        }
     }
     fprintf(stderr, "[m1p] quantize done\n"); fflush(stderr);
     // MOE_PROBE_SAME=1: replicate expert-0 bytes to all E experts — any per-expert
