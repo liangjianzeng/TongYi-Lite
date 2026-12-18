@@ -569,10 +569,10 @@ static int clbuild_mode(const char * path) {
     err = f_build(prg, 0, nullptr, "-cl-std=CL2.0 -cl-mad-enable", nullptr, nullptr);
     printf("CLBUILD %s: build err=%d\n", path, err);
     size_t ln = 0;
-    f_info(prg, plat, 0x1007 /*CL_PROGRAM_BUILD_LOG*/, 0, nullptr, &ln);
+    f_info(prg, (clPId)dev, 0x1007 /*CL_PROGRAM_BUILD_LOG*/, 0, nullptr, &ln); // [R11d 判例] 原传 plat=bug → log 恒空"/" -11 时 log 空"系本探针自伤
     if (ln > 1) {
         char * log = (char *)malloc(ln + 1);
-        f_info(prg, plat, 0x1007, ln, log, nullptr);
+        f_info(prg, (clPId)dev, 0x1007, ln, log, nullptr);
         log[ln] = 0;
         printf("---- build log ----\n%s\n", log);
         free(log);
