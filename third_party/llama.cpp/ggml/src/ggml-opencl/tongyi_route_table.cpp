@@ -376,8 +376,7 @@ RouteResult resolve_admission(const RouteQuery & q, const RouteContext & ctx) {
         const char * why = nullptr;
         const bool ok = q.src1_f32 && q.src2_i32 && q.contiguous0 && q.contiguous1 &&
                         q.E > 1 && moe_admission_gate(q, ctx, &why) &&
-                        q.K % 256 == 0 && q.M % 64 == 0 &&
-                        q.n_tok >= q6k_gemm_min_tok();   // gemm-only：Q6K gemv 未落地，decode 臂 no_route 落 CPU 现状零扰动
+                        q.K % 256 == 0 && q.M % 64 == 0;   // [tongyi R11b] tok 门放开：gemv batched gather 臂落地 = decode 上 GPU（iq2_xs R10b 判例同构）
         if (ok) {
             RouteResult r; r.spec = s; r.attempted = s; r.refuse_gate = nullptr; r.refuse_detail = nullptr;
             return r;
