@@ -83,6 +83,15 @@ static const RouteSpec kSpecs[] = {
         "cpu",
         "tongyi-iq3",
     },
+    {   // [tongyi R10 2026-12-18] iq2_xs gemm-only batched（MiniCPM5 8 张 ≈9.5% 权重，
+        // 此前无 OpenCL 实现 = scheduler CPU 回落，buft-probe 盲区判例）。raw
+        // [E][M][K/256×74B] 直读（gemm_moe_iq2_xs_f32.cl，表核内 const）；仅 tok≥64
+        // 的 prefill 臂准入（gemv batched 缺席 = decode 继续 CPU，无回归）。
+        "mmid_iq2_xs_gemm", BATCHED_MOE, RTYPE_IQ2_XS,
+        { 256, 64, 0, true, NAME_FFN_EXPS_OR_AS, true, true, true, false, 1LL << 20 },
+        "cpu",
+        "tongyi-iq3",
+    },
     {   // [tongyi tern 2026-11-04] PTQ1_0 batched-only（决策档 F-1，三元超大 MoE 专家）：
         // 直读原始块布局（无平面，骨架= iq4_xs raw 分支 + mul_mv_ptq1_0 的 trit 解码）；
         // K%128（group-128 三元块，无 superblock scale）；view 允许但必须槽位对齐
@@ -213,7 +222,7 @@ static bool batched_static_ok(RType t, const RouteQuery & q, const RouteContext 
     // q4_1：2026-10-25 故意扩展（见 kSpecs mmid_q4_1_batched 行注），非 legacy 等价；
     // ptq1_0：2026-11-04 三元 batched-only 行（同族语义，见 mmid_ptq1_0_batched 行注）
     if (t != RTYPE_Q4_0 && t != RTYPE_Q4_1 && t != RTYPE_Q4_K && t != RTYPE_Q3_K &&
-        t != RTYPE_IQ4_XS && t != RTYPE_IQ3_XXS && t != RTYPE_IQ3_S && t != RTYPE_Q5_K && t != RTYPE_PTQ1_0) { if (why) *why = "quant_type"; return false; }
+        t != RTYPE_IQ4_XS && t != RTYPE_IQ3_XXS && t != RTYPE_IQ3_S && t != RTYPE_Q5_K && t != RTYPE_PTQ1_0 && t != RTYPE_IQ2_XS) { if (why) *why = "quant_type"; return false; }
     const char * gwhy = nullptr;
     if (!moe_admission_gate(q, ctx, &gwhy)) { if (why) *why = gwhy; return false; }
     if (!q.contiguous0 || !q.contiguous1) { if (why) *why = "contiguity"; return false; }
@@ -234,7 +243,7 @@ static bool batched_static_ok(RType t, const RouteQuery & q, const RouteContext 
         }
     }
     if (q.K % 32 != 0 || q.M % 128 != 0) { if (why) *why = "shape_align K%32/M%128"; return false; }
-    if ((t == RTYPE_Q4_K || t == RTYPE_Q3_K || t == RTYPE_IQ4_XS || t == RTYPE_IQ3_XXS || t == RTYPE_IQ3_S || t == RTYPE_Q5_K) && q.K % 256 != 0) { if (why) *why = "shape_align K%256"; return false; }
+    if ((t == RTYPE_Q4_K || t == RTYPE_Q3_K || t == RTYPE_IQ4_XS || t == RTYPE_IQ3_XXS || t == RTYPE_IQ3_S || t == RTYPE_Q5_K || t == RTYPE_IQ2_XS) && q.K % 256 != 0) { if (why) *why = "shape_align K%256"; return false; }
     if (t == RTYPE_PTQ1_0 && q.K % 128 != 0) { if (why) *why = "shape_align K%128 (ptq1_0 group)"; return false; }
     if ((t == RTYPE_Q3_K || t == RTYPE_IQ4_XS || t == RTYPE_IQ3_XXS || t == RTYPE_IQ3_S || t == RTYPE_Q5_K || t == RTYPE_PTQ1_0) && q.E <= 1) { if (why) *why = "e_le_1 (batched-only 家族)"; return false; }
     const long long n_cols = (long long)q.n_used * (long long)q.n_tok;
@@ -331,6 +340,22 @@ RouteResult resolve_admission(const RouteQuery & q, const RouteContext & ctx) {
             return r;
         }
         return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs"), "q5_K branch refused");
+    }
+    if (q.type == RTYPE_IQ2_XS && ctx.iq2xs_on && !ctx.batched_off) {
+        // [tongyi R10] iq2_xs gemm-only 准入（prefill 臂专属）：K%256（block_iq2_xs
+        // 256 值/块）+ M%64（gemm TILESIZE_M）+ n_tok≥min_tok（同 dispatch 唯一真源）。
+        // decode 臂（tok<64）此处 make_cpu = 现状（CPU）零扰动，待 gemv batched 补。
+        const RouteSpec * s = find_spec(RTYPE_IQ2_XS, BATCHED_MOE);
+        const char * why = nullptr;
+        const bool ok = q.src1_f32 && q.src2_i32 && q.contiguous0 && q.contiguous1 &&
+                        q.E > 1 && moe_admission_gate(q, ctx, &why) &&
+                        q.K % 256 == 0 && q.M % 64 == 0 &&
+                        q.n_tok >= iq2xs_gemm_min_tok();
+        if (ok) {
+            RouteResult r; r.spec = s; r.attempted = s; r.refuse_gate = nullptr; r.refuse_detail = nullptr;
+            return r;
+        }
+        return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs/tok"), "iq2_xs gemm branch refused");
     }
     if (q.type == RTYPE_PTQ1_0 && !ctx.batched_off) {
         // [tongyi tern 2026-11-04] PTQ1_0 准入：镜像 q3_K（batched-only 家族），

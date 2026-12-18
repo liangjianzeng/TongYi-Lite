@@ -554,10 +554,16 @@ int main() {
     // MOE_PROBE_I2X_ONLY=1 单组快跑（quant 重，全家桶超时判例）；tok1 形 = generic
     // 路（MIN_TOK 下）与 gemm 路同轮对照。
     if (!getenv("MOE_PROBE_SKIP_I2X")) {
-        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-down", true);
-        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 2048, 512, 160, 8, "I2X-updir", true);
-        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 256, 128, 160, 8, "I2X-K256", true);
-        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-PREFILL-tok4", true, 4);
+        // [tongyi R10] GEMM_ONLY：只跑 tok≥64 形（gemm 分支）——tok1/tok4 在
+        // gemv batched 落地前 = supports_op 未准入 = ocl 层 not implemented
+        // assert（48413 判例：路由表 iq2_xs 缺行，app 端 scheduler 落 CPU 不崩，
+        // probe 手动图直推 ocl 才撞）。gemv+路由表补齐后再跑全形。
+        if (!getenv("MOE_PROBE_I2X_GEMM_ONLY")) {
+            run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-down", true);
+            run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 2048, 512, 160, 8, "I2X-updir", true);
+            run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 256, 128, 160, 8, "I2X-K256", true);
+            run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-PREFILL-tok4", true, 4);
+        }
         // gemm 形金标（tok≥MIN_TOK 才进 gemm 分支——R9 判例：tok1 金标测的是
         // generic 路，gemm 核必须用 tok64 形直接对 CPU 参考，"worst over 512 slots"）
         run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-GEMM-down-tok64", true, 64);
