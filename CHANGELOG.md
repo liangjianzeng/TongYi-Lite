@@ -10,6 +10,14 @@
 
 ### Added
 
+- **OpenCL MoE：app 定罪收官 + buft-probe 盲区判例升级（R11c 定罪轮，2026-12-18）**：
+  debug APK（GGML_LOG_INFO→logcat `llama` tag）真机定罪 = 现模型全专家 MUL_MAT_ID
+  **0 条 CPU 行**（iq3_xxs 276+132 / q6_K 108 / iq4_xs 48 / iq3_s 18 / q5_K 在册），
+  GATE-FAIL=0，decode 11.2 t/s（R9 基线 11.9 持平带内）。**新判例：buft-probe
+  "0 CPU 行" 的前提是该张量被 GPU buft 查询过（加载窗合成 op `src1.ne[2]==512`）——
+  层级/张量级缺席不打任何行**，定罪必须配 GGUF 张量普查交叉验证（本案 `exps=81=27×3`
+  实锤 blk.0 为 dense 首层无专家，**现模型无 iq2_xs 专家**；R11c 转正行的 iq2_xs 9.5%
+  权重说法据实修正——iq2_xs gemm/gemv 金标为含该型专家模型版本的储备能力）。
 - **OpenCL MoE：q6_K 双路真机打通 + 双假绿破案（R11c，2026-12-18）**：
   q6_K gemm（`gemm_moe_q6k_f32.cl`）+ gemv（`gemv_moe_q6k_batched.cl`，scalar-l
   安全形绕 E031.47 `Custom lowering 90` 崩科）六形真机金标 **GPU NMSE=0.000000×6**；
