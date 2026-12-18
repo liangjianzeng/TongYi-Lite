@@ -162,7 +162,7 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
     // [tongyi R11b-2 判例入册] 类型开关与组过滤：quant-新核家族（iq2_xs/q6_K）的
     // bench/UNI 形在对应 env 关时 = dispatch 静默 false → 顶层契约 ABORT（B 轮
     // 46049 案重演）。开关关 = 该类型所有强制 ocl 图形跳过（CPU 回落非本 probe 职责）。
-    auto env_on = [](const char * k) { const char * e = getenv(k); return e && e[0] != '0'; };
+    auto env_on = [](const char * k) { const char * e = getenv(k); return !e || e[0] != '0'; }; // [R11c 转正] 默认开=显式 0 才跳（与 SO tongyi::*_gemm_on 唯一真源同步）
     if (qt == GGML_TYPE_IQ2_XS && !env_on("GGML_OPENCL_MOE_GEMM_IQ2XS")) { return; }
     if (qt == GGML_TYPE_Q6_K   && !env_on("GGML_OPENCL_MOE_GEMM_Q6K"))    { return; }
     std::vector<float> w((size_t)K * N * E);
@@ -212,7 +212,7 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     // 对应 env 关时 dispatch 静默 false → 顶层契约 ABORT（B 轮 bench 46049 案 +
     // C 轮 I2X_ONLY 漏网 Q6K 组 45998 案）。开关关 = 跳过，CPU 回落非 probe 职责。
     {
-        auto env_on = [](const char * k) { const char * e = getenv(k); return e && e[0] != '0'; };
+        auto env_on = [](const char * k) { const char * e = getenv(k); return !e || e[0] != '0'; }; // [R11c 转正] 默认开=显式 0 才跳（与 SO tongyi::*_gemm_on 唯一真源同步）
         if (qt == GGML_TYPE_IQ2_XS && !env_on("GGML_OPENCL_MOE_GEMM_IQ2XS")) { return; }
         if (qt == GGML_TYPE_Q6_K   && !env_on("GGML_OPENCL_MOE_GEMM_Q6K"))    { return; }
     }
