@@ -36519,6 +36519,48 @@ static ggml_backend_opencl_context::ggml_cl_i3x_planes * tyl_i3x_ensure_planes(
     return p;
 }
 
+// [gemm 双跑审计 2026-12-18 夜] app 真数据定罪器：probe 全形状（含 u16/tok512/
+// 大幅度/UNI 前史）NMSE=0 复现不出 app 垃圾答 → 唯一未测面 = 真权重+真路由 ids+
+// 真图缓冲。本审计 = gemm 结果同队列 clone → fallthrough gemv 覆写 dst → gemv 出口
+// 对拍（同队列次序保证）。env GGML_OPENCL_MOE_GEMM_AUDIT=1 且 GEMM=1 才生效，默认关
+// = 零扰动。首个分歧张量名+形状即凶手核坐标。
+static bool tyl_i3_audit_en() {
+    static const bool v = [] { const char * e = getenv("GGML_OPENCL_MOE_GEMM_AUDIT"); return e && e[0] == '1'; }();
+    return v;
+}
+static struct {
+    cl_mem a = nullptr; cl_mem dst = nullptr; size_t off = 0; size_t nb = 0;
+    bool pending = false; char name[192] = "";
+} g_i3_audit;
+static void tyl_i3_audit_check(ggml_backend_opencl_context * backend_ctx) {
+    if (!g_i3_audit.pending) { return; }
+    g_i3_audit.pending = false;
+    // [修正 2026-12-18 深夜] 抽样窗版作废：down 形 dst 行距 nb1=M*4=8KB（行有 gap），
+    // 连续 float 窗与 gemv 全量窗错位 → 窗口错位可假阳（blk.5 首错恰在 down 首现，
+    // 与行 stride 边界吻合）。回全量整块对拍（USB 通道，adbd 压坠案发生在 Tailscale
+    // 弱链路；USB 吞吐足）。仍限每节点双跑一次。
+    const size_t full = g_i3_audit.nb / sizeof(float);
+    const size_t n = full;
+    std::vector<float> x(n), y(n);
+    clFinish(backend_ctx->queue);
+    cl_int e1 = clEnqueueReadBuffer(backend_ctx->queue, g_i3_audit.a, CL_TRUE, 0, g_i3_audit.nb, x.data(), 0, NULL, NULL);
+    cl_int e3 = clEnqueueReadBuffer(backend_ctx->queue, g_i3_audit.dst, CL_TRUE, g_i3_audit.off, g_i3_audit.nb, y.data(), 0, NULL, NULL);
+    if (e1 || e3) {
+        GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT] readback FAIL %s e=%d/%d\n", g_i3_audit.name, e1, e3);
+        clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr; return;
+    }
+    clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr;
+    double num = 0.0, den = 0.0; size_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = (double)x[i] - (double)y[i];
+        num += d * d; den += (double)y[i] * y[i];
+        if (d > 1e-2 || d < -1e-2) ++bad;
+    }
+    const double nmse = den > 0 ? num / den : (num > 0 ? 1.0 : 0.0);
+    GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT] %s n=%zu/%zu NMSE(gemm_vs_gemv)=%.3e bad1e-2=%zu %s\n",
+                  g_i3_audit.name, n, full, nmse, bad, nmse > 1e-3 ? "<<<< GEMM WRONG" : "ok");
+}
+
 static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * src2, ggml_tensor * dst) {
@@ -37403,6 +37445,13 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
             return e ? atoi(e) : 64;
         }();
         if (i3_gemm_en && i3_tok >= i3_gemm_min_tok && (i3_M % 64) == 0 &&
+                // [app 审计定罪手术 2026-12-18 深夜] app 双跑审计 [GEMM-AUDIT]：44/44
+                // 全中 ffn_down 形 K=512/M=2048 u16（NMSE 2.5~9.8，bad1e-2 ~39万/52万），
+                // gate/up 形 K=2048/M=512 全 ok（NMSE 3e-7）——真数据定罪窄 K 宽 M 形
+                // （probe 合成数据 u16 真形从未测到=参考阵 RAM 判死，审计器补上这一课）。
+                // 手术 = gemm 臂只收 i3_K>=i3_M 已验证形，down 落 gemv 保正确；核修
+                // （tile/emap/s1 窄 K 面）另行追。
+                i3_K >= i3_M &&
                 i3_cols <= (long long)INT_MAX &&
                 backend_ctx->kernel_gemm_moe_iq3_xxs_f32 &&
                 backend_ctx->kernel_moe_i3x_tilebase &&
@@ -37572,11 +37621,38 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 CL_CHECK(clReleaseMemObject(em_b));
                 CL_CHECK(clReleaseMemObject(pr_b));
                 if (i3_perm_sub) { CL_CHECK(clReleaseMemObject(i3_perm_sub)); }
-                if (i3_b_owned) {
+                // [gemm 双跑审计] clone gemm 结果→pending→fallthrough gemv（共享资源
+                // i3_bimg/bsub 留给 gemv 出口释放，fallthrough 双释放规避）。
+                bool i3_audit_go = false;
+                if (tyl_i3_audit_en() && !g_i3_audit.pending) {
+                    const size_t i3_dst_nb = ggml_nbytes(dst);
+                    cl_int err_a = CL_SUCCESS;
+                    g_i3_audit.a = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, i3_dst_nb, NULL, &err_a);
+                    if (err_a == CL_SUCCESS) {
+                        err_a = clEnqueueCopyBuffer(backend_ctx->queue, extrad->data_device, g_i3_audit.a,
+                                                    (size_t)i3_dst_base, 0, i3_dst_nb, 0, NULL, NULL);
+                    }
+                    if (err_a == CL_SUCCESS) {
+                        g_i3_audit.dst = extrad->data_device;
+                        g_i3_audit.off = (size_t)i3_dst_base;
+                        g_i3_audit.nb = i3_dst_nb;
+                        g_i3_audit.pending = true;
+                        snprintf(g_i3_audit.name, sizeof(g_i3_audit.name), "%s K=%d M=%d E=%d used=%d tok=%lld",
+                                 src0->name, i3_K, i3_M, i3_E, i3_used, (long long)i3_tok);
+                        i3_audit_go = true;   // 不 return → fallthrough；bimg/bsub 不释放
+                    } else {
+                        GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT] setup fail err=%d\n", err_a);
+                        if (g_i3_audit.a) { clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr; }
+                        g_i3_audit.pending = false;
+                    }
+                }
+                if (!i3_audit_go && i3_b_owned) {
                     CL_CHECK(clReleaseMemObject(i3_bimg));
                     CL_CHECK(clReleaseMemObject(bsub));
                 }
-                return true;
+                if (!i3_audit_go) {
+                    return true;
+                }
             }
         }
         cl_kernel ki3 = backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_batched;
@@ -37638,6 +37714,7 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
             CL_CHECK(clReleaseMemObject(i3_bimg));
             CL_CHECK(clReleaseMemObject(bsub));
         }
+        tyl_i3_audit_check(backend_ctx);   // [gemm 双跑审计] 默认关 = no-op
         return true;
     }
     // [tongyi 2026-12-17] R1 全GPU: iq3_s batched（骨架=同日 iq3_xxs 支）：直读原始块布局
