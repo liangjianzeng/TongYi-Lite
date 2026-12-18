@@ -2613,17 +2613,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // moe_topk_fused_core.h：ids 走数值 float（id<2^24 经 ggml_cast 位精确），
     // weights 用无 bias sigmoid gather + clamp/sum/div/scale 归一化，序与原图逐算子
     // 一致（CPU 参考已对拍 2.66M 断言，见 moe_topk_fused_route_test.cpp）。
+    // [tongyi R2' 2026-12-18] 双 pin：Ling/bailingmoe3 分组族（原形）+ MiniCPM5-15B
+    // 无分组退化形（E160/G1/K16，G=1 → kernel stage2/3 恒过 = plain sigmoid+bias
+    // top-K）。env 仍默认关（GGML_FUSED_MOE_TOPK=1 才发）；R2' 定向依据 = R4 发射税
+    // 测量窗（25.2us/enq × 省 324 enq/tok ≈ 8.1ms/tok，> GLU 融合 5.6%，台账
+    // 2026-12-18 R4 条目）。opencl supports/核/dispatch 已形参化就位（68575ec9）。
+    const bool pin_ling = hparams.n_expert_groups > 1
+        && n_expert == 128
+        && hparams.n_expert_groups == 8
+        && n_expert / hparams.n_expert_groups == 16
+        && hparams.n_group_used == 4
+        && n_expert_used == 8;
+    const bool pin_cp5 = hparams.n_expert_groups <= 1
+        && n_expert == 160
+        && n_expert_used == 16;
     const bool fused_router = llm_moe_topk_fused_env()
         && gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID
         && probs_in == nullptr && selected_experts_in == nullptr && post_exp_norm == nullptr
         && !(moe_slots && moe_slots->uses_layer(il))
         && arch != LLM_ARCH_LLAMA4 && arch != LLM_ARCH_GROVEMOE
-        && hparams.n_expert_groups > 1 && n_tokens > 0
-        && n_expert == 128
-        && hparams.n_expert_groups == 8
-        && n_expert / hparams.n_expert_groups == 16
-        && hparams.n_group_used == 4
-        && n_expert_used == 8
+        && n_tokens > 0
+        && (pin_ling || pin_cp5)
         && logits->type == GGML_TYPE_F32;
 
     ggml_tensor * weights = nullptr;
@@ -2633,7 +2643,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         // 与原路径「div 之后 scale」的两级舍入顺序一致
         ggml_tensor * fused = ggml_moe_topk_fused(ctx0, logits, exp_probs_b,
                 n_expert, hparams.n_expert_groups, n_expert / hparams.n_expert_groups,
-                hparams.n_group_used, n_expert_used, w_scale);
+                // [R2'] pin_cp5 显式 gu=1（无分组模型 n_group_used 默认 0 → 核内全 mask 坏）
+                pin_cp5 ? 1 : hparams.n_group_used, n_expert_used, w_scale);
         cb(fused, "ffn_moe_topk_fused", il);
 
         // plane 0 = weights：view [1, n_expert_used, n_tokens]（连续，等效原 get_rows 输出）
