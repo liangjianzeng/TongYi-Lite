@@ -113,6 +113,22 @@ struct KnownBadKernel {
 // [tongyi R10] iq2_xs gemm 准入的 token 门槛唯一真源：supports_op（路由表）与
 // dispatch（batched 分支）必须同源判定，否则准入后 dispatch return false = 顶层
 // batched-only 契约 GGML_ABORT（q3_K 家族判例）。env GGML_OPENCL_MOE_GEMM_MIN_TOK。
+// [tongyi R11] q6_K gemm 开关唯一真源（同 iq2xs 判例：注册/派发同源防契约错位）
+inline bool q6k_gemm_on() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM_Q6K");
+        return e && e[0] != '0';
+    }();
+    return v;
+}
+inline int q6k_gemm_min_tok() {
+    static const int v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
+        return e ? atoi(e) : 64;
+    }();
+    return v;
+}
+
 // [tongyi R10] 开关注册/派发唯一真源（ctx 装配与 dispatch 分流同源，判例：注册侧
 // 早缓存 false → 派发侧永见 gemm_k=0 契约错位）。
 inline bool iq2xs_gemm_on() {
@@ -165,6 +181,7 @@ struct RouteContext {
     // 金标过审前不许无条件派发——opt-in 也是所有新 batched 核的长期正确形态。
     // [tongyi R10 2026-12-18] iq2_xs gemm 准入（GGML_OPENCL_MOE_GEMM_IQ2XS=1 显式开，
     // 默认 false = CPU 现状零扰动；金标五闸过 + app 定罪后仿 R9 转正默认开）。
+    bool     q6k_on;       // [tongyi R11] GGML_OPENCL_MOE_GEMM_Q6K 显式开（新核默认关纪律）
     bool     iq2xs_on;
     bool     q5k_on;         // GGML_OPENCL_MOE_Q5K!=0（2026-12-17 平反后默认 true，=0 紧急刹车；
                              //  判例反转见台账 Q5K-EXONERATED：挂死=HyperOS 级联非内核）

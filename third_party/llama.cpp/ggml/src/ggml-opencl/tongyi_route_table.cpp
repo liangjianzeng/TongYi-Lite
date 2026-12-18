@@ -92,6 +92,16 @@ static const RouteSpec kSpecs[] = {
         "cpu",
         "tongyi-iq3",
     },
+    {   // [tongyi R11 2026-12-18] q6_K gemm-only batched（MiniCPM5 down×1+up×1 = 2 张
+        // ≈2.4% 权重，OpenCL 此前 no_route = CPU 静默回落，判例同 iq2_xs/buft-probe
+        // 盲区）。raw [E][M][K/256×210B] 直读（gemm_moe_q6k_f32.cl，骨架=同日 iq2_xs
+        // 核换 dequant 三乘层）；仅 tok≥min_tok 的 prefill 臂准入（Q6K gemv batched
+        // 未落地 = decode 继续 CPU 现状，无回归，欠账在册）。
+        "mmid_q6k_gemm", BATCHED_MOE, RTYPE_Q6_K,
+        { 256, 64, 0, true, NAME_FFN_EXPS_OR_AS, true, true, true, false, 1LL << 20 },
+        "cpu",
+        "tongyi-iq3",
+    },
     {   // [tongyi tern 2026-11-04] PTQ1_0 batched-only（决策档 F-1，三元超大 MoE 专家）：
         // 直读原始块布局（无平面，骨架= iq4_xs raw 分支 + mul_mv_ptq1_0 的 trit 解码）；
         // K%128（group-128 三元块，无 superblock scale）；view 允许但必须槽位对齐
@@ -356,6 +366,23 @@ RouteResult resolve_admission(const RouteQuery & q, const RouteContext & ctx) {
             return r;
         }
         return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs"), "iq2_xs gemm branch refused");
+    }
+    if (q.type == RTYPE_Q6_K && ctx.q6k_on && !ctx.batched_off) {
+        // [tongyi R11] q6_K gemm-only 准入：K%256（block_q6_K 256 值/块）+ M%64（gemm
+        // TILESIZE_M，app 模型 M∈{512,2048} 恒满足；表侧比 dispatch 严 = ⊆ 关系不毁
+        // 契约）+ n_tok≥min_tok（gemm-only：Q6K gemv batched 未落地，decode 臂 no_route
+        // 落 CPU 现状零扰动，欠账在册）。
+        const RouteSpec * s = find_spec(RTYPE_Q6_K, BATCHED_MOE);
+        const char * why = nullptr;
+        const bool ok = q.src1_f32 && q.src2_i32 && q.contiguous0 && q.contiguous1 &&
+                        q.E > 1 && moe_admission_gate(q, ctx, &why) &&
+                        q.K % 256 == 0 && q.M % 64 == 0 &&
+                        q.n_tok >= q6k_gemm_min_tok();   // gemm-only：Q6K gemv 未落地，decode 臂 no_route 落 CPU 现状零扰动
+        if (ok) {
+            RouteResult r; r.spec = s; r.attempted = s; r.refuse_gate = nullptr; r.refuse_detail = nullptr;
+            return r;
+        }
+        return make_cpu(s, why ? why : (q.E <= 1 ? "e_le_1" : "shape/srcs"), "q6k gemm branch refused");
     }
     if (q.type == RTYPE_PTQ1_0 && !ctx.batched_off) {
         // [tongyi tern 2026-11-04] PTQ1_0 准入：镜像 q3_K（batched-only 家族），
