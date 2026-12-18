@@ -117,7 +117,9 @@ struct KnownBadKernel {
 inline bool q6k_gemm_on() {
     static const bool v = [] {
         const char * e = getenv("GGML_OPENCL_MOE_GEMM_Q6K");
-        return e && e[0] != '0';
+        // [tongyi R11c 2026-12-18 转正] 六形真机 0.000000×6 默认开（q6k_fix2.log
+        // RC=0，a449d8e8；判例 = iq3_xxs R9 转正同形）。紧急刹车 = env 置 0。
+        return !e || e[0] != '0';
     }();
     return v;
 }
@@ -134,7 +136,10 @@ inline int q6k_gemm_min_tok() {
 inline bool iq2xs_gemm_on() {
     static const bool v = [] {
         const char * e = getenv("GGML_OPENCL_MOE_GEMM_IQ2XS");
-        return e && e[0] != '0';
+        // [tongyi R11c 2026-12-18 转正] gemm 0/0/1e-6+gemv 在册默认开（a449d8e8，
+        // 判例 = iq3_xxs R9 同形）。紧急刹车 = env 置 0。注意假绿破案：R10 首绿系
+        // cl.h stub 下 generic 背锅，真核绿于 R11c（双假绿判例见 CHANGELOG）。
+        return !e || e[0] != '0';
     }();
     return v;
 }
