@@ -102,6 +102,10 @@ static const RouteSpec kSpecs[] = {
         "cpu",
         "tongyi-iq3",
     },
+    // [tongyi R12 2026-12-18] iq3_s gemm（MiniCPM5 down×3 blk.2/3/4 ≈4%）不加新行：
+    // 准入由 :73 mmid_iq3_s_batched 行覆盖（find_spec 同 type+kind 首行命中，双行 =
+    // 后者永 dead，抢线判例入册）；gemm/gemv 分流在 SO dispatch 层（q6k 同款 =
+    // 表行只做准入/审计载体），iq3s_gemm_on 开关走唯一真源。
     {   // [tongyi tern 2026-11-04] PTQ1_0 batched-only（决策档 F-1，三元超大 MoE 专家）：
         // 直读原始块布局（无平面，骨架= iq4_xs raw 分支 + mul_mv_ptq1_0 的 trit 解码）；
         // K%128（group-128 三元块，无 superblock scale）；view 允许但必须槽位对齐

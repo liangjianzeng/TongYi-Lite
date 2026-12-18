@@ -159,6 +159,7 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
     // [tongyi R11b] bench 组同受 MOE_PROBE_Q6K_ONLY 管辖（判例：漏网组 env 关直推
     // ocl = i2x 顶层契约 ABORT，Q6K_ONLY 轮 I3X-prefill-tok512 46049 案）。
     if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
+    if (getenv("MOE_PROBE_IQ3S_GEMM_ONLY") && qt != GGML_TYPE_IQ3_S) { return; }
     // [tongyi R11b-2 判例入册] 类型开关与组过滤：quant-新核家族（iq2_xs/q6_K）的
     // bench/UNI 形在对应 env 关时 = dispatch 静默 false → 顶层契约 ABORT（B 轮
     // 46049 案重演）。开关关 = 该类型所有强制 ocl 图形跳过（CPU 回落非本 probe 职责）。
@@ -208,6 +209,10 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     // [tongyi R11 2026-12-18] MOE_PROBE_Q6K_ONLY=1 = 只跑 Q6_K 形（quant 重判例的
     // 单组快跑引信，R11 注释欠账补齐；K30 烟测/K90 收网共用）。
     if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
+    // [tongyi R12 2026-12-18] 真 run_shape 层分流（判例：apply_patch 短锚撞
+    // run_bench/run_shape 两处同名串 = 分流全进 run_bench，I2X 组漏网 quantize 压死；
+    // 分流插入后必须 grep -c 验证落点）
+    if (getenv("MOE_PROBE_IQ3S_GEMM_ONLY") && qt != GGML_TYPE_IQ3_S) { return; }
     // [tongyi R11b-2 判例入册] 类型开关 = 组过滤同源：新核家族（iq2_xs/q6_K）形在
     // 对应 env 关时 dispatch 静默 false → 顶层契约 ABORT（B 轮 bench 46049 案 +
     // C 轮 I2X_ONLY 漏网 Q6K 组 45998 案）。开关关 = 跳过，CPU 回落非 probe 职责。
@@ -658,10 +663,12 @@ int main() {
     // [tongyi 2026-12-17] R1 全GPU: iq3_s batched 核验收——MiniCPM5-15B 真形状
     // down [512,2048,160]（blk.2/3/4）+ 反方向覆盖 + K256 边界 + tok4 预填充
     if (!getenv("MOE_PROBE_I2X_ONLY")) {
+      if (!getenv("MOE_PROBE_IQ3S_GEMM_ONLY")) {  // R12：gemv-only 形态让位单组快跑
         run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-down", true);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 2048, 512, 160, 8, "I3S-updir", true);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 256, 128, 160, 8, "I3S-K256", true);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok4", true, 4);
+      }
     }
     // [tongyi R10 2026-12-18] iq2_xs gemm 验收——MiniCPM5-15B 真形状四形
     // （iq2_xs×8 张：gate/up K2048 + down K512）+ K256 边界 + tok4 预填充。
@@ -706,6 +713,15 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMV-down-tok1", true, 1);
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 2048, 512, 160, 8, "Q6K-GEMV-updir-tok1", true, 1);
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMV-down-tok8", true, 8);
+    }
+    // [tongyi R12 2026-12-18] iq3_s gemm 臂金标（down×3 = blk.2/3/4 真形状，≈4% 权重；
+    // gemv 臂 R1 在册不重复）。出生即坏案破案核（pragma 头，8dbb6f84）。组入口 LCG
+    // 重置（R10 组间独立判例）。触发前提 = app/probe 侧 GGML_OPENCL_MOE_GEMM_IQ3S=1。
+    if (getenv("MOE_PROBE_IQ3S_GEMM")) {
+        rng_state = 4242;
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-GEMM-down-tok64", true, 64);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 2048, 512, 160, 8, "I3S-GEMM-updir-tok64", true, 64);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 256, 128, 160, 8, "I3S-GEMM-K256-tok64", true, 64);
     }
     // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok64", true, 64);
