@@ -10,6 +10,28 @@
 
 ### Added
 
+- **OpenCL MoE：q6_K/iq2_xs gemm 双臂转正默认开（R11c 转正轮，2026-12-18）**：
+  真机金标全绿（q6_K 双路六形 0×6 + i2x gemm 首真跑）后，两开关由"默认关显式开"
+  转正为"默认开 + `=0` 急刹"（`GGML_OPENCL_MOE_GEMM_Q6K`/`_IQ2XS`，同 ixxs R9
+  判例形 `!e || e[0]!='0'`）。probe 类型开关分流与 SO 真源同步。注意：现模型
+  （iq3_xxs 版）实测无 iq2_xs 专家（GGUF 张量普查实锤，9.5% 旧说法已修正），
+  iq2_xs gemm/gemv = 含 iq2_xs 专家模型版本的能力储备；q6_K 双路为真实收益
+  （blk.27 等 2.4% 权重 fused 化）。debug APK buft-probe 真机定罪 = 全专家
+  0 CPU 行 + GATE-FAIL 0 + 11.2 t/s 带内。
+
+- **OpenCL 质量审计轮（R11d，2026-12-18）**：五项欠账审计四闭。①get_tensor 8 处
+  SoA 回读补 3D 守卫（IQ2_S×2/IQ2_XXS×2/IQ1_M/IQ1_S/Q1_0/Q2_0，2D 短路恒真零
+  扰动）+ 全类型 set/init/free/realloc 维度分支普查零漏；②新核族四臂注册
+  `CL_CHECK_SOFT_ADRENO` 与 dispatch 判 null 对称审计通过；④iq3_s GPU 位提取对
+  CPU `dequantize_row_iq3_s` 逐点一致（块偏移/shift 律/kmask/grid 字节序）；
+  ⑤env 开关注册/派发全走 `tongyi::*_gemm_on()` 唯一真源，契约错位族免疫。
+  ③崩科扫描战果：CLBUILD 设备编译探针上线（附校准法：活核 err=0 对照必做），
+  **拦截 R12 预置 `gemm_moe_iq3_s_f32.cl` 出生即坏**（克隆漏抄 dotx8/REGC/TILESIZE
+  三连环，接线即 app 崩）；残病 = float32 隔离必崩 vs 绿核同语句绿的编译器行为
+  对峙，正式挂起（R12 非关键路径，down×3 已由 R1 batched raw 清零）。探针自伤
+  判例入册（build log 的 device 参数误传 plat）+ 分段二分纪律（括号平衡 +
+  语句边界断点）。
+
 - **OpenCL MoE：app 定罪收官 + buft-probe 盲区判例升级（R11c 定罪轮，2026-12-18）**：
   debug APK（GGML_LOG_INFO→logcat `llama` tag）真机定罪 = 现模型全专家 MUL_MAT_ID
   **0 条 CPU 行**（iq3_xxs 276+132 / q6_K 108 / iq4_xs 48 / iq3_s 18 / q5_K 在册），
@@ -67,9 +89,9 @@
   **战役最大发现**：路由表从无 iq2_xs/q6_k 行 → MiniCPM5 的 8+2 张专家权重
   一直在 **CPU** 上跑；OpenCL buft-probe 看不见非本后端节点，"0 CPU 行"判据
   存在盲区（判例入册）。三层门全接（路由表准入行 `mmid_iq2_xs_gemm` + 顶层
-  q3_K 家族契约入口 + batched gemm-only 分流），默认关 =
-  `GGML_OPENCL_MOE_GEMM_IQ2XS=1` 显式开（新核纪律），decode 臂暂留 CPU
-  （gemv batched 在途）。破四连环雷入册：注册误挂 q6_k program 段
+  q3_K 家族契约入口 + batched gemm-only 分流），初版默认关，R11c 已转正默认开 +
+  `=0` 急刹（见上方转正条目；现模型无 iq2_xs 专家 = 能力储备定位），decode 臂
+  batched gemv 已注册在册。破四连环雷入册：注册误挂 q6_k program 段
   （SOFT_ADRENO 吞 -46 = kernel 静默 null）→ 独立 program 段；env 注册/派发
   双 static 各自缓存错位 → `tongyi::iq2xs_gemm_on()` 唯一真源；set_tensor
   五处缺 3D 守卫（dense SoA planes 劫走 3D 专家 extra，`dev=0` 案，ixxs
