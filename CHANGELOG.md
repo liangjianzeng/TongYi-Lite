@@ -21,7 +21,13 @@
   dst 洞列走 host zero-fill（= gemv 核零填语义等价）。**K90 真机
   `I3X-prefill/down-tok512-u16` 154ms→36.3/39.7ms（4.2×）、K256 19→6.5ms、
   decode tok1 544µs 零扰动；金标 tok64×3 形 `worst over 512 slots` GPU NMSE=0.000000
-  （含 UNI 双审）**。战役判例两条入册：①R8 定罪 gemv 式核 tok512 dequant/FMA-bound
+  （含 UNI 双审）**；真机 app 终证（被动 logcat 收网，用户自然使用抓到）：
+  `ggml_cl_mul_mat_id_batched: [R9-GEMM] ACTIVE K=2048 M=512 E=160 tok=512
+  cols=8192`（app topk=16）+ 同窗 buft-probe 1450 行 **CPU 行 = 0** + 解码窗
+  **pool-8 jiffies = 0**（推理线程仅 3.7% CPU）+ 用户 UI prefill 体感
+  **22.5s→~12s（≈1.9×）**。测量判例入册：A/B 脚本被 kill 遗留 vk_flags.conf
+  会把开关摁死制造整轮假数据（模板 `tool/r9_ab_v2.py` 内建 atexit 必清/
+  load 里程碑后再发命令/同机背靠背三纪律）。战役判例两条：①R8 定罪 gemv 式核 tok512 dequant/FMA-bound
   （K 比例实验严格线性，42% ALU 峰值），token 维 tile 复用是唯一解；②**平面版判死
   （R9-RAW-DIRECT）**：`{qs,sas,d}` SoA 平面 = 权重全量副本，整模 68 专家张量 ≈
   +6.4GB → K90 app OOM 崩（probe 少张量金标测不出 = 验收盲区）——新纪律：**上机前
