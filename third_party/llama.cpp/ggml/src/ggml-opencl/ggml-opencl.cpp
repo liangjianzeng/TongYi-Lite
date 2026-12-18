@@ -1596,6 +1596,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_gemv_moe_q5_k_f32_ns, kernel_gemm_moe_q5_k_f32_ns;
     cl_kernel kernel_gemv_moe_q6_k_f32_ns, kernel_gemm_moe_q6_k_f32_ns, kernel_gemm_moe_q6_k_f32_ns_bin;
     cl_kernel kernel_gemm_moe_iq2_xs_f32;   // [tongyi R10] iq2_xs MoE gemm（raw 直读）
+    cl_kernel kernel_mul_mat_id_iq2_xs_f32_batched = nullptr;   // [tongyi R10b] iq2_xs MoE gather（decode/小图臂，同文件共享设备表）
     cl_kernel kernel_gemm_moe_q6_k_q8_1_dp4a = nullptr;    // dp4a (int8) q6_K MoE prefill GEMM
     cl_kernel kernel_gemv_moe_mxfp4_f32, kernel_gemm_moe_mxfp4_f32;
     cl_kernel kernel_gemv_moe_mxfp4_f32_ns, kernel_gemm_moe_mxfp4_f32_ns, kernel_gemm_moe_mxfp4_f32_ns_bin;
@@ -8381,6 +8382,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #endif
         cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_gemm_i2x.c_str(), i2x_g_opts.c_str());
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq2_xs_f32 = clCreateKernel(prog, "kernel_gemm_moe_iq2_xs_f32", &err), err));
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_iq2_xs_f32_batched = clCreateKernel(prog, "kernel_mul_mat_id_iq2_xs_f32_batched", &err), err));
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
