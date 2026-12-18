@@ -21606,7 +21606,8 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         } // [b090 #31172] else(noshuffle) 结束；非 noshuffle 落下方 fork 块
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_S) {
+    if (tensor->type == GGML_TYPE_IQ2_S && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
+  // [tongyi audit-1 2026-12-18] SoA planes get 仅限 2D：3D MoE 专家权重 set 侧跳过 planes 装填，qs/sg/… 为 null → CL_CHECK 炸（iq2_xs dev=0 判例的 get 侧同构）。3D 落后续 AoS/dequant 兜底。
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -21716,7 +21717,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XXS) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -21879,7 +21880,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ1_M) {
+    if (tensor->type == GGML_TYPE_IQ1_M && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -21928,7 +21929,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ1_S) {
+    if (tensor->type == GGML_TYPE_IQ1_S && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -21977,7 +21978,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_S) {
+    if (tensor->type == GGML_TYPE_IQ2_S && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -22087,7 +22088,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_IQ2_XXS) {
+    if (tensor->type == GGML_TYPE_IQ2_XXS && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
@@ -22136,7 +22137,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_Q1_0) {
+    if (tensor->type == GGML_TYPE_Q1_0 && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         ggml_tensor_extra_cl_q1_0 * extra = (ggml_tensor_extra_cl_q1_0 *)tensor->extra;
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -22195,7 +22196,7 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_Q2_0) {
+    if (tensor->type == GGML_TYPE_Q2_0 && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         if (tensor->view_src) {
             offset += tensor->view_offs;
             tensor = tensor->view_src;
