@@ -221,6 +221,12 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
                     // [tongyi 2026-12-17] R1 全GPU：CPU 参考 dequantize_row_iq3_s（ggml-quants.c:2794 同源）
                     dequantize_row_iq3_s((const block_iq3_s *)(qdata.data() + (size_t)e * slice_b),
                                          tmp.data(), (size_t)K * N);
+                } else if (qt == GGML_TYPE_IQ2_XS) {
+                    // [tongyi R10 2026-12-18] iq2_xs gemm：CPU 参考 dequantize_row_iq2_xs
+                    // （ggml-quants.c:2703 同源：qs u16 = 10bit 码查 iq2xs_grid 512 表
+                    // 出 8 值幅度 + >>9 索引 ksigns 符号位掩码 + scales nibble db）
+                    dequantize_row_iq2_xs((const block_iq2_xs *)(qdata.data() + (size_t)e * slice_b),
+                                          tmp.data(), (size_t)K * N);
                 } else if (qt == GGML_TYPE_Q5_K) {
                     // [tongyi 2026-12-17] R3 全GPU：CPU 参考 dequantize_row_q5_K（ggml-quants.c:1796 同源）
                     dequantize_row_q5_K((const block_q5_K *)(qdata.data() + (size_t)e * slice_b),
@@ -510,13 +516,32 @@ int main() {
         run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, 512, "I3X-prefill-tok512-u16");
         run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, 512, "I3X-down-tok512-u16");
         run_bench(ocl, GGML_TYPE_IQ3_S,   2048, 512, 160, 16, 512, "I3S-up-tok512-u16");
+        run_bench(ocl, GGML_TYPE_IQ2_XS,  2048, 512, 160, 16, 512, "I2X-gate-tok512-u16");
+        run_bench(ocl, GGML_TYPE_IQ2_XS,  512, 2048, 160, 16, 512, "I2X-down-tok512-u16");
     }
     // [tongyi 2026-12-17] R1 全GPU: iq3_s batched 核验收——MiniCPM5-15B 真形状
     // down [512,2048,160]（blk.2/3/4）+ 反方向覆盖 + K256 边界 + tok4 预填充
-    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-down", true);
-    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 2048, 512, 160, 8, "I3S-updir", true);
-    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 256, 128, 160, 8, "I3S-K256", true);
-    run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok4", true, 4);
+    if (!getenv("MOE_PROBE_I2X_ONLY")) {
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-down", true);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 2048, 512, 160, 8, "I3S-updir", true);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 256, 128, 160, 8, "I3S-K256", true);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok4", true, 4);
+    }
+    // [tongyi R10 2026-12-18] iq2_xs gemm 验收——MiniCPM5-15B 真形状四形
+    // （iq2_xs×8 张：gate/up K2048 + down K512）+ K256 边界 + tok4 预填充。
+    // MOE_PROBE_I2X_ONLY=1 单组快跑（quant 重，全家桶超时判例）；tok1 形 = generic
+    // 路（MIN_TOK 下）与 gemm 路同轮对照。
+    if (!getenv("MOE_PROBE_SKIP_I2X")) {
+        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-down", true);
+        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 2048, 512, 160, 8, "I2X-updir", true);
+        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 256, 128, 160, 8, "I2X-K256", true);
+        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-PREFILL-tok4", true, 4);
+        // gemm 形金标（tok≥MIN_TOK 才进 gemm 分支——R9 判例：tok1 金标测的是
+        // generic 路，gemm 核必须用 tok64 形直接对 CPU 参考，"worst over 512 slots"）
+        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 512, 2048, 160, 8, "I2X-GEMM-down-tok64", true, 64);
+        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 2048, 512, 160, 8, "I2X-GEMM-updir-tok64", true, 64);
+        run_shape(ocl, cpu, GGML_TYPE_IQ2_XS, 256, 128, 160, 8, "I2X-GEMM-K256-tok64", true, 64);
+    }
     // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收）
     run_shape(ocl, cpu, GGML_TYPE_IQ3_S, 512, 2048, 160, 8, "I3S-PREFILL-tok64", true, 64);
     // [tongyi 2026-12-17] R3 全GPU: q5_K batched 核验收——K90 首测该核挂 GPU（三轮复现），

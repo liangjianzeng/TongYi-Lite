@@ -1594,6 +1594,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_moe_expand_scale_q5_K = nullptr;    // q5_K 6-bit s[] -> uniform scale[16]/min[8]
     cl_kernel kernel_gemv_moe_q5_k_f32_ns, kernel_gemm_moe_q5_k_f32_ns;
     cl_kernel kernel_gemv_moe_q6_k_f32_ns, kernel_gemm_moe_q6_k_f32_ns, kernel_gemm_moe_q6_k_f32_ns_bin;
+    cl_kernel kernel_gemm_moe_iq2_xs_f32;   // [tongyi R10] iq2_xs MoE gemm（raw 直读）
     cl_kernel kernel_gemm_moe_q6_k_q8_1_dp4a = nullptr;    // dp4a (int8) q6_K MoE prefill GEMM
     cl_kernel kernel_gemv_moe_mxfp4_f32, kernel_gemm_moe_mxfp4_f32;
     cl_kernel kernel_gemv_moe_mxfp4_f32_ns, kernel_gemm_moe_mxfp4_f32_ns, kernel_gemm_moe_mxfp4_f32_ns_bin;
@@ -9399,6 +9400,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
             build_program_from_source_adreno(backend_ctx, kernel_src.c_str(), CL_moe_compile_opts);
 
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_q6_k_f32_ns = clCreateKernel(prog, "kernel_gemm_moe_q6_k_f32_ns", &err), err));
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq2_xs_f32 = clCreateKernel(prog, "kernel_gemm_moe_iq2_xs_f32", &err), err));
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -36426,6 +36428,234 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
     const bool is_iq3xxs = src0->type == GGML_TYPE_IQ3_XXS;
     const bool is_iq3s   = src0->type == GGML_TYPE_IQ3_S;   // [tongyi 2026-12-17] R1 全GPU
     const bool is_iq5k   = src0->type == GGML_TYPE_Q5_K;    // [tongyi 2026-12-17] R3 全GPU
+    // ================= [tongyi R10 2026-12-18] iq2_xs gemm-only 家族 =================
+    // 8 张/模（9.5% 权重）此前走 generic mul_mat_id（dequant+gemv 慢路）。白名单外
+    // 自治分支：够格（env 开 + tok≥MIN + K%256 + M%64）→ sort→tilebase→scatter→
+    // reorder_b→dst fill→gemm（R9 iq3_xxs gemm 基建全复用，权重 raw 直读 74B/块）；
+    // 不够格 → return false 落 generic（正确性路径不变，纯性能分流）。
+    // 新成员纪律：默认关，金标五闸过 + app 定罪后转正（R9 判例继承）。
+    if (src0->type == GGML_TYPE_IQ2_XS) {
+        ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
+        static const bool i2x_en = [] {
+            const char * e = getenv("GGML_OPENCL_MOE_GEMM_IQ2XS");
+            return e && e[0] != '0';
+        }();
+        static const int i2x_min_tok = [] {
+            const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
+            return e ? atoi(e) : 64;
+        }();
+        const int    i2x_K    = (int)src0->ne[0];
+        const int    i2x_M    = (int)src0->ne[1];
+        const int    i2x_E    = (int)src0->ne[2];
+        const int    i2x_used = (int)src2->ne[0];
+        const int    i2x_tok  = (int)src2->ne[1];
+        const int    i2x_ne11 = (int)src1->ne[1];
+        const int    i2x_ids_row = (int)(src2->nb[1] / sizeof(int));
+        const long long i2x_cols = (long long)i2x_used * i2x_tok;
+        if (!i2x_en || i2x_tok < i2x_min_tok || (i2x_M % 64) != 0 || (i2x_K % 256) != 0 ||
+                i2x_cols > (long long)INT_MAX ||
+                !backend_ctx->kernel_gemm_moe_iq2_xs_f32 ||
+                !backend_ctx->kernel_moe_i3x_tilebase ||
+                !backend_ctx->kernel_moe_i3x_scatter ||
+                !backend_ctx->kernel_moe_reorder_b) {
+            return false;   // generic 路兜底（无 gate_fail：这是设计内的性能分流）
+        }
+        ggml_tensor_extra_cl * i2x_s0   = (ggml_tensor_extra_cl *)src0->extra;
+        ggml_tensor_extra_cl * i2x_e1   = (ggml_tensor_extra_cl *)src1->extra;
+        ggml_tensor_extra_cl * i2x_e2   = (ggml_tensor_extra_cl *)src2->extra;
+        ggml_tensor_extra_cl * i2x_ed   = (ggml_tensor_extra_cl *)dst->extra;
+        if (!i2x_s0 || !i2x_s0->data_device || !i2x_e1 || !i2x_e2 || !i2x_ed) {
+            return false;
+        }
+        cl_int err;
+        static bool i2x_logged = false;
+        if (!i2x_logged) {
+            i2x_logged = true;
+            GGML_LOG_INFO("%s: [R10-GEMM] iq2_xs ACTIVE K=%d M=%d E=%d tok=%lld cols=%lld min_tok=%d\n",
+                __func__, i2x_K, i2x_M, i2x_E, (long long)i2x_tok, (long long)i2x_cols,
+                i2x_min_tok);
+        }
+        // b 激活 image（bcache 复用，quant-agnostic）
+        const cl_ulong b_org = (cl_ulong)(i2x_e1->offset + src1->view_offs);
+        const size_t   b_sz  = (size_t)src1->ne[2] * (size_t)i2x_ne11 * (size_t)i2x_K * sizeof(float);
+        cl_mem bsub = nullptr, i2x_bimg = nullptr;
+        bool   i2x_b_owned = false;
+        int    i2x_slot = -1;
+        {
+            for (int ci = 0; ci < 160; ++ci) {
+                auto & ce = backend_ctx->moe_b_cache[ci];
+                if (ce.sub && ce.src == i2x_e1->data_device && ce.origin == (size_t)b_org && ce.size == b_sz) {
+                    bsub = ce.sub; i2x_bimg = ce.img; break;
+                }
+            }
+        }
+        if (i2x_bimg == nullptr) {
+            cl_buffer_region breg = { (size_t)b_org, b_sz };
+            CL_CHECK((bsub = clCreateSubBuffer(i2x_e1->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &breg, &err), err));
+            i2x_slot = backend_ctx->moe_b_cache_next;
+            backend_ctx->moe_b_cache_next = (backend_ctx->moe_b_cache_next + 1) % 160;
+            auto & slot = backend_ctx->moe_b_cache[i2x_slot];
+            if (slot.sub) {
+                CL_CHECK(clReleaseMemObject(slot.img));
+                CL_CHECK(clReleaseMemObject(slot.sub));
+                slot.sub = nullptr; slot.img = nullptr; slot.src = nullptr;
+                slot.origin = 0; slot.size = 0;
+            }
+            slot.sub = bsub;
+            cl_image_format bfmt = { CL_RGBA, CL_FLOAT };
+            cl_image_desc bdesc; memset(&bdesc, 0, sizeof(bdesc));
+            bdesc.image_type  = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            bdesc.image_width = b_sz / 16;
+            bdesc.buffer      = bsub;
+            CL_CHECK((i2x_bimg = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &bfmt, &bdesc, NULL, &err), err));
+            slot.src = i2x_e1->data_device; slot.origin = (size_t)b_org; slot.size = b_sz; slot.img = i2x_bimg;
+        }
+        const cl_mem   i2x_src0_raw = i2x_s0->data_device;
+        const cl_ulong i2x_src0_off = (cl_ulong)(i2x_s0->offset + src0->view_offs);
+        const int      i2x_ids_off  = (int)((i2x_e2->offset + src2->view_offs) / sizeof(int));
+        const cl_ulong i2x_dst_base = (cl_ulong)(i2x_ed->offset + dst->view_offs);
+        const cl_ulong i2x_raw_nb   = (cl_ulong)i2x_E * i2x_M * i2x_K / 256 * 74;
+        cl_mem i2x_raw_sub;
+        cl_buffer_region i2x_rr = { (size_t)i2x_src0_off, (size_t)i2x_raw_nb };
+        CL_CHECK((i2x_raw_sub = clCreateSubBuffer(i2x_src0_raw, CL_MEM_READ_ONLY,
+                CL_BUFFER_CREATE_TYPE_REGION, &i2x_rr, &err), err));
+        // 1) perm（R6 计数排序，8 对齐洞填 0）
+        cl_mem i2x_perm_sub = nullptr, i2x_perm_g = nullptr;
+        i2x_perm_sub = tyl_moe_sort_build(backend_ctx, dst, i2x_e2->data_device,
+                i2x_ids_off, i2x_ids_row, i2x_used, i2x_E, (int)i2x_cols, &i2x_perm_g);
+        const int n_tile_max = (int)((i2x_cols + 31) / 32) + i2x_E;
+        const size_t pr_bytes = (size_t)n_tile_max * 32 * sizeof(cl_uint);
+        backend_ctx->prealloc_i3x_pr.allocate(backend_ctx->context, pr_bytes);
+        backend_ctx->prealloc_i3x_emap.allocate(backend_ctx->context, (size_t)n_tile_max * sizeof(cl_ushort));
+        backend_ctx->prealloc_i3x_tt.allocate(backend_ctx->context, sizeof(cl_int));
+        backend_ctx->prealloc_i3x_tb.allocate(backend_ctx->context, (size_t)(i2x_E + 1) * sizeof(cl_int));
+        backend_ctx->prealloc_i3x_sc.allocate(backend_ctx->context, (size_t)(i2x_E + 1) * sizeof(cl_int));
+        backend_ctx->prealloc_i3x_s1.allocate(backend_ctx->context, (size_t)i2x_K * n_tile_max * 32 * sizeof(float));
+        cl_buffer_region rg; cl_mem pr_b, em_b, tt_b, tb_b, sc_b, s1_b, sdst_b;
+        cl_mem s1_img = nullptr, dst_img = nullptr;
+        rg.origin = 0; rg.size = pr_bytes;
+        CL_CHECK((pr_b = clCreateSubBuffer(backend_ctx->prealloc_i3x_pr.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &rg, &err), err));
+        rg.size = (size_t)n_tile_max * sizeof(cl_ushort);
+        CL_CHECK((em_b = clCreateSubBuffer(backend_ctx->prealloc_i3x_emap.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &rg, &err), err));
+        rg.size = sizeof(cl_int);
+        CL_CHECK((tt_b = clCreateSubBuffer(backend_ctx->prealloc_i3x_tt.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &rg, &err), err));
+        rg.size = (size_t)(i2x_E + 1) * sizeof(cl_int);
+        CL_CHECK((tb_b = clCreateSubBuffer(backend_ctx->prealloc_i3x_tb.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &rg, &err), err));
+        CL_CHECK((sc_b = clCreateSubBuffer(backend_ctx->prealloc_i3x_sc.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &rg, &err), err));
+        rg.size = (size_t)i2x_K * n_tile_max * 32 * sizeof(float);
+        CL_CHECK((s1_b = clCreateSubBuffer(backend_ctx->prealloc_i3x_s1.buffer, 0, CL_BUFFER_CREATE_TYPE_REGION, &rg, &err), err));
+        const cl_uint ffill = 0xFFFFFFFFu; const cl_int izero = 0;
+        CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, pr_b, &ffill, sizeof(cl_uint), 0, pr_bytes, 0, NULL, NULL));
+        CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, sc_b, &izero, sizeof(cl_int), 0, (size_t)(i2x_E + 1) * sizeof(cl_int), 0, NULL, NULL));
+        // 2) tilebase
+        {
+            cl_kernel k = backend_ctx->kernel_moe_i3x_tilebase; cl_uint ka = 0;
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &i2x_e2->data_device));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_ids_off));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_ids_row));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_tok));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_used));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_E));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &tb_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &tt_b));
+            size_t g[1] = { 256 }, l[1] = { 256 };
+            backend_ctx->enqueue_ndrange_kernel(k, 1, g, l, dst);
+        }
+        // 3) scatter
+        {
+            cl_kernel k = backend_ctx->kernel_moe_i3x_scatter; cl_uint ka = 0;
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &i2x_e2->data_device));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_ids_off));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_ids_row));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &i2x_perm_g));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &tb_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_used));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &i2x_E));
+            const int cols_i = (int)i2x_cols;
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(int), &cols_i));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &pr_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &em_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem), &sc_b));
+            size_t g[1] = { ((size_t)i2x_cols + 63) / 64 * 64 }, l[1] = { 64 };
+            backend_ctx->enqueue_ndrange_kernel(k, 1, g, l, dst);
+        }
+        // 4) 激活聚簇 reorder_b
+        {
+            cl_kernel k = backend_ctx->kernel_moe_reorder_b; cl_uint ka = 0;
+            const unsigned short map_ratio = (unsigned short)i2x_used;
+            const cl_uint nts = 32; const cl_uint K_u = (cl_uint)i2x_K;
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),         &bsub));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),         &pr_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),         &s1_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),         &tt_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_uint),        &K_u));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(unsigned short), &map_ratio));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_uint),        &nts));
+            cl_image_format fmt = { CL_RGBA, CL_FLOAT };
+            cl_image_desc desc; memset(&desc, 0, sizeof(desc));
+            desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            desc.image_width = (size_t)i2x_K * n_tile_max * 32 / 4;
+            desc.buffer = s1_b;
+            CL_CHECK((s1_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY, &fmt, &desc, NULL, &err), err));
+            size_t g[3] = { ((size_t)(i2x_K / 4) + 255) / 256 * 256, (size_t)n_tile_max * 32, 1 };
+            size_t l[3] = { 256, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(k, 3, g, l, dst);
+        }
+        // 5) dst zero-fill（parent+绝对 offset 分块 = Adreno sub-fill -13 quirk）+ image
+        const size_t dst_bytes = (size_t)i2x_cols * i2x_M * sizeof(float);
+        {
+            cl_buffer_region dr = { (size_t)i2x_dst_base, dst_bytes };
+            CL_CHECK((sdst_b = clCreateSubBuffer(i2x_ed->data_device, 0, CL_BUFFER_CREATE_TYPE_REGION, &dr, &err), err));
+            for (size_t off = 0; off < dst_bytes; ) {
+                size_t chunk = dst_bytes - off; if (chunk > (1u<<22)) chunk = 1u<<22;
+                CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, i2x_ed->data_device,
+                        &izero, sizeof(float), (size_t)i2x_dst_base + off, chunk, 0, NULL, NULL));
+                off += chunk;
+            }
+            cl_image_format fmt = { CL_R, CL_FLOAT };
+            cl_image_desc desc; memset(&desc, 0, sizeof(desc));
+            desc.image_type = CL_MEM_OBJECT_IMAGE1D_BUFFER;
+            desc.image_width = (size_t)i2x_cols * i2x_M;
+            desc.buffer = sdst_b;
+            CL_CHECK((dst_img = clCreateImage(backend_ctx->context, CL_MEM_WRITE_ONLY, &fmt, &desc, NULL, &err), err));
+        }
+        // 6) gemm 主核（args 10：无 grid_img，表在核内 const）
+        {
+            cl_kernel k = backend_ctx->kernel_gemm_moe_iq2_xs_f32; cl_uint ka = 0;
+            const cl_uint K_u = (cl_uint)i2x_K, M_u = (cl_uint)i2x_M;
+            const cl_uint ragged = 1, skip = 8;
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i2x_raw_sub));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &s1_img));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &pr_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &em_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &dst_img));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &tt_b));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_uint), &K_u));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_uint), &M_u));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_uint), &ragged));
+            CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_uint), &skip));
+            size_t g[3] = { 64, (size_t)(i2x_M / 64), (size_t)n_tile_max };
+            size_t l[3] = { 64, 1, 1 };
+            backend_ctx->enqueue_ndrange_kernel(k, 3, g, l, dst);
+        }
+        CL_CHECK(clReleaseMemObject(dst_img));
+        CL_CHECK(clReleaseMemObject(s1_img));
+        CL_CHECK(clReleaseMemObject(sdst_b));
+        CL_CHECK(clReleaseMemObject(s1_b));
+        CL_CHECK(clReleaseMemObject(sc_b));
+        CL_CHECK(clReleaseMemObject(tb_b));
+        CL_CHECK(clReleaseMemObject(tt_b));
+        CL_CHECK(clReleaseMemObject(em_b));
+        CL_CHECK(clReleaseMemObject(pr_b));
+        CL_CHECK(clReleaseMemObject(i2x_raw_sub));
+        if (i2x_perm_sub) { CL_CHECK(clReleaseMemObject(i2x_perm_sub)); }
+        if (i2x_b_owned) {
+            CL_CHECK(clReleaseMemObject(i2x_bimg));
+            CL_CHECK(clReleaseMemObject(bsub));
+        }
+        return true;
+    }
+    // ================= [R10 end] =================
     if (!is_q4_0 && !is_q4_k && !is_q3_k && !is_iq4xs && !is_iq3xxs && !is_iq3s && !is_iq5k) {
         ggml_cl_mmid_gate_fail(1, "quant_type", src0, src1, src2, "batched covers q4_0/q4_K/q3_K/iq4_xs/iq3_xxs only");
         return false;
@@ -36726,6 +36956,13 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 backend_ctx->kernel_moe_reorder_b) {
             // [tongyi R9 v3 RAW-DIRECT] 权重 raw 直读（核内块行主序寻址），零额外
             // 内存。v2 平面版判死：平面=权重全量副本，整模 +6.4GB → K90 app OOM。
+            static bool i3_gemm_logged = false;
+            if (!i3_gemm_logged) {
+                i3_gemm_logged = true;
+                GGML_LOG_INFO("%s: [R9-GEMM] ACTIVE K=%d M=%d E=%d tok=%lld cols=%lld min_tok=%d\n",
+                    __func__, i3_K, i3_M, i3_E, (long long)i3_tok, (long long)i3_cols,
+                    i3_gemm_min_tok);
+            }
             const cl_ulong i3_raw_nb = (cl_ulong)i3_E * i3_M * i3_K / 256 * 98;
             {
             cl_mem i3_raw_sub;
