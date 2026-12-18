@@ -10,7 +10,23 @@
 
 ### Added
 
-- **OpenCL MoE prefill GEMM：iq2_xs token-tile 核（R10，2026-12-18）**：
+- **OpenCL MoE：iq2_xs gemv batched 双臂 + q6_K gemm（R10b/R11，2026-12-18）**：
+  R10b `kernel_mul_mat_id_iq2_xs_f32_batched`（与 gemm 核同文件共享内嵌表，decode/
+  小图 gather 臂，R6 sort-perm/identity-perm + 2D 显式 lws 族判例）+ 路由表 tok 门
+  放开 = iq2_xs 8 张 prefill+decode 双路 GPU 化真机全绿（10 形金标 NMSE≤0.000001，
+  `[R10-GEMV] ACTIVE` 实跑；half 累加尾差 ≤1e-6 判过判例：NMSE 线与量化噪声间
+  两量级，ixxs 绝对 0 是值域全落 half-exact 的运气，追 0 需弃 half dot = 倒挂）。
+  UNI `-nan` 悬案破案 = quantize_row_iq2_xs 对 UNI 靶专家（e3）偶发非有限 d 块
+  （CPU/GPU 双侧同步 nan = 逐块语义一致反证）→ probe finite 重采样。
+  R11 `gemm_moe_q6k_f32.cl`（down×1+up×1 = 2 张 ≈2.4% 权重，家族收尾件；210B/块
+  ql[128]+qh[64]+int8 scales+d@208 恒偶 vload_half——与 iq2_xs 74B 奇数 stride
+  字节组装成"同族两形态"判例；Q6_K=14 ggml.h 实锤免试错；q6_k SoA set/get_tensor
+  预加 3D 守卫 = 上轮 dev=0 案提前排雷；route-test pin 16 行 0 fail；判例：route-test
+  假绿危险 = g++ 失败跑旧 binary，rm -f 前置）。R12 `gemm_moe_iq3_s_f32.cl` 预置
+  （image 表法复用 backend 常驻 iq3_s_grid_image，prefill 提速项——iq3_s×3 自 R1
+  gemv batched 已在 GPU，账面"欠账"系 gemm 未覆盖之误记，已在台账澄清）。
+
+  - **OpenCL MoE prefill GEMM：iq2_xs token-tile 核（R10，2026-12-18）**：
   `kernels/gemm_moe_iq2_xs_f32.cl` raw 直读 74B 块（d/qs 全字节组装 = 奇数
   stride 对齐雷；qs u16 = 10bit 码查 iq2xs_grid 512×8 表 + 7bit 索引 ksigns
   符号掩码 + scales nibble 双 db），设备表内嵌 const（WebGPU wgsl 权威同源
