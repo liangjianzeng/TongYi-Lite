@@ -36822,16 +36822,19 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 backend_ctx->kernel_moe_i3x_tilebase &&
                 backend_ctx->kernel_moe_i3x_scatter &&
                 backend_ctx->kernel_moe_reorder_b;
-        if (!q6k_gemm_ok) {
-            // [tongyi R11 契约诊断] gemm-only（无 gemv 臂——Q6K gemv 未落地，表 tok 门
-            // 保证 decode 不到此）。准入到此 = 路由表/dispatch
-            // 错位（顶层 ABORT 家族前最后一站），拒因必须可观测（判例：静默错位难查）
-            GGML_LOG_WARN("%s: [R11-REFUSE] en=%d tok=%d<%d M%%64=%d gemm_k=%d tb=%d sc=%d rb=%d\n",
+        const bool q6k_gemv_ok = backend_ctx->kernel_mul_mat_id_q6_k_f32_batched != nullptr;  // [R11b]
+        if (!q6k_gemm_ok && !q6k_gemv_ok) {
+            // [tongyi R11/R11b 契约诊断] 两臂皆废 = 路由表/dispatch 错位或双核注册
+            // 失败（SOFT_ADRENO 吞 -46 静默 null 判例）。准入到此 = 顶层 ABORT 家族
+            // 前最后一站，拒因必须可观测（判例：静默错位难查）。**R11b 必修**：
+            // 缺 gemv_ok 分臂 = gemv 核注册失败时 null kernel 进 clSetKernelArg 炸进程。
+            GGML_LOG_WARN("%s: [R11-REFUSE] en=%d tok=%d<%d M%%64=%d gemm_k=%d tb=%d sc=%d rb=%d gemv_k=%d\n",
                 __func__, (int)q6k_en, q6k_tok, q6k_min_tok, (int)(q6k_M % 64),
                 (int)(backend_ctx->kernel_gemm_moe_q6k_f32 != nullptr),
                 (int)(backend_ctx->kernel_moe_i3x_tilebase != nullptr),
                 (int)(backend_ctx->kernel_moe_i3x_scatter != nullptr),
-                (int)(backend_ctx->kernel_moe_reorder_b != nullptr));
+                (int)(backend_ctx->kernel_moe_reorder_b != nullptr),
+                (int)q6k_gemv_ok);
             return false;
         }
         ggml_tensor_extra_cl * q6k_s0   = (ggml_tensor_extra_cl *)src0->extra;
