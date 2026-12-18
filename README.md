@@ -500,7 +500,8 @@ FFI 进程内推理，完全离线（飞行模式可验证）；与推理模型�
   **IQ3_S + Q5_K（2026-12-17 raw 直读收官，blk.27 清零＝MiniCPM5 专家全 GPU；Q5K 平反案
   HyperOS 级联非内核，K90 金标 9 形状×双审 NMSE=0 + buft-probe 747 行 0 CPU）**，
   **prefill fused GEMM 双路（2026-12-18 R11c：q6_K gemm+gemv 真机金标 0×6 转正默认开、
-  iq2_xs gemm 能力储备〔现模型无 iq2_xs 专家〕，急刹 `GGML_OPENCL_MOE_GEMM_Q6K=0`/`_IQ2XS=0`）**，
+  iq2_xs gemm 能力储备〔GGUF 权威普查：现模型无 iq2_xs/q6_K 专家，双路均为储备；
+  现役 iq3_xxs/iq4_xs/iq3_s/q5_K 专家已全 GPU〕，急刹 `GGML_OPENCL_MOE_GEMM_Q6K=0`/`_IQ2XS=0`）**，
   其余量化在路线图（`kernel_mul_mat_id_*_f32_batched` 实测在册：q4_0 / q4_K / q3_K / IQ4_XS / IQ3_XXS，q4_1 走通用派发器）；  
   IQ3_XXS 一役：MiniCPM5-15B-A2.5B（160 专家、84% 权重在此量化）此前路由表无行整跑 CPU 去量化，  
   入表后 Adreno 830 真机 App 实测纯解码 **1.7 → 7.7 t/s**（App 表显 8.3；NMSE=0 金标 + UNI 同征双验，GATE-FAIL 0）；  

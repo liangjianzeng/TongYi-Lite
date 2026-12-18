@@ -15,8 +15,10 @@
   转正为"默认开 + `=0` 急刹"（`GGML_OPENCL_MOE_GEMM_Q6K`/`_IQ2XS`，同 ixxs R9
   判例形 `!e || e[0]!='0'`）。probe 类型开关分流与 SO 真源同步。注意：现模型
   （iq3_xxs 版）实测无 iq2_xs 专家（GGUF 张量普查实锤，9.5% 旧说法已修正），
-  iq2_xs gemm/gemv = 含 iq2_xs 专家模型版本的能力储备；q6_K 双路为真实收益
-  （blk.27 等 2.4% 权重 fused 化）。debug APK buft-probe 真机定罪 = 全专家
+  iq2_xs gemm/gemv = 含 iq2_xs 专家模型版本的能力储备；q6_K 双路同属**能力储备**
+  （当晚 GGUF 权威普查修正：现模型 81 专家张量 = iq3_xxs 79% + iq4_xs 13% +
+  iq3_s + q5_K，**无 q6_K/iq2_xs 专家**，早期"q6_K×2=2.4% 真实收益"说法系自写
+  parser enum 错位产物，判例入册=GGUF 普查必用官方 gguf-py）。debug APK buft-probe 真机定罪 = 全专家
   0 CPU 行 + GATE-FAIL 0 + 11.2 t/s 带内。
 
 - **OpenCL 质量审计轮（R11d，2026-12-18）**：五项欠账审计四闭。①get_tensor 8 处
