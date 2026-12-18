@@ -148,7 +148,19 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
     std::vector<float> w((size_t)K * N * E);
     for (auto & v : w) v = frand();
     std::vector<uint8_t> qdata((size_t)N * E * K * ggml_type_size(qt) / ggml_blck_size(qt));
-    ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, (int64_t)N * E, K, NULL);
+    {   // [tongyi R10] iq2_xs 族 ggml_quantize_chunk 断言 imatrix!=NULL（llama.cpp
+        // 新规）——全 1 阵满足断言即可：probe 金标自洽性不依赖量化质量（GPU/CPU
+        // 对同一批量化字节做 dequant 一致性比对）。
+        static std::vector<float> ones_for_imat;
+        if ((qt == GGML_TYPE_IQ2_XS || qt == GGML_TYPE_IQ2_S || qt == GGML_TYPE_IQ1_S ||
+             qt == GGML_TYPE_IQ1_M) && ones_for_imat.size() < (size_t)K) {
+            ones_for_imat.assign((size_t)K, 1.0f);
+        }
+        const float * imat = (qt == GGML_TYPE_IQ2_XS || qt == GGML_TYPE_IQ2_S ||
+                              qt == GGML_TYPE_IQ1_S || qt == GGML_TYPE_IQ1_M)
+                                 ? ones_for_imat.data() : nullptr;
+        ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, (int64_t)N * E, K, imat);
+    }
     std::vector<float> x(K);
     for (auto & v : x) v = frand();
     const bool uni = getenv("MOE_PROBE_UNI") != nullptr;
@@ -179,7 +191,12 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     for (auto & v : x) v = frand();
     std::vector<uint8_t> qdata((size_t)N * E * K * ggml_type_size(qt) / blk);
     fprintf(stderr, "[m1p] before quantize type=%d\n", (int)qt); fflush(stderr);
-    ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, N * E, K, NULL);
+    {   // [tongyi R10] 同 imatrix 兜底（iq2_xs 族断言）
+        static std::vector<float> ones2;
+        if (qt == GGML_TYPE_IQ2_XS && ones2.size() < (size_t)K) ones2.assign((size_t)K, 1.0f);
+        ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, N * E, K,
+                            qt == GGML_TYPE_IQ2_XS ? ones2.data() : NULL);
+    }
     fprintf(stderr, "[m1p] quantize done\n"); fflush(stderr);
     // MOE_PROBE_SAME=1: replicate expert-0 bytes to all E experts — any per-expert
     // base-offset error then disappears (every es reads identical data).
@@ -404,7 +421,12 @@ static void run_dense(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     std::vector<float> x(K);
     for (auto & v : x) v = frand();
     std::vector<uint8_t> qdata((size_t)N * K * ggml_type_size(qt) / blk);
-    ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, N, K, NULL);
+    {   // [tongyi R10] 同 imatrix 兜底
+        static std::vector<float> ones3;
+        if (qt == GGML_TYPE_IQ2_XS && ones3.size() < (size_t)K) ones3.assign((size_t)K, 1.0f);
+        ggml_quantize_chunk(qt, w.data(), qdata.data(), 0, N, K,
+                            qt == GGML_TYPE_IQ2_XS ? ones3.data() : NULL);
+    }
     std::vector<float> wdq((size_t)K * N);
     if (qt == GGML_TYPE_Q4_0) {
         dequantize_row_q4_0((const block_q4_0 *)qdata.data(), wdq.data(), (int64_t)K * N);
