@@ -368,3 +368,105 @@ kernel void kernel_gemm_moe_iq2_xs_f32(
     write_imagef(dst, out_idx[0] + m_offset, (float4)((REGC_LO.s0), 0.0f, 0.0f, 0.0f));
     #undef WR
 }
+
+
+// =====================================================================================
+// [tongyi R10b 2026-12-18] iq2_xs batched MoE gather（decode/prefill 小图臂）——
+// 与上方 gemm 核同文件共享内嵌设备表（IQ2X_GRID2/IQ2X_KSIGNS，同 program 双 kernel
+// 注册，省 13KB 重复表）。骨架 = gemv_moe_iq3_xxs_batched.cl（S1③ raw 直读哲学：
+// [E][M][K/256×74B] 直读原始 GGUF 块，无平面无 repack；3D 专家 generic extra
+// data_device，set_tensor 3D 守卫已铺）。74B 奇数 stride：d/qs 字节组装（对齐 UB 雷）。
+// 语义与 ggml-quants.c:2703 dequantize_row_iq2_xs 位同：
+//   block 74B = d(half 2B) + qs[32]u16（每 u16 = 10bit 码查 iq2xs_grid 512 表出 8
+//   值幅度，>>9 = 7bit ksigns 索引）+ scales[8]（每字节两 nib：低=db0 前 16 值，
+//   高=db1 后 16 值，db = d*(0.5+nib)*0.25）。
+//   值 = (db*grid)*(±1) 再 *y 折叠（与 CPU 参考舍入序一致，ixxs 核同法）。
+// =====================================================================================
+
+#define IQ2XS_ROW_BYTES 74   // sizeof(block_iq2_xs) = 2 + 2*QK_K/8 + QK_K/32 = 2.3125 bpw
+
+__kernel void kernel_mul_mat_id_iq2_xs_f32_batched(
+        __global const uchar * src0,           // raw [E][M][K/256 * 74B] 专家权重
+        ulong          src0_off,               // 张量起点在 src0 内的字节偏移
+        __read_only image1d_buffer_t src1,     // B: (ne11*n_tok) 列 × K floats（f4 像素）
+        __global const int * ids,              // MUL_MAT_ID ids (I32)
+        int ids_elem_off,
+        __global float * dst,
+        ulong offsetd,
+        int ne00,                              // K
+        int ne01,                              // M
+        int n_used,
+        int n_tok,
+        int ne11,
+        int n_expert,
+        int ids_row,
+        ulong dst_nb1,
+        ulong dst_nb2,
+        global const int * restrict perm)      // [R6] never NULL: identity(decode)/expert-sorted(prefill)
+{
+    uint colp = get_global_id(0);              // permuted slot in n_used * n_tok
+    uint col  = (uint)perm[colp];              // dispatcher contract: perm never NULL
+    uint m   = get_global_id(1);               // ne01
+    if (col >= (uint)(n_used * n_tok) || m >= (uint)ne01) {
+        return;
+    }
+
+    uint t = col / (uint)n_used;
+    uint j = col - t * (uint)n_used;
+
+    int e = ids[ids_elem_off + (int)t * ids_row + (int)j];
+    bool valid = (e >= 0) && (e < n_expert);
+
+    __global float * dstc = (__global float *)((__global char *)dst + offsetd
+                            + (ulong)j * dst_nb1 + (ulong)t * dst_nb2);
+
+    if (!valid) {
+        dstc[m] = 0.0f;                        // ids 无效 → 零填（族契约）
+        return;
+    }
+
+    __global const uchar * row = src0 + src0_off
+            + ((ulong)e * ne01 + m) * IQ2XS_ROW_BYTES * (ne00 / 256);
+
+    uint ybase = ((j % (uint)ne11) + t * (uint)ne11) * (uint)(ne00 / 4);
+
+    float sum = 0.0f;
+
+    for (int sb = 0; sb < ne00 / 256; ++sb) {
+        __global const uchar * blk = row + (ulong)sb * IQ2XS_ROW_BYTES;
+        // 74B 奇数 stride：d/qs/scales 全字节组装（禁 vload_half/ushort 对齐 UB）
+        const float d = convert_float(as_half((ushort)(
+            (uint)blk[0] | ((uint)blk[1] << 8))));
+        __global const uchar * qb = blk + 2;                                  // qs[32]u16
+        const uchar sc8 = blk[66 + sb];
+        const float db0 = d * (0.5f + (float)(sc8 & 0xF)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(sc8 >>  4)) * 0.25f;
+        for (int ib = 0; ib < 8; ++ib) {
+            // CPU 参考真身（dequantize_row_iq2_xs）：ib32=0..7 每 32 值对应 scales[ib32]
+            // 一字节，低 nib → 前 16 值（l=0,1），高 nib → 后 16 值（l=2,3）。
+            const __global uchar * q4 = qb + 8 * ib;
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint code = (uint)q4[2 * l] | ((uint)q4[2 * l + 1] << 8);
+                const float dbl = (l < 2) ? db0 : db1;
+                const uint c10 = code & 511u;
+                const uint sg  = IQ2X_KSIGNS[code >> 9];
+                const uint g0  = IQ2X_GRID2[c10 * 2];
+                const uint g1  = IQ2X_GRID2[c10 * 2 + 1];
+                const int ypix = (int)(ybase + (uint)(sb * 8 + ib) * 8 + 2 * l);
+                const float4 yA = read_imagef(src1, ypix);
+                const float4 yB = read_imagef(src1, ypix + 1);
+                sum += (dbl * (float)( g0         & 0xFFu)) * (sg & 0x01u ? -1.f : 1.f) * yA.s0;
+                sum += (dbl * (float)((g0 >>   8) & 0xFFu)) * (sg & 0x02u ? -1.f : 1.f) * yA.s1;
+                sum += (dbl * (float)((g0 >>  16) & 0xFFu)) * (sg & 0x04u ? -1.f : 1.f) * yA.s2;
+                sum += (dbl * (float)((g0 >>  24) & 0xFFu)) * (sg & 0x08u ? -1.f : 1.f) * yA.s3;
+                sum += (dbl * (float)( g1         & 0xFFu)) * (sg & 0x10u ? -1.f : 1.f) * yB.s0;
+                sum += (dbl * (float)((g1 >>   8) & 0xFFu)) * (sg & 0x20u ? -1.f : 1.f) * yB.s1;
+                sum += (dbl * (float)((g1 >>  16) & 0xFFu)) * (sg & 0x40u ? -1.f : 1.f) * yB.s2;
+                sum += (dbl * (float)((g1 >>  24) & 0xFFu)) * (sg & 0x80u ? -1.f : 1.f) * yB.s3;
+            }
+        }
+    }
+
+    dstc[m] = sum;
+}

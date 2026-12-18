@@ -554,6 +554,10 @@ int main() {
     // MOE_PROBE_I2X_ONLY=1 单组快跑（quant 重，全家桶超时判例）；tok1 形 = generic
     // 路（MIN_TOK 下）与 gemm 路同轮对照。
     if (!getenv("MOE_PROBE_SKIP_I2X")) {
+        // [tongyi R10 判例] 组入口重置 LCG：前组（Q5K 全家桶）在 UNI/real 模式下形状
+        // 数不同 → LCG 位置错位 → 同组数据两轮不一致（UNI K256 -nan 悬案的根因假设，
+        // 判例：LCG 位置敏感 = 金标可复现性要求组间数据独立）。
+        rng_state = 4242;
         // [tongyi R10] GEMM_ONLY：只跑 tok≥64 形（gemm 分支）——tok1/tok4 在
         // gemv batched 落地前 = supports_op 未准入 = ocl 层 not implemented
         // assert（48413 判例：路由表 iq2_xs 缺行，app 端 scheduler 落 CPU 不崩，
