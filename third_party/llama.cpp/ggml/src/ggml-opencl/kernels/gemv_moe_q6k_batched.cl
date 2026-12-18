@@ -65,34 +65,35 @@ __kernel void kernel_mul_mat_id_q6_k_f32_batched(
 
     float sum = 0.0f;
 
+    // [E031.47 崩科绕行判例 2026-12-18] 本编译器对「同一 l-迭代内 ×4 独立
+    // shift-mask-or 值装配」pattern 崩 Custom lowering（instruction 90，无诊断；
+    // clbuild_probe 二分 12 发定位：单发过/常量移位过/select 形崩/同式复用=被 DCE 后过）。
+    // q5_k 母核的 ×4 select 形在此核仍崩 = pattern 触发面比母核宽。对策 = scalar-l
+    // 结构（每迭代 1 像素 + 1 q 装配 + 1 乘积 = 已验证安全形），代价 4× 同像素
+    // read_imagef（纹理缓存吸收；decode 带宽 bound，正确性优先）。
     for (int sb = 0; sb < ne00 / 256; ++sb) {
         __global const uchar * blk = row + (ulong)sb * Q6K_ROW_BYTES;
-        const float d = (float)vload_half(104, (__global const half *)blk);  // d@208=2*104 恒偶
-        for (int n = 0; n < 2; ++n) {             // 2×128 值半块
-            for (int series = 0; series < 4; ++series) {   // q1..q4 系（32 值/系）
-                const int   sh4   = (series & 1) ? 4 : 0;
+        const float d = convert_float(as_half((ushort)((uint)blk[208] | ((uint)blk[209] << 8))));
+        for (int n = 0; n < 2; ++n) {
+            for (int series = 0; series < 4; ++series) {
+                const int   sh4   = (series >> 1) ? 4 : 0;   // q3/q4 高 4bit（(series&1) 初版方向反 = 定罪修复）
                 const int   shh   = 2 * series;
-                const float dsc   = d * (float)((int8_t)blk[192 + n * 8 + series * 2 + 0]);  // l<16
-                const float dsc1  = d * (float)((int8_t)blk[192 + n * 8 + series * 2 + 1]);  // l>=16
+                const uint s0r = (uint)blk[192 + n * 8 + series * 2 + 0];
+                const uint s1r = (uint)blk[192 + n * 8 + series * 2 + 1];
+                const float dsc   = d * (float)((int)(s0r ^ 0x80u) - 128);
+                const float dsc1  = d * (float)((int)(s1r ^ 0x80u) - 128);
                 __global const uchar * ql = blk + n * 64 + (series & 1) * 32;
                 __global const uchar * qh = blk + 128 + n * 32;
-                for (int l = 0; l < 32; l += 4) {
-                    const float dsl = (l < 16) ? dsc : dsc1;
+                for (int l = 0; l < 32; ++l) {
                     const int ypix = (int)(ybase + (uint)(sb * 256 + n * 128 + series * 32 + l) / 4u);
                     const float4 y4 = read_imagef(src1, ypix);
-                    // vload4 offset = 字节号>>2（判例：错写 vload4(l) 越窗 = GPU 挂死根因）
-                    const uchar4 qq = vload4((int)(l >> 2), (const __global uchar *)ql);
-                    const uchar4 hh = vload4((int)(l >> 2), (const __global uchar *)qh);
-                    const uint b0 = (uint)qq.s0, b1 = (uint)qq.s1, b2 = (uint)qq.s2, b3 = (uint)qq.s3;
-                    const uint h0 = (uint)hh.s0, h1 = (uint)hh.s1, h2 = (uint)hh.s2, h3 = (uint)hh.s3;
-                    const uint q0 = ((b0 >> sh4) & 0xFu) | (((h0 >> shh) & 3u) << 4);
-                    const uint q1 = ((b1 >> sh4) & 0xFu) | (((h1 >> shh) & 3u) << 4);
-                    const uint q2 = ((b2 >> sh4) & 0xFu) | (((h2 >> shh) & 3u) << 4);
-                    const uint q3 = ((b3 >> sh4) & 0xFu) | (((h3 >> shh) & 3u) << 4);
-                    sum += dsl * (float)((int)q0 - 32) * y4.s0;
-                    sum += dsl * (float)((int)q1 - 32) * y4.s1;
-                    sum += dsl * (float)((int)q2 - 32) * y4.s2;
-                    sum += dsl * (float)((int)q3 - 32) * y4.s3;
+                    const uint rem = (uint)l & 3u;
+                    const float yv = (rem == 0u) ? y4.s0 : ((rem == 1u) ? y4.s1 : ((rem == 2u) ? y4.s2 : y4.s3));
+                    const uint b = (uint)ql[l];
+                    const uint h = (uint)qh[l];
+                    const uint q = ((b >> sh4) & 0xFu) | (((h >> shh) & 3u) << 4);
+                    const float dsl = (l < 16) ? dsc : dsc1;
+                    sum += dsl * ((float)q - 32.0f) * yv;
                 }
             }
         }

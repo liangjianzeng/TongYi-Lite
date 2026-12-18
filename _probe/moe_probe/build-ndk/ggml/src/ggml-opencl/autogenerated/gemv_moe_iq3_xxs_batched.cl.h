@@ -98,11 +98,15 @@ R"(        int ids_row,
 )"
 R"(        ulong dst_nb1,
 )"
-R"(        ulong dst_nb2)
+R"(        ulong dst_nb2,
+)"
+R"(        global const int * restrict perm)   // [R6] never NULL: identity(decode)/expert-sorted(prefill)
 )"
 R"({
 )"
-R"(    uint col = get_global_id(0);               // n_used * n_tok
+R"(    uint colp = get_global_id(0);              // permuted slot in n_used * n_tok
+)"
+R"(    uint col  = (uint)perm[colp];              // dispatcher contract: perm never NULL
 )"
 R"(    uint m   = get_global_id(1);               // ne01
 )"

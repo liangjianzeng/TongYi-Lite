@@ -56,6 +56,35 @@ typedef float __attribute__((ext_vector_type(32))) float32;
     acc8.s1 = dot(a_reg.s0123, b_lm[lm_offset + 1]); \
     acc8.s2 = dot(a_reg.s0123, b_lm[lm_offset + 2]); \
     acc8.s3 = dot(a_reg.s0123, b_lm[lm_offset + 3]); \
+    acc8.s4 = dot(a_reg.s0123, b_lm[lm_offset + 4]); \
+    acc8.s5 = dot(a_reg.s0123, b_lm[lm_offset + 5]); \
+    acc8.s6 = dot(a_reg.s0123, b_lm[lm_offset + 6]); \
+    acc8.s7 = dot(a_reg.s0123, b_lm[lm_offset + 7]); \
+    acc8.s0 += dot(a_reg.s4567, b_lm[lm_offset + 32]); \
+    acc8.s1 += dot(a_reg.s4567, b_lm[lm_offset + 33]); \
+    acc8.s2 += dot(a_reg.s4567, b_lm[lm_offset + 34]); \
+    acc8.s3 += dot(a_reg.s4567, b_lm[lm_offset + 35]); \
+    acc8.s4 += dot(a_reg.s4567, b_lm[lm_offset + 36]); \
+    acc8.s5 += dot(a_reg.s4567, b_lm[lm_offset + 37]); \
+    acc8.s6 += dot(a_reg.s4567, b_lm[lm_offset + 38]); \
+    acc8.s7 += dot(a_reg.s4567, b_lm[lm_offset + 39]); \
+    acc8.s0 += dot(a_reg.s89ab, b_lm[lm_offset + 64]); \
+    acc8.s1 += dot(a_reg.s89ab, b_lm[lm_offset + 65]); \
+    acc8.s2 += dot(a_reg.s89ab, b_lm[lm_offset + 66]); \
+    acc8.s3 += dot(a_reg.s89ab, b_lm[lm_offset + 67]); \
+    acc8.s4 += dot(a_reg.s89ab, b_lm[lm_offset + 68]); \
+    acc8.s5 += dot(a_reg.s89ab, b_lm[lm_offset + 69]); \
+    acc8.s6 += dot(a_reg.s89ab, b_lm[lm_offset + 70]); \
+    acc8.s7 += dot(a_reg.s89ab, b_lm[lm_offset + 71]); \
+    acc8.s0 += dot(a_reg.scdef, b_lm[lm_offset + 96]); \
+    acc8.s1 += dot(a_reg.scdef, b_lm[lm_offset + 97]); \
+    acc8.s2 += dot(a_reg.scdef, b_lm[lm_offset + 98]); \
+    acc8.s3 += dot(a_reg.scdef, b_lm[lm_offset + 99]); \
+    acc8.s4 += dot(a_reg.scdef, b_lm[lm_offset + 100]); \
+    acc8.s5 += dot(a_reg.scdef, b_lm[lm_offset + 101]); \
+    acc8.s6 += dot(a_reg.scdef, b_lm[lm_offset + 102]); \
+    acc8.s7 += dot(a_reg.scdef, b_lm[lm_offset + 103]); \
+    c_reg += convert_float8(acc8);
 // [tongyi R10 2026-12-18] iq2_xs device tables, verbatim from
 // ggml-webgpu/wgsl-shaders/common_decls.tmpl (authoritative dump of GGML_TABLE
 // gemm_moe_q6k_f32.cl — [tongyi R11 2026-12-18] q6_K MoE prefill gemm（token-tile，
@@ -78,18 +107,23 @@ inline half16 q6k_deq16(const __global const uchar * blk, const uint k16, const 
     const uint n      = k16 >> 3;                 // 128 值半块（n 循环 0/1）
     const uint series = (k16 >> 1) & 3u;           // 32 值系（q1..q4）
     const uint is     = k16 & 1u;                  // 16 值 scale 块
-    const int8_t sc   = (int8_t)blk[192 + n * 8 + series * 2 + is];
+    const char sc   = (char)blk[192 + n * 8 + series * 2 + is];
     const __global const uchar * ql = blk + n * 64 + (series & 1u) * 32 + is * 16;
     const __global const uchar * qh = blk + 128 + n * 32 + is * 16;
-    const uint sh4    = (series & 1u) ? 4u : 0u;   // q3/q4 取高 4bit
+    const uint sh4    = (series >> 1u) ? 4u : 0u;  // q3/q4 取高 4bit（CPU :2004 q3=ql[l]>>4 同——初版 (series&1) 方向反 = gemm1.0/gemv0.06 案定罪）
     const uint shh    = series * 2u;               // qh 双比特位置
     const float dsc   = d * (float)sc;
-    half16 r;
-    #define Q6K_V(i) { const uint q6 = ((ql[i] >> sh4) & 0xFu) | (((qh[i] >> shh) & 3u) << 4); \
-        r.s##i = (half)(dsc * (float)((int)q6 - 32)); }
-    Q6K_V(0) Q6K_V(1) Q6K_V(2) Q6K_V(3) Q6K_V(4) Q6K_V(5) Q6K_V(6) Q6K_V(7)
-    Q6K_V(8) Q6K_V(9) Q6K_V(10) Q6K_V(11) Q6K_V(12) Q6K_V(13) Q6K_V(14) Q6K_V(15)
-    #undef Q6K_V
+    // OpenCL 编号组件单字符规则：r.s10 = s1+s0 拼接（duplicate components 被
+    // E031.47 拒 = half16 直写双位号不可行，拆 lo/hi half8 各 0..7，族法同 iq2_xs 核）
+    half8 rl, rh;
+    #define Q6K_V8(v,i,idx) { const uint q6 = ((ql[idx] >> sh4) & 0xFu) | (((qh[idx] >> shh) & 3u) << 4); \
+        v.s##i = (half)(dsc * (float)((int)q6 - 32)); }
+    Q6K_V8(rl,0,0) Q6K_V8(rl,1,1) Q6K_V8(rl,2,2) Q6K_V8(rl,3,3)
+    Q6K_V8(rl,4,4) Q6K_V8(rl,5,5) Q6K_V8(rl,6,6) Q6K_V8(rl,7,7)
+    Q6K_V8(rh,0,8) Q6K_V8(rh,1,9) Q6K_V8(rh,2,10) Q6K_V8(rh,3,11)
+    Q6K_V8(rh,4,12) Q6K_V8(rh,5,13) Q6K_V8(rh,6,14) Q6K_V8(rh,7,15)
+    #undef Q6K_V8
+    half16 r; r.lo = rl; r.hi = rh;
     return r;
 }
 
@@ -148,7 +182,7 @@ kernel void kernel_gemm_moe_q6k_f32(
     for (uint sub = 0; sub < ne00 / 32; ++sub) {
         const uint sb = sub >> 3;
         const __global const uchar * blk = wrow + (ulong)sb * 210;
-        const float d = convert_float(vload_half(0, (__global const half *)(blk + 208)));  // 210i+208 恒偶
+        const float d = convert_float(as_half((ushort)((uint)blk[208] | ((uint)blk[209] << 8))));  // gemv 真机验证形（vload_half 版 got 全 0 = got-all-zero 案换形二分）
         // ---- 前 16 值（码 c0,c1 × 8 值，scale 低 nibble）----
         {
             const uint step = sub * 32;
@@ -161,7 +195,7 @@ kernel void kernel_gemm_moe_q6k_f32(
         }
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);
         {
-            half16 ra = q6k_deq16(blk, sub * 2u, d);
+            half16 ra = q6k_deq16(blk, (sub & 7u) * 2u, d);
             half8 acc8;
             dotx8_reduce4(ra, shared_b, REGC_Q00, 0);
             if (!skip_g1) { dotx8_reduce4(ra, shared_b, REGC_Q01, 8); }
@@ -181,7 +215,7 @@ kernel void kernel_gemm_moe_q6k_f32(
         }
         sub_group_barrier(CLK_LOCAL_MEM_FENCE);
         {
-            half16 rb = q6k_deq16(blk, sub * 2u + 1u, d);
+            half16 rb = q6k_deq16(blk, (sub & 7u) * 2u + 1u, d);
             half8 acc8;
             dotx8_reduce4(rb, shared_b, REGC_Q00, 0);
             if (!skip_g1) { dotx8_reduce4(rb, shared_b, REGC_Q01, 8); }

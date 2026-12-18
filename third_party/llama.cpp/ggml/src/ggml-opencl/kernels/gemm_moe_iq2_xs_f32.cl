@@ -56,6 +56,35 @@ typedef float __attribute__((ext_vector_type(32))) float32;
     acc8.s1 = dot(a_reg.s0123, b_lm[lm_offset + 1]); \
     acc8.s2 = dot(a_reg.s0123, b_lm[lm_offset + 2]); \
     acc8.s3 = dot(a_reg.s0123, b_lm[lm_offset + 3]); \
+    acc8.s4 = dot(a_reg.s0123, b_lm[lm_offset + 4]); \
+    acc8.s5 = dot(a_reg.s0123, b_lm[lm_offset + 5]); \
+    acc8.s6 = dot(a_reg.s0123, b_lm[lm_offset + 6]); \
+    acc8.s7 = dot(a_reg.s0123, b_lm[lm_offset + 7]); \
+    acc8.s0 += dot(a_reg.s4567, b_lm[lm_offset + 32]); \
+    acc8.s1 += dot(a_reg.s4567, b_lm[lm_offset + 33]); \
+    acc8.s2 += dot(a_reg.s4567, b_lm[lm_offset + 34]); \
+    acc8.s3 += dot(a_reg.s4567, b_lm[lm_offset + 35]); \
+    acc8.s4 += dot(a_reg.s4567, b_lm[lm_offset + 36]); \
+    acc8.s5 += dot(a_reg.s4567, b_lm[lm_offset + 37]); \
+    acc8.s6 += dot(a_reg.s4567, b_lm[lm_offset + 38]); \
+    acc8.s7 += dot(a_reg.s4567, b_lm[lm_offset + 39]); \
+    acc8.s0 += dot(a_reg.s89ab, b_lm[lm_offset + 64]); \
+    acc8.s1 += dot(a_reg.s89ab, b_lm[lm_offset + 65]); \
+    acc8.s2 += dot(a_reg.s89ab, b_lm[lm_offset + 66]); \
+    acc8.s3 += dot(a_reg.s89ab, b_lm[lm_offset + 67]); \
+    acc8.s4 += dot(a_reg.s89ab, b_lm[lm_offset + 68]); \
+    acc8.s5 += dot(a_reg.s89ab, b_lm[lm_offset + 69]); \
+    acc8.s6 += dot(a_reg.s89ab, b_lm[lm_offset + 70]); \
+    acc8.s7 += dot(a_reg.s89ab, b_lm[lm_offset + 71]); \
+    acc8.s0 += dot(a_reg.scdef, b_lm[lm_offset + 96]); \
+    acc8.s1 += dot(a_reg.scdef, b_lm[lm_offset + 97]); \
+    acc8.s2 += dot(a_reg.scdef, b_lm[lm_offset + 98]); \
+    acc8.s3 += dot(a_reg.scdef, b_lm[lm_offset + 99]); \
+    acc8.s4 += dot(a_reg.scdef, b_lm[lm_offset + 100]); \
+    acc8.s5 += dot(a_reg.scdef, b_lm[lm_offset + 101]); \
+    acc8.s6 += dot(a_reg.scdef, b_lm[lm_offset + 102]); \
+    acc8.s7 += dot(a_reg.scdef, b_lm[lm_offset + 103]); \
+    c_reg += convert_float8(acc8);
 // [tongyi R10 2026-12-18] iq2_xs device tables, verbatim from
 // ggml-webgpu/wgsl-shaders/common_decls.tmpl (authoritative dump of GGML_TABLE
 // iq2xs_grid[512][8] int8 + ksigns_iq2xs[128] uint8). grid2[c*2+{0,1}] = 8 magnitudes.
