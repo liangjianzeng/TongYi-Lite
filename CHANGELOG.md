@@ -98,7 +98,12 @@
    覆盖 device kit 真件致 "platform IDs not available"（主机 kit 副本恢复）；
    ③probe 分流钩子插入后 `grep -c` 验落点（apply_patch 短锚撞 run_bench/run_shape
    同名串 = 分流全进 run_bench，I2X 组漏网 quantize 内存压死，shell RC=0 假绿）。
-   route-test 42620/0、topk 2660009/0 回归绿；转正待测量窗数据（同 R11 纪律）。
+   route-test 42620/0、topk 2660009/0 回归绿；**app 上机三判据过**（debug APK
+   真 prompt）：`[R12-GEMM] ACTIVE K=512 M=2048 E=160 tok=69 cols=1104`（down 形状
+   app 首跑）+ GATE-FAIL 0 + ack `ok=true error=none`。判例追加：日常机装包前必核
+   现装 variant——误装 release 覆盖 debug = measure/buft-probe 全 debug-only 静默
+   失效（同版 install -r 恢复）；measure_cmd 真路径 `/storage/emulated/0/TongYiLite/`
+   （2s 轮询消费，am start extras 对常驻进程无效）。转正待测量窗数据（同 R11 纪律）。
 
   - **OpenCL MoE prefill GEMM：iq2_xs token-tile 核（R10，2026-12-18）**：
   `kernels/gemm_moe_iq2_xs_f32.cl` raw 直读 74B 块（d/qs 全字节组装 = 奇数
