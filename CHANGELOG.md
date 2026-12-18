@@ -10,7 +10,27 @@
 
 ### Added
 
-- **OpenCL MoE prefill GEMM：iq3_xxs token-tile 核（R9，2026-12-18）**：新核
+- **OpenCL MoE prefill GEMM：iq2_xs token-tile 核（R10，2026-12-18）**：
+  `kernels/gemm_moe_iq2_xs_f32.cl` raw 直读 74B 块（d/qs 全字节组装 = 奇数
+  stride 对齐雷；qs u16 = 10bit 码查 iq2xs_grid 512×8 表 + 7bit 索引 ksigns
+  符号掩码 + scales nibble 双 db），设备表内嵌 const（WebGPU wgsl 权威同源
+  dump），dotx8/TILE/emap/ragged/WR 骨架与 R9 核逐行同构（half16 半块）。
+  **战役最大发现**：路由表从无 iq2_xs/q6_k 行 → MiniCPM5 的 8+2 张专家权重
+  一直在 **CPU** 上跑；OpenCL buft-probe 看不见非本后端节点，"0 CPU 行"判据
+  存在盲区（判例入册）。三层门全接（路由表准入行 `mmid_iq2_xs_gemm` + 顶层
+  q3_K 家族契约入口 + batched gemm-only 分流），默认关 =
+  `GGML_OPENCL_MOE_GEMM_IQ2XS=1` 显式开（新核纪律），decode 臂暂留 CPU
+  （gemv batched 在途）。破四连环雷入册：注册误挂 q6_k program 段
+  （SOFT_ADRENO 吞 -46 = kernel 静默 null）→ 独立 program 段；env 注册/派发
+  双 static 各自缓存错位 → `tongyi::iq2xs_gemm_on()` 唯一真源；set_tensor
+  五处缺 3D 守卫（dense SoA planes 劫走 3D 专家 extra，`dev=0` 案，ixxs
+  判例镜像）；probe 侧 `ggml_quantize_chunk(iq2_xs)` 断言 imatrix（全 1 阵
+  满足，金标自洽不依赖量化质量）。真机金标：`[R10-GEMM] ACTIVE K=512
+  M=2048 E=160 tok=64` + GPU NMSE=0.000000×2 形 + 0.000001×1 形（down；
+  iq2xs_grid 值域 8/25/43 较 ixxs 大 3 倍的 half 取整尾差，数值无害级，
+  WORSTIDX 追 0 在途）。route-test pin 15 行 0 fail。
+
+  - **OpenCL MoE prefill GEMM：iq3_xxs token-tile 核（R9，2026-12-18）**：新核
   `kernel_gemm_moe_iq3_xxs_f32`（`kernels/gemm_moe_iq3_xxs_f32.cl`）移植
   `gemm_moe_q4_k_f32_ns` 家族骨架（TILE M64×N32tok×K16 + `__local half4 shared_b` +
   dotx8_reduce4 + float32 reg_c 四象限 + ragged skip + out_idx scatter），权重 **raw
