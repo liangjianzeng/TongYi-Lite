@@ -10,6 +10,26 @@
 
 ### Added
 
+- **OpenCL MoE：q6_K 双路真机打通 + 双假绿破案（R11c，2026-12-18）**：
+  q6_K gemm（`gemm_moe_q6k_f32.cl`）+ gemv（`gemv_moe_q6k_batched.cl`，scalar-l
+  安全形绕 E031.47 `Custom lowering 90` 崩科）六形真机金标 **GPU NMSE=0.000000×6**；
+  i2x gemm 三形首次真跑 `0/0/1e-6`。**双假绿判例（金标纪律级）**：① R10 时代
+  autogen `gemm_moe_iq2_xs_f32.cl.h` 为 8 行 stub（生成器对 210KB 内嵌表大文件静默
+  失败）= i2x gemm kernel 从未注册 = "金标 0" 实为 generic mul_mat_id 慢路背锅
+  （buft-probe 盲区判例的 probe 侧同构）——新纪律：**quant gemm 金标必须带核存在性
+  反证**（`[R?-GEMM] ACTIVE` 日志 + cl.h 行数闸）；② `dotx8_reduce4` 宏在 i2x/q6k 核
+  拷贝时被截为 4/32 行（缺 s4-s7 三象限 + `c_reg += convert_float8(acc8)` 收尾）=
+  gemm 核出生即输出 0，靠 ①的 stub 掩盖未暴露——新纪律：**新核与参考核做整文件
+  difflib 对质（非仅 kernel 体），宏/表/辅助函数全覆盖**。**E031.47 崩科判例集**：
+  `int8_t` 不存在（用 `char`）；half16 双位组件 `r.s10` 被解析为 s1+s0 重复（拆
+  lo/hi half8）；同 l-迭代 ≥2 个独立 shift-mask-or 值装配 ×4 展开触发无诊断
+  `Custom lowering code ... instruction 90`（scalar-l 形绕行，`MOE_PROBE_CLBUILD`
+  设备端秒级编译器探针二分定位）；vload_half 大 offset 换 `as_half` 字节组装。
+  **q6_K k16 判例**：`k16 = sub*2` 必须 `(sub&7)*2` 块内掩码（i2x `ib=sub&7` 同判例，
+  单 sb 形 K256 掩盖、多 sb K512/K2048 崩 = 金标形须含 ≥2 sb）。probe 组过滤补全：
+  run_shape/run_bench 类型开关分流（iq2_xs/q6_K 形在 env 关时跳过，防顶层契约 ABORT
+  = B 轮 46049 / C 轮 45998 案）。五闸：A 六形 0×6 / i2x 0×3 / B 默认关 28 形零扰动
+  （除在册 DENSE tok4 雷）/ C UNI finite 全绿 / CLBUILD 工具链在册。
 - **OpenCL MoE：iq2_xs gemv batched 双臂 + q6_K gemm（R10b/R11，2026-12-18）**：
   R10b `kernel_mul_mat_id_iq2_xs_f32_batched`（与 gemm 核同文件共享内嵌表，decode/
   小图 gather 臂，R6 sort-perm/identity-perm + 2D 显式 lws 族判例）+ 路由表 tok 门

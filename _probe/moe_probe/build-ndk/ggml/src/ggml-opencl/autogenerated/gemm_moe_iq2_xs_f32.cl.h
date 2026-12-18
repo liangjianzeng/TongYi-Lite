@@ -114,6 +114,64 @@ R"(    acc8.s2 = dot(a_reg.s0123, b_lm[lm_offset + 2]); \
 )"
 R"(    acc8.s3 = dot(a_reg.s0123, b_lm[lm_offset + 3]); \
 )"
+R"(    acc8.s4 = dot(a_reg.s0123, b_lm[lm_offset + 4]); \
+)"
+R"(    acc8.s5 = dot(a_reg.s0123, b_lm[lm_offset + 5]); \
+)"
+R"(    acc8.s6 = dot(a_reg.s0123, b_lm[lm_offset + 6]); \
+)"
+R"(    acc8.s7 = dot(a_reg.s0123, b_lm[lm_offset + 7]); \
+)"
+R"(    acc8.s0 += dot(a_reg.s4567, b_lm[lm_offset + 32]); \
+)"
+R"(    acc8.s1 += dot(a_reg.s4567, b_lm[lm_offset + 33]); \
+)"
+R"(    acc8.s2 += dot(a_reg.s4567, b_lm[lm_offset + 34]); \
+)"
+R"(    acc8.s3 += dot(a_reg.s4567, b_lm[lm_offset + 35]); \
+)"
+R"(    acc8.s4 += dot(a_reg.s4567, b_lm[lm_offset + 36]); \
+)"
+R"(    acc8.s5 += dot(a_reg.s4567, b_lm[lm_offset + 37]); \
+)"
+R"(    acc8.s6 += dot(a_reg.s4567, b_lm[lm_offset + 38]); \
+)"
+R"(    acc8.s7 += dot(a_reg.s4567, b_lm[lm_offset + 39]); \
+)"
+R"(    acc8.s0 += dot(a_reg.s89ab, b_lm[lm_offset + 64]); \
+)"
+R"(    acc8.s1 += dot(a_reg.s89ab, b_lm[lm_offset + 65]); \
+)"
+R"(    acc8.s2 += dot(a_reg.s89ab, b_lm[lm_offset + 66]); \
+)"
+R"(    acc8.s3 += dot(a_reg.s89ab, b_lm[lm_offset + 67]); \
+)"
+R"(    acc8.s4 += dot(a_reg.s89ab, b_lm[lm_offset + 68]); \
+)"
+R"(    acc8.s5 += dot(a_reg.s89ab, b_lm[lm_offset + 69]); \
+)"
+R"(    acc8.s6 += dot(a_reg.s89ab, b_lm[lm_offset + 70]); \
+)"
+R"(    acc8.s7 += dot(a_reg.s89ab, b_lm[lm_offset + 71]); \
+)"
+R"(    acc8.s0 += dot(a_reg.scdef, b_lm[lm_offset + 96]); \
+)"
+R"(    acc8.s1 += dot(a_reg.scdef, b_lm[lm_offset + 97]); \
+)"
+R"(    acc8.s2 += dot(a_reg.scdef, b_lm[lm_offset + 98]); \
+)"
+R"(    acc8.s3 += dot(a_reg.scdef, b_lm[lm_offset + 99]); \
+)"
+R"(    acc8.s4 += dot(a_reg.scdef, b_lm[lm_offset + 100]); \
+)"
+R"(    acc8.s5 += dot(a_reg.scdef, b_lm[lm_offset + 101]); \
+)"
+R"(    acc8.s6 += dot(a_reg.scdef, b_lm[lm_offset + 102]); \
+)"
+R"(    acc8.s7 += dot(a_reg.scdef, b_lm[lm_offset + 103]); \
+)"
+R"(    c_reg += convert_float8(acc8);
+)"
 R"(// [tongyi R10 2026-12-18] iq2_xs device tables, verbatim from
 )"
 R"(// ggml-webgpu/wgsl-shaders/common_decls.tmpl (authoritative dump of GGML_TABLE
@@ -735,6 +793,210 @@ R"(    barrier(CLK_GLOBAL_MEM_FENCE);
 R"(    write_imagef(dst, out_idx[0] + m_offset, (float4)((REGC_LO.s0), 0.0f, 0.0f, 0.0f));
 )"
 R"(    #undef WR
+)"
+R"(}
+)"
+R"(
+)"
+R"(
+)"
+R"(// =====================================================================================
+)"
+R"(// [tongyi R10b 2026-12-18] iq2_xs batched MoE gather（decode/prefill 小图臂）——
+)"
+R"(// 与上方 gemm 核同文件共享内嵌设备表（IQ2X_GRID2/IQ2X_KSIGNS，同 program 双 kernel
+)"
+R"(// 注册，省 13KB 重复表）。骨架 = gemv_moe_iq3_xxs_batched.cl（S1③ raw 直读哲学：
+)"
+R"(// [E][M][K/256×74B] 直读原始 GGUF 块，无平面无 repack；3D 专家 generic extra
+)"
+R"(// data_device，set_tensor 3D 守卫已铺）。74B 奇数 stride：d/qs 字节组装（对齐 UB 雷）。
+)"
+R"(// 语义与 ggml-quants.c:2703 dequantize_row_iq2_xs 位同：
+)"
+R"(//   block 74B = d(half 2B) + qs[32]u16（每 u16 = 10bit 码查 iq2xs_grid 512 表出 8
+)"
+R"(//   值幅度，>>9 = 7bit ksigns 索引）+ scales[8]（每字节两 nib：低=db0 前 16 值，
+)"
+R"(//   高=db1 后 16 值，db = d*(0.5+nib)*0.25）。
+)"
+R"(//   值 = (db*grid)*(±1) 再 *y 折叠（与 CPU 参考舍入序一致，ixxs 核同法）。
+)"
+R"(// =====================================================================================
+)"
+R"(
+)"
+R"(#define IQ2XS_ROW_BYTES 74   // sizeof(block_iq2_xs) = 2 + 2*QK_K/8 + QK_K/32 = 2.3125 bpw
+)"
+R"(
+)"
+R"(__kernel void kernel_mul_mat_id_iq2_xs_f32_batched(
+)"
+R"(        __global const uchar * src0,           // raw [E][M][K/256 * 74B] 专家权重
+)"
+R"(        ulong          src0_off,               // 张量起点在 src0 内的字节偏移
+)"
+R"(        __read_only image1d_buffer_t src1,     // B: (ne11*n_tok) 列 × K floats（f4 像素）
+)"
+R"(        __global const int * ids,              // MUL_MAT_ID ids (I32)
+)"
+R"(        int ids_elem_off,
+)"
+R"(        __global float * dst,
+)"
+R"(        ulong offsetd,
+)"
+R"(        int ne00,                              // K
+)"
+R"(        int ne01,                              // M
+)"
+R"(        int n_used,
+)"
+R"(        int n_tok,
+)"
+R"(        int ne11,
+)"
+R"(        int n_expert,
+)"
+R"(        int ids_row,
+)"
+R"(        ulong dst_nb1,
+)"
+R"(        ulong dst_nb2,
+)"
+R"(        global const int * restrict perm)      // [R6] never NULL: identity(decode)/expert-sorted(prefill)
+)"
+R"({
+)"
+R"(    uint colp = get_global_id(0);              // permuted slot in n_used * n_tok
+)"
+R"(    uint col  = (uint)perm[colp];              // dispatcher contract: perm never NULL
+)"
+R"(    uint m   = get_global_id(1);               // ne01
+)"
+R"(    if (col >= (uint)(n_used * n_tok) || m >= (uint)ne01) {
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    uint t = col / (uint)n_used;
+)"
+R"(    uint j = col - t * (uint)n_used;
+)"
+R"(
+)"
+R"(    int e = ids[ids_elem_off + (int)t * ids_row + (int)j];
+)"
+R"(    bool valid = (e >= 0) && (e < n_expert);
+)"
+R"(
+)"
+R"(    __global float * dstc = (__global float *)((__global char *)dst + offsetd
+)"
+R"(                            + (ulong)j * dst_nb1 + (ulong)t * dst_nb2);
+)"
+R"(
+)"
+R"(    if (!valid) {
+)"
+R"(        dstc[m] = 0.0f;                        // ids 无效 → 零填（族契约）
+)"
+R"(        return;
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    __global const uchar * row = src0 + src0_off
+)"
+R"(            + ((ulong)e * ne01 + m) * IQ2XS_ROW_BYTES * (ne00 / 256);
+)"
+R"(
+)"
+R"(    uint ybase = ((j % (uint)ne11) + t * (uint)ne11) * (uint)(ne00 / 4);
+)"
+R"(
+)"
+R"(    float sum = 0.0f;
+)"
+R"(
+)"
+R"(    for (int sb = 0; sb < ne00 / 256; ++sb) {
+)"
+R"(        __global const uchar * blk = row + (ulong)sb * IQ2XS_ROW_BYTES;
+)"
+R"(        // 74B 奇数 stride：d/qs/scales 全字节组装（禁 vload_half/ushort 对齐 UB）
+)"
+R"(        const float d = convert_float(as_half((ushort)(
+)"
+R"(            (uint)blk[0] | ((uint)blk[1] << 8))));
+)"
+R"(        __global const uchar * qb = blk + 2;                                  // qs[32]u16
+)"
+R"(        const uchar sc8 = blk[66 + sb];
+)"
+R"(        const float db0 = d * (0.5f + (float)(sc8 & 0xF)) * 0.25f;
+)"
+R"(        const float db1 = d * (0.5f + (float)(sc8 >>  4)) * 0.25f;
+)"
+R"(        for (int ib = 0; ib < 8; ++ib) {
+)"
+R"(            // CPU 参考真身（dequantize_row_iq2_xs）：ib32=0..7 每 32 值对应 scales[ib32]
+)"
+R"(            // 一字节，低 nib → 前 16 值（l=0,1），高 nib → 后 16 值（l=2,3）。
+)"
+R"(            const __global uchar * q4 = qb + 8 * ib;
+)"
+R"(            #pragma unroll
+)"
+R"(            for (int l = 0; l < 4; ++l) {
+)"
+R"(                const uint code = (uint)q4[2 * l] | ((uint)q4[2 * l + 1] << 8);
+)"
+R"(                const float dbl = (l < 2) ? db0 : db1;
+)"
+R"(                const uint c10 = code & 511u;
+)"
+R"(                const uint sg  = IQ2X_KSIGNS[code >> 9];
+)"
+R"(                const uint g0  = IQ2X_GRID2[c10 * 2];
+)"
+R"(                const uint g1  = IQ2X_GRID2[c10 * 2 + 1];
+)"
+R"(                const int ypix = (int)(ybase + (uint)(sb * 8 + ib) * 8 + 2 * l);
+)"
+R"(                const float4 yA = read_imagef(src1, ypix);
+)"
+R"(                const float4 yB = read_imagef(src1, ypix + 1);
+)"
+R"(                sum += (dbl * (float)( g0         & 0xFFu)) * (sg & 0x01u ? -1.f : 1.f) * yA.s0;
+)"
+R"(                sum += (dbl * (float)((g0 >>   8) & 0xFFu)) * (sg & 0x02u ? -1.f : 1.f) * yA.s1;
+)"
+R"(                sum += (dbl * (float)((g0 >>  16) & 0xFFu)) * (sg & 0x04u ? -1.f : 1.f) * yA.s2;
+)"
+R"(                sum += (dbl * (float)((g0 >>  24) & 0xFFu)) * (sg & 0x08u ? -1.f : 1.f) * yA.s3;
+)"
+R"(                sum += (dbl * (float)( g1         & 0xFFu)) * (sg & 0x10u ? -1.f : 1.f) * yB.s0;
+)"
+R"(                sum += (dbl * (float)((g1 >>   8) & 0xFFu)) * (sg & 0x20u ? -1.f : 1.f) * yB.s1;
+)"
+R"(                sum += (dbl * (float)((g1 >>  16) & 0xFFu)) * (sg & 0x40u ? -1.f : 1.f) * yB.s2;
+)"
+R"(                sum += (dbl * (float)((g1 >>  24) & 0xFFu)) * (sg & 0x80u ? -1.f : 1.f) * yB.s3;
+)"
+R"(            }
+)"
+R"(        }
+)"
+R"(    }
+)"
+R"(
+)"
+R"(    dstc[m] = sum;
 )"
 R"(}
 )"

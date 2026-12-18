@@ -156,6 +156,15 @@ static double bench_moe(ggml_backend_dev_t dev, ggml_type qt,
 // — the ms ratio real/UNI bounds the L2-reuse headroom inside one graph.
 static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
                       int K, int N, int E, int n_used, int n_tok, const char * label) {
+    // [tongyi R11b] bench 组同受 MOE_PROBE_Q6K_ONLY 管辖（判例：漏网组 env 关直推
+    // ocl = i2x 顶层契约 ABORT，Q6K_ONLY 轮 I3X-prefill-tok512 46049 案）。
+    if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
+    // [tongyi R11b-2 判例入册] 类型开关与组过滤：quant-新核家族（iq2_xs/q6_K）的
+    // bench/UNI 形在对应 env 关时 = dispatch 静默 false → 顶层契约 ABORT（B 轮
+    // 46049 案重演）。开关关 = 该类型所有强制 ocl 图形跳过（CPU 回落非本 probe 职责）。
+    auto env_on = [](const char * k) { const char * e = getenv(k); return e && e[0] != '0'; };
+    if (qt == GGML_TYPE_IQ2_XS && !env_on("GGML_OPENCL_MOE_GEMM_IQ2XS")) { return; }
+    if (qt == GGML_TYPE_Q6_K   && !env_on("GGML_OPENCL_MOE_GEMM_Q6K"))    { return; }
     std::vector<float> w((size_t)K * N * E);
     for (auto & v : w) v = frand();
     std::vector<uint8_t> qdata((size_t)N * E * K * ggml_type_size(qt) / ggml_blck_size(qt));
@@ -199,6 +208,14 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     // [tongyi R11 2026-12-18] MOE_PROBE_Q6K_ONLY=1 = 只跑 Q6_K 形（quant 重判例的
     // 单组快跑引信，R11 注释欠账补齐；K30 烟测/K90 收网共用）。
     if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
+    // [tongyi R11b-2 判例入册] 类型开关 = 组过滤同源：新核家族（iq2_xs/q6_K）形在
+    // 对应 env 关时 dispatch 静默 false → 顶层契约 ABORT（B 轮 bench 46049 案 +
+    // C 轮 I2X_ONLY 漏网 Q6K 组 45998 案）。开关关 = 跳过，CPU 回落非 probe 职责。
+    {
+        auto env_on = [](const char * k) { const char * e = getenv(k); return e && e[0] != '0'; };
+        if (qt == GGML_TYPE_IQ2_XS && !env_on("GGML_OPENCL_MOE_GEMM_IQ2XS")) { return; }
+        if (qt == GGML_TYPE_Q6_K   && !env_on("GGML_OPENCL_MOE_GEMM_Q6K"))    { return; }
+    }
     // (existing golden path — CPU-reference NMSE. For large n_tok*n_used the
     // reference array is O(K*N*u*tok) RAM; use run_bench for timing there.)
     printf("\n===== %s: K=%d N=%d E=%d n_used=%d n_tok=%d (broadcast=%d) =====\n",
@@ -500,8 +517,74 @@ static void run_dense(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     printf("DENSE worst over %d tok: GPU NMSE=%.6f  CPU NMSE=%.6f\n", n_tok, worst_gpu, worst_cpu);
 }
 
+// [tongyi R11b 2026-12-18] MOE_PROBE_CLBUILD=<file.cl> = 设备端裸编译器探针：
+// 只 build 一个 CL 源打 build log（秒级，不跑 ggml init/不 quant）——E031.47
+// err=-6 无诊断崩科的二分专用基建（K90 是用户机，5 分钟整跑磨不起，判例在册）。
+// 手写最小 CL API 声明（probe 链的 libOpenCL.so.1 设备侧=Adreno 真库，免 CL 头）。
+typedef struct _cl_platform_id * clPId;
+typedef struct _cl_context * clCtx;
+typedef struct _cl_program * clPrm;
+#include <dlfcn.h>
+typedef int (*fn_plats)(unsigned, clPId *, unsigned *);
+typedef clCtx (*fn_ctx)(const void *, unsigned, const void *, void *, void *, int *);
+typedef clPrm (*fn_prg)(clCtx, unsigned, const char **, const size_t *, int *);
+typedef int (*fn_build)(clPrm, unsigned, const void *, const char *, void *, void *);
+typedef int (*fn_info)(clPrm, clPId, int, size_t, void *, size_t *);
+typedef int (*fn_rel)(clPrm);
+typedef int (*fn_relc)(clCtx);
+static int clbuild_mode(const char * path) {
+    void * h = dlopen("libOpenCL.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!h) { printf("CLBUILD: dlopen libOpenCL fail: %s\n", dlerror()); return 2; }
+    fn_plats f_plats = (fn_plats)dlsym(h, "clGetPlatformIDs");
+    fn_ctx   f_ctx   = (fn_ctx)dlsym(h, "clCreateContext");
+    fn_prg   f_prg   = (fn_prg)dlsym(h, "clCreateProgramWithSource");
+    fn_build f_build = (fn_build)dlsym(h, "clBuildProgram");
+    fn_info  f_info  = (fn_info)dlsym(h, "clGetProgramBuildInfo");
+    fn_rel   f_rel   = (fn_rel)dlsym(h, "clReleaseProgram");
+    fn_relc  f_relc  = (fn_relc)dlsym(h, "clReleaseContext");
+    if (!f_plats || !f_ctx || !f_prg || !f_build || !f_info) {
+        printf("CLBUILD: dlsym incomplete\n"); return 2;
+    }
+    FILE * fp = fopen(path, "rb");
+    if (!fp) { printf("CLBUILD: cannot open %s\n", path); return 2; }
+    fseek(fp, 0, SEEK_END); long n = ftell(fp); fseek(fp, 0, SEEK_SET);
+    char * src = (char *)malloc(n + 1);
+    if (fread(src, 1, n, fp) != (size_t)n) { fclose(fp); printf("CLBUILD: read fail\n"); return 2; }
+    src[n] = 0; fclose(fp);
+    clPId plat = nullptr; unsigned np = 0;
+    if (f_plats(1, &plat, &np) != 0 || !plat) { printf("CLBUILD: no platform\n"); return 2; }
+    typedef int (*fn_devs)(clPId, int, unsigned, void *, unsigned *);
+    fn_devs f_devs = (fn_devs)dlsym(h, "clGetDeviceIDs");
+    void * dev = nullptr; unsigned nd = 0;
+    if (!f_devs || f_devs(plat, 4 /*CL_DEVICE_TYPE_GPU*/, 1, &dev, &nd) != 0 || !dev) {
+        printf("CLBUILD: no GPU device\n"); return 2;
+    }
+    void * props[3] = { (void *)(long)0x1084 /*CL_CONTEXT_PLATFORM*/, (void *)plat, nullptr };
+    int err = 0;
+    clCtx ctx = f_ctx(props, 1, &dev, nullptr, nullptr, &err);
+    if (!ctx) { printf("CLBUILD: ctx err=%d\n", err); return 2; }
+    const char * sp = src; size_t sl = (size_t)n;
+    clPrm prg = f_prg(ctx, 1, &sp, &sl, &err);
+    if (!prg) { printf("CLBUILD: program err=%d\n", err); return 2; }
+    err = f_build(prg, 0, nullptr, "-cl-std=CL2.0 -cl-mad-enable", nullptr, nullptr);
+    printf("CLBUILD %s: build err=%d\n", path, err);
+    size_t ln = 0;
+    f_info(prg, plat, 0x1007 /*CL_PROGRAM_BUILD_LOG*/, 0, nullptr, &ln);
+    if (ln > 1) {
+        char * log = (char *)malloc(ln + 1);
+        f_info(prg, plat, 0x1007, ln, log, nullptr);
+        log[ln] = 0;
+        printf("---- build log ----\n%s\n", log);
+        free(log);
+    }
+    if (f_rel) f_rel(prg);
+    if (f_relc) f_relc(ctx);
+    return err == 0 ? 0 : 1;
+}
+
 int main() {
     setbuf(stdout, NULL);   // [tongyi 2026-12-17] 无缓冲：GPU 挂死时日志尾部=肇事形状（曾被缓冲骗两次）
+    if (const char * clf = getenv("MOE_PROBE_CLBUILD")) { return clbuild_mode(clf); }
     ggml_backend_load_all();
     ggml_backend_dev_t ocl = nullptr, cpu = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
