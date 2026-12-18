@@ -22,7 +22,12 @@
   ql[128]+qh[64]+int8 scales+d@208 恒偶 vload_half——与 iq2_xs 74B 奇数 stride
   字节组装成"同族两形态"判例；Q6_K=14 ggml.h 实锤免试错；q6_k SoA set/get_tensor
   预加 3D 守卫 = 上轮 dev=0 案提前排雷；route-test pin 16 行 0 fail；判例：route-test
-  假绿危险 = g++ 失败跑旧 binary，rm -f 前置）。R12 `gemm_moe_iq3_s_f32.cl` 预置
+  假绿危险 = g++ 失败跑旧 binary，rm -f 前置）。R11b `gemv_moe_q6k_batched.cl`
+  （decode/小图 gather 臂，母本 q5_K gemv 核三判例全继承：vload4 offset 语义雷/
+  禁 &vector_elem/零 helper；表 tok 门放开 = q6_K prefill+decode 双臂 GPU 化就绪，
+  六形金标待 K90 收网；topk 族测试 2660009/0 首跑 = 表变更不伤 R2 fused topk）。
+  判例：heredoc 报错时脚本可能已部分执行——落盘必须复查（R11 曾双插 Q6K 组夹坏
+  Q5K 组，已去重）。R12 `gemm_moe_iq3_s_f32.cl` 预置
   （image 表法复用 backend 常驻 iq3_s_grid_image，prefill 提速项——iq3_s×3 自 R1
   gemv batched 已在 GPU，账面"欠账"系 gemm 未覆盖之误记，已在台账澄清）。
 
