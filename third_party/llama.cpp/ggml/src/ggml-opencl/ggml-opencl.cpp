@@ -36587,6 +36587,23 @@ static void tyl_i3_audit_check(ggml_backend_opencl_context * backend_ctx) {
     clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr;
     // [节点重放 dump·stage2] gemv 金标输出(y) + gemm 克隆(x) 落盘，probe 重放对拍的
     // 「答案卷」。与 stage1 同闸（路径 env），一次性按 down 形。
+    // [dump6 2026-12-20·真对落盘] 现场审计对分件落盘：a=gemm 后 dst 快照、dst=gemv 后
+    // 现读。此前共用 GGML_OPENCL_MOE_GEMM_DUMP 一个闸，probe 重放环境的 audit 与 app
+    // 现场互冒充（replay36 判例：audit6 系重放件冒充现场）。独立 env 分流。
+    if (const char * dp = getenv("GGML_OPENCL_MOE_GEMM_AUDITDUMP")) {
+        static bool s_adumped = false;
+        if (!s_adumped && strstr(g_i3_audit.name, "K=512 M=2048") && dp[0] == '/') {
+            s_adumped = true;
+            std::string p1 = std::string(dp) + ".gemv";
+            FILE * f1 = fopen(p1.c_str(), "wb");
+            if (f1) { fwrite(y.data(), 4, n, f1); fclose(f1); }
+            std::string p2 = std::string(dp) + ".gemm";
+            FILE * f2 = fopen(p2.c_str(), "wb");
+            if (f2) { fwrite(x.data(), 4, n, f2); fclose(f2); }
+            GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT-DUMP] %s n=%zu -> %s.gemv/.gemm\n",
+                    g_i3_audit.name, n, dp);
+        }
+    }
     if (const char * dp = getenv("GGML_OPENCL_MOE_GEMM_DUMP")) {
         static bool s_dumped_out = false;
         if (!s_dumped_out && strstr(g_i3_audit.name, "K=512 M=2048") && dp[0] == '/') {
