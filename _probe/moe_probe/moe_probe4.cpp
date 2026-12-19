@@ -1117,9 +1117,14 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
                 idt_flat2[(size_t)j2 + (size_t)used * t2] = ids[(size_t)t2 * ids_row + j2];
         ggml_backend_tensor_set(idt2, idt_flat2.data(), 0, idt_flat2.size() * 4);
         std::vector<float> xv2((size_t)K * used * tok, 0.f);
+        // [判例 2026-12-20 07:40 gemv 臂 k 跨距案] 本 tensor ne=(K,used,tok)，内存序=
+        // k + K*(j + used*t)——此前 [t][K] 直拷 = 列主序灌入 ⇒ gemv 每列吃进 k 跨 tok
+        // 的混合数据（臂值 std=0.013 vs .out 0.025，行指纹仅 9/135 命中）。转置逐槽灌。
         for (int t2 = 0; t2 < tok; ++t2)
-            for (int k2 = 0; k2 < K; ++k2)
-                xv2[(size_t)t2 * K + k2] = x1[(size_t)t2 * K + k2];  // [t][K] 行主序直拷
+            for (int j2 = 0; j2 < used; ++j2)
+                for (int k2 = 0; k2 < K; ++k2)
+                    xv2[(size_t)k2 + (size_t)K * ((size_t)j2 + (size_t)used * t2)] =
+                        x1[(size_t)t2 * K + k2];  // dump x1 [t][K] 行主序 → 列主序打包
         ggml_backend_tensor_set(xs2, xv2.data(), 0, std::min((size_t)ggml_nbytes(xs2), xv2.size() * 4));
         {
             ggml_status st2 = ggml_backend_graph_compute(b, gf2);
@@ -1140,6 +1145,19 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
                num2 / (den2 > 1e-12 ? den2 : 1), bad2, nn2,
                num2 / (den2 > 1e-12 ? den2 : 1) < 1e-3 ? "gemv 臂绿=喂对(可看定罪尺)" : "gemv 臂红=喂错(先修输入)");
         fflush(stdout);
+        // [逐轮 gemv 臂落盘 2026-12-20] r1≡r2 bit 全等（host 实证）+ SO 内同形 audit
+        // r1=2.6e-07 绿 r2=14.8 红 ⇒ 唯一未锚=SO 侧 gemv 核跨轮是否产出同值。落 g2。
+        if (const char * gd = getenv("MOE_PROBE_GEMVARM_DUMP")) {
+            static int s_gad = 0;
+            if (gd[0] == '/' && s_gad < 3) {
+                ++s_gad;
+                char suf[32]; snprintf(suf, sizeof(suf), ".r%d.arm", s_gad);
+                std::string p = std::string(gd) + suf;
+                FILE * fg = fopen(p.c_str(), "wb");
+                if (fg) { fwrite(g2.data(), 4, g2.size(), fg); fclose(fg); }
+                printf("[replay] gemv-arm r%d -> %s\n", s_gad, p.c_str()); fflush(stdout);
+            }
+        }
         // [gemv-vs-gemmclone 尺 2026-12-20] SO audit 说 app 内 gemv≈gemm(3e-7)。重放若
         // 同喂 gemv≈gemmclone(绿) 而 gemv vs .out 红 ⇒ .out 非 gemv 真输出(读时/身份案)；
         // 若 gemv vs gemmclone 也红 ⇒ 重放端输入/路由仍未复现 app 现场。
@@ -1321,6 +1339,8 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok256", false, 256);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok512", false, 512);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, "XL-gateup-tok512", false, 512);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 1024, 1024, 160, 16, "XL-square-tok512", false, 512);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 1024, 160, 16, "XL-K512M1024-tok512", false, 512);
         return 0;
     }
 
