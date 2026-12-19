@@ -703,6 +703,211 @@ static int clbuild_mode(const char * path) {
 // alloc/compute 模板 = run_shape 逐行同构（1024MB no_alloc graph ctx + dev_init +
 // alloc_ctx_tensors；判例：漏 no_alloc/忘 free 泄漏在 E160×多形下 OOM）。
 // [节点重放 2026-12-19] 见 main 内 MOE_PROBE_REPLAY 分发。bin 格式与 SO [GEMM-DUMP] 对齐。
+// 纯 CPU 自诊断模式（MOE_PROBE_REPLAY_DEBUG 直调）：bin 侧对账不需要 GPU。
+// [终极对账 2026-12-20] 纯 CPU：bin 输入 vs app .out——CPU 参考（dequant 真权重×x1，
+// 双 slot 约定）与 app gemv 金标对拍。哪条约定绿哪条就是 dst 真相；全不绿=bin 导出
+// 面（权重/src1）有错，重放结论全部作废先修导出。MOE_PROBE_REPLAY_DEBUG=<bin>。
+static void run_replay_debug(const char * path) {
+    FILE * f = fopen(path, "rb");
+    if (!f) die("dbg: open bin");
+    struct hdr { uint32_t magic, ver; int32_t K, M, E, used; int32_t tok, ids_row;
+                 uint32_t cols, ntm; } h;
+    if (fread(&h, sizeof(h), 1, f) != 1 || h.magic != 0x5844494Du) die("dbg: magic");
+    const int K = h.K, M = h.M, E = h.E, used = h.used, tok = h.tok, ids_row = h.ids_row;
+    const uint32_t cols = h.cols, ntm = h.ntm;
+    std::vector<int32_t> ids((size_t)tok * ids_row), perm(cols), tb(E + 1);
+    std::vector<uint32_t> pr((size_t)ntm * 32);
+    std::vector<float> s1((size_t)K * ntm * 32), x1((size_t)tok * K);
+    const size_t rowb = (size_t)K / 256 * 98;
+    std::vector<uint8_t> rw((size_t)E * M * rowb);
+    fread(ids.data(), 4, ids.size(), f); fread(perm.data(), 4, perm.size(), f);
+    fread(tb.data(), 4, tb.size(), f); fread(pr.data(), 4, pr.size(), f);
+    fread(s1.data(), 4, s1.size(), f); fread(x1.data(), 4, x1.size(), f);
+    fread(rw.data(), 1, rw.size(), f); fclose(f);
+    std::vector<float> yref((size_t)M * cols);
+    if (FILE * fo = fopen((std::string(path) + ".out").c_str(), "rb")) {
+        fread(yref.data(), 4, yref.size(), fo); fclose(fo);
+    } else die("dbg: no .out");
+    const uint32_t stride = 331;   // 与 used=16 互素，遍历全 j
+    std::vector<float> tmp((size_t)K);
+    // iq3_xxs 官方表（自 ggml-common.h GGML_TABLE 宏原样展开，与 ggml 逐字节同源）
+    static const uint32_t iq3xxs_grid[256] = { 0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414, 0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14, 0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404, 0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e, 0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c, 0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c, 0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34, 0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c, 0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c, 0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04, 0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c, 0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414, 0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434, 0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c, 0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e, 0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24, 0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24, 0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c, 0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c, 0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14, 0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414, 0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e, 0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404, 0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c, 0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c, 0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14, 0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c, 0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c, 0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14, 0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14, 0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c, 0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04 };
+    static const uint8_t ksigns_iq2xs[128] = { 0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15, 144, 17, 18, 147, 20, 149, 150, 23, 24, 153, 154, 27, 156, 29, 30, 159, 160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170, 43, 172, 45, 46, 175, 48, 177, 178, 51, 180, 53, 54, 183, 184, 57, 58, 187, 60, 189, 190, 63, 192, 65, 66, 195, 68, 197, 198, 71, 72, 201, 202, 75, 204, 77, 78, 207, 80, 209, 210, 83, 212, 85, 86, 215, 216, 89, 90, 219, 92, 221, 222, 95, 96, 225, 226, 99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111, 240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255 };
+    static const uint8_t kmask_iq2xs[8] = { 1, 2, 4, 8, 16, 32, 64, 128 };
+    double numA = 0, denA = 0, numB = 0, denB = 0; size_t badA = 0, badB = 0, ncmp = 0;
+    for (uint32_t c = 0; c < cols; c += stride) {
+        const uint32_t t = c / (uint32_t)used, j = c % (uint32_t)used;
+        if ((int)t >= tok) continue;
+        const int e = ids[(size_t)t * ids_row + j];
+        if (e < 0 || e >= E) continue;
+        const uint8_t * w_e = rw.data() + (size_t)e * M * rowb;
+        ++ncmp;
+        for (int n = 0; n < M; n += 37) {
+            {   // 官方 dequantize_row_iq3_xxs 端口（1:1，不查 ggml 依赖）
+                const uint8_t * rb = w_e + (size_t)n * rowb;
+                float * y = tmp.data();
+                for (int blk = 0; blk < K / 256; ++blk) {
+                    const uint8_t * q = rb + blk * 98;
+                    const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *)q);
+                    const uint8_t * qs = q + 2, * sas = qs + 64;
+                    for (int ib = 0; ib < 8; ++ib) {
+                        uint32_t aux; memcpy(&aux, sas + 4 * ib, 4);
+                        const float db = d * (0.5f + (aux >> 28)) * 0.5f;
+                        for (int l = 0; l < 4; ++l) {
+                            const uint8_t signs = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                            const uint32_t g1 = iq3xxs_grid[qs[2 * l + 0]];
+                            const uint32_t g2 = iq3xxs_grid[qs[2 * l + 1]];
+                            for (int j = 0; j < 4; ++j) {
+                                const uint8_t v1 = (uint8_t)(g1 >> (8 * j)), v2 = (uint8_t)(g2 >> (8 * j));
+                                y[j + 0] = db * v1 * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f);
+                                y[j + 4] = db * v2 * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f);
+                            }
+                            y += 8;
+                        }
+                    }
+                }
+            }
+            double acc = 0;
+            for (int k = 0; k < K; ++k) acc += (double)tmp[k] * x1[(size_t)t * K + k];  // [t][K] 行主序
+            const double rv = acc;
+            const double ga = yref[(size_t)((uint32_t)j + (uint32_t)used * t) * M + n];
+            const double gb = yref[(size_t)((uint32_t)t + (uint32_t)used * j) * M + n];
+            double da = rv - ga, db = rv - gb;
+            numA += da * da; denA += rv * rv; numB += db * db; denB += rv * rv;
+            if (fabs(da) > 1e-2 * (1 + fabs(rv))) ++badA;
+            if (fabs(db) > 1e-2 * (1 + fabs(rv))) ++badB;
+        }
+    }
+    printf("[dbg] CPU-ref vs .out: A(j+used*t) NMSE=%.3e bad=%zu | B(t+used*j) NMSE=%.3e bad=%zu | ncmp=%zu\n",
+           numA / (denA > 1e-12 ? denA : 1), badA, numB / (denB > 1e-12 ? denB : 1), badB, ncmp);
+    fflush(stdout);
+    size_t mis = 0;
+    for (uint32_t slot = 0; slot < ntm * 32; ++slot) {
+        const uint32_t c = pr[slot];
+        if (c == 0xFFFFFFFFu || c >= cols) continue;
+        const uint32_t t = c / (uint32_t)used;
+        if ((int)t >= tok) { ++mis; continue; }
+        if (fabsf(s1[(size_t)slot * K] - x1[(size_t)t * K]) > 1e-5f) ++mis;
+    }
+    printf("[dbg] s1-vs-x1(pr 语义) mis=%zu (0=自洽)\n", mis);
+    fflush(stdout);
+        // [gemm 位精确 CPU ref 2026-12-20] kernel_gemm_moe_iq3_xxs_f32 的 tile 语义逐条
+    // 移植：tilebase(count+align32 cumsum)/emap/post_router + DEQ16 数学（f32 累加，
+    // 与 GPU half-round 容差 2e-3 相对）对 .out 双约定（dst 索引 A=j+used*t 槽式 /
+    // B=slot 直接式）。绿 = 打包语义定案；红 = 与 .out 真值语义不符（再对拍 app clone）。
+    {
+        auto align32cum = [&](void) -> std::vector<int> {
+            std::vector<int> lh(E + 1, 0);
+            for (int t = 0; t < tok; ++t)
+                for (int j = 0; j < used; ++j) {
+                    const int e = ids[(size_t)t * ids_row + j];
+                    if (e >= 0 && e < E) ++lh[e];
+                }
+            for (int e = 0; e < E; ++e) lh[e] = (lh[e] + 31) / 32;
+            int base = 0;
+            for (int e = 0; e < E; ++e) { const int c = lh[e]; lh[e] = base; base += c; }
+            lh[E] = base;
+            return lh;
+        };
+        std::vector<int> lh = align32cum();
+        const int tt_host = lh[E];
+        printf("[dbg] gemm-port: tt_host=%d (device ntm=%u)\n", tt_host, ntm); fflush(stdout);
+        if (tt_host <= 0) { printf("[dbg] gemm-port: tt=0 跳过\n"); fflush(stdout); }
+        // post_router/emap：桶内 atomic 位序 = GPU atomic 任意序 ⇒ 对值无影响（同桶同
+        // e，行/列各自求和后一致）；host 用稳定序。
+        std::vector<uint32_t> pr_h((size_t)tt_host * 32, 0xFFFFFFFFu);
+        std::vector<uint16_t> em_h(tt_host, 0xFFFF);
+        {
+            std::vector<int> cur = lh;
+            for (uint32_t cp = 0; cp < cols; ++cp) {
+                const uint32_t c = (uint32_t)perm[cp];
+                if (c >= cols) continue;
+                const uint32_t t = c / (uint32_t)used, j = c % (uint32_t)used;
+                if ((int)t >= tok) continue;
+                const int e = ids[(size_t)t * ids_row + j];
+                if (e < 0 || e >= E) continue;
+                const int pos = cur[e]++;
+                pr_h[(size_t)pos * 32 + 0] = c;  // 位 0；其余位填洞用
+                em_h[pos] = (uint16_t)e;
+            }
+        }
+        // DEQ16 数学（与 GPU 核同构，float 直算）
+        std::vector<float> yc((size_t)M * cols, 0.0f);
+        int hits = 0;
+        for (int tile = 0; tile < tt_host && hits < 6; ++tile) {
+            // 只抽 6 个 tile 验（CPU 全量太慢：61MB 权重 dequant 每 tile 2048 行×512）
+            if (tile > 0) break;   // [dbg11] 只算 tile0 防超时
+            if (tile % (tt_host / 6 + 1)) continue;
+            ++hits;
+            const uint16_t eid = em_h[tile];
+            if (eid == 0xFFFF) { printf("[dbg] gemm-port tile=%d emap=0xFFFF skip\n", tile); fflush(stdout); continue; }
+            printf("[dbg] gemm-port tile=%d eid=%u\n", tile, (unsigned)eid); fflush(stdout);
+            const uint8_t * w_e = rw.data() + (size_t)eid * M * rowb;
+            for (int lane = 0; lane < 32; ++lane) {
+                const uint32_t c = pr_h[(size_t)tile * 32 + lane];
+                if (c == 0xFFFFFFFFu) continue;
+                const uint32_t t = c / (uint32_t)used;
+                if ((int)t >= tok) continue;
+                const float * xb = &x1[(size_t)t * K];  // [t][K] 行主序定案（全排列扫描 HIT）
+            printf("[dbg] gemm-port lane=%d c=%u before-m-loop\n", (int)lane, c); fflush(stdout);
+                for (int m = 0; m < M; ++m) {
+                    const uint8_t * wr = w_e + (size_t)m * rowb;
+                    double acc = 0.0;
+                    for (int blk = 0; blk < K / 256; ++blk) {
+                        const uint8_t * q = wr + blk * 98;
+                        const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *)q);
+                        const uint8_t * qs = q + 2;
+                        const uint8_t * sw8 = q + 66;
+                        for (int ib = 0; ib < 8; ++ib) {
+                            const uint32_t aux = (uint32_t)sw8[2 * ib] | ((uint32_t)sw8[2 * ib + 1] << 16);
+                            const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                            for (int l = 0; l < 4; ++l) {
+                                const uint8_t sgn = ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                                const uint32_t gA = iq3xxs_grid[qs[2 * l + 0]], gB = iq3xxs_grid[qs[2 * l + 1]];
+                                const uint32_t gC = iq3xxs_grid[qs[2 * l + 2]], gD = iq3xxs_grid[qs[2 * l + 3]];
+                                const int base = blk * 256 + ib * 32 + l * 8;
+                                for (int jj = 0; jj < 4; ++jj) {
+                                    acc += (double)((db * (float)((gA >> (8 * jj)) & 0xFFu)) * ((sgn & (1u << jj)) ? -1.f : 1.f)) * xb[(size_t)(base + jj) * tok];
+                                    acc += (double)((db * (float)((gB >> (8 * jj)) & 0xFFu)) * ((sgn & (2u << jj)) ? -1.f : 1.f)) * xb[(size_t)(base + 4 + jj) * tok];
+                                    acc += (double)((db * (float)((gC >> (8 * jj)) & 0xFFu)) * ((sgn & (16u << jj)) ? -1.f : 1.f)) * xb[(size_t)(base + 8 + jj) * tok];
+                                    acc += (double)((db * (float)((gD >> (8 * jj)) & 0xFFu)) * ((sgn & (32u << jj)) ? -1.f : 1.f)) * xb[(size_t)(base + 12 + jj) * tok];
+                                }
+                            }
+                        }
+                    }
+                    yc[(size_t)((tile * 32) + (size_t)lane) * M + m] = (float)acc;  // 约定 A': slot=tile*32+lane（与 pr 同位序），m 连续
+                }
+            }
+        }
+        // 对拍 .out：host tile 槽（pr_h 同位）值 ↔ .out 槽 c=pr_h[tile*32+lane] 的
+        // A 约定位置 (j+used*t)*M+m——若绿 = 我的打包/核语义完全复现 → .out 本身错。
+        {
+            double num = 0, den = 0; size_t bad = 0, ncmp2 = 0;
+            for (int tile = 0; tile < tt_host; ++tile) {
+                if (tile % (tt_host / 6 + 1)) continue;
+                for (int lane = 0; lane < 32; ++lane) {
+                    const uint32_t c = pr_h[(size_t)tile * 32 + lane];
+                    if (c == 0xFFFFFFFFu || c >= cols) continue;
+                    const uint32_t t = c / (uint32_t)used, j = c % (uint32_t)used;
+                    if ((int)t >= tok) continue;
+                    ++ncmp2;
+                    for (int m = 0; m < M; m += 61) {
+                        const double r = yc[(size_t)(tile * 32 + lane) * M + m];
+                        const double gA = yref[(size_t)(j + (uint32_t)used * t) * M + m];
+                        const double dd = r - gA;
+                        num += dd * dd; den += gA * gA;
+                        if (fabs(dd) > 1e-2 * (1 + fabs(gA))) ++bad;
+                    }
+                }
+            }
+            printf("[dbg] gemm-port(CPU) vs .out@A槽式: NMSE=%.3e bad=%zu ncmp=%zu %s\n",
+                   num / (den > 1e-12 ? den : 1), bad, ncmp2,
+                   num / (den > 1e-12 ? den : 1) < 1e-3 ? "<<<< 打包+核语义全复现(.out 才是错)" : "port 与 .out 不符(打包/语义差)");
+            fflush(stdout);
+        }
+    }
+}
+
 static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const char * path) {
     (void) cpu;
     FILE * f = fopen(path, "rb");
@@ -732,6 +937,23 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
     rd += fread(rw.data(), 1, rw.size(), f);
     fclose(f);
     printf("[replay] loaded ints=%zu\n", rd); fflush(stdout);
+    {   // src1 语义自查(2026-12-20)：S1SELF 已证 s1[slot*K+k]=x[t*K+k]（t=slot/used）。
+        // 若 x1 真是 [t][K] 行序，逐 slot 应全等。不等=x1 dump 语义/偏移错位（嫌疑：
+        // b_org 非 4 倍数或 view_offs 单位），定罪前先对表。
+        size_t s1_mis = 0, s1_tot = 0; double worst = 0;
+        for (uint32_t slot = 0; slot < cols; ++slot) {
+            const uint32_t t = slot / (uint32_t)used;
+            if (t >= (uint32_t)tok) continue;
+            ++s1_tot;
+            for (int k = 0; k < K; k += 16) {
+                const double d = (double)s1[(size_t)slot * K + k] - x1[(size_t)t * K + k];  // [t][K] 行主序定案(2026-12-20 全排列扫描)
+                if (fabs(d) > 1e-5) { s1_mis++; break; }
+            }
+        }
+        printf("[replay] src1-check s1[slot]==x1[slot/used]: mis=%zu/%zu %s\n",
+               s1_mis, s1_tot, s1_mis == 0 ? "x1 行序正确" : "<<<< x1 语义错位(定 b_org 案)");
+        fflush(stdout); (void) worst;
+    }
     // 先验 bin 内 perm 语义（ids[c/used][c%used]==perm[c]），再进 GPU——表错先抓表。
     {
         size_t mismatch = 0, oob = 0;
@@ -788,9 +1010,12 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
     // 判例(2026-12-19 replay16)：mul_mat_id 列 c 读 src1 的 t=c/n_used（不是 c！）——
     // 正确布局=前 tok 列放 token 向量，其余列 ggml 钳位复读（col2 语义）。按
     // t*used+j 铺列 ⇒ 只喂到前 1/used token = 全零假判决 NMSE=1。
+    // 判例定案(2026-12-20 bsub 铁证)：dump x1 = 列主序 float[K][tok]（ne1==1 n_rows
+    // 打包，(k,t) 偏移 k*tok+t）；ggml 广播 xs[K,1,tok] 内存序=(k + K*t)。转置灌入。
     std::vector<float> xv((size_t)K * used * tok);
     for (int t = 0; t < tok; ++t)
-        memcpy(&xv[(size_t)t * K], &x1[(size_t)t * K], K * sizeof(float));
+        for (int k = 0; k < K; ++k)
+            xv[(size_t)t * K + k] = x1[(size_t)t * K + k];  // [t][K] 行主序直拷
     printf("[replay] stage: xs set ne=(%lld,%lld,%lld) nbytes=%zu want=%zu\n",
            (long long)xs->ne[0], (long long)xs->ne[1], (long long)xs->ne[2],
            (size_t)ggml_nbytes(xs), xv.size() * 4); fflush(stdout);
@@ -800,7 +1025,16 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
     printf("[replay] stage: idt set ne=(%lld,%lld,%lld,%lld) nbytes=%zu want=%zu\n",
            (long long)idt->ne[0], (long long)idt->ne[1], (long long)idt->ne[2], (long long)idt->ne[3],
            (size_t)ggml_nbytes(idt), ids.size() * 4); fflush(stdout);
-    ggml_backend_tensor_set(idt, ids.data(), 0, std::min((size_t)ggml_nbytes(idt), ids.size() * 4));
+    // 判例(2026-12-20 定案)：dump ids 是 app 行序 [t*ids_row+j]（stride160），tensor
+    // (used,tok) 内存序=(j+used*t)——flat 直灌=两臂同吃乱序 ids（gemm==gemv 假清白 +
+    // vs .out NMSE=1 假有罪 的全部来源）。必须转置逐槽灌。
+    {
+        std::vector<int32_t> idt_flat((size_t)used * tok);
+        for (int t = 0; t < tok; ++t)
+            for (int j = 0; j < used; ++j)
+                idt_flat[(size_t)j + (size_t)used * t] = ids[(size_t)t * ids_row + j];
+        ggml_backend_tensor_set(idt, idt_flat.data(), 0, idt_flat.size() * 4);
+    }
     // assert 定位(2026-12-19)：炸点=本行（tensor_get_async+assert 帧，id 面字节数
     // 与 tensor nbytes 疑不一致）。改逐元素读并打印游标，nbytes 夹取。
     {
@@ -826,6 +1060,66 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
     }
     if (ggml_backend_graph_compute(b, gf) != GGML_STATUS_SUCCESS) die("replay: compute");
     printf("[replay] stage: compute done\n"); fflush(stdout);
+    // 金标臂(2026-12-20 定案)：app gemv 臂 = vendor 原形 2D ids + **used 列** src1
+    // （reorder 用 pr 展开）。同 ctx 同 buffer 建第二节点（dup wq 换路由），
+    // gemv 对 .out=喂对闸，gemm clone 对 .out=定罪尺。
+    if (getenv("MOE_PROBE_REPLAY_GEMV")) {
+        // 判例(2026-12-20)：alloc 之后再 new 的张量不落设备 buffer（tensor_set assert）；
+        // 同 ctx 追加须再 alloc_ctx_tensors_from_buft（grow-only）。且 gemv 臂的 wq2
+        // 必须与 gemm 臂同 SoA 名——路由按张量名/extra，换名走 CPU 崩。复用 wq 本体
+        // 建第二节点（两节点同权重同 src 语义，仅图独立）。
+        ggml_tensor * xs2 = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, used, tok);
+        ggml_tensor * idt2 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, used, tok);
+        ggml_tensor * moe2 = ggml_mul_mat_id(ctx, wq, xs2, idt2);
+        ggml_cgraph * gf2 = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf2, moe2);
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(ocl));
+        std::vector<int32_t> idt_flat2((size_t)used * tok);
+        for (int t2 = 0; t2 < tok; ++t2)
+            for (int j2 = 0; j2 < used; ++j2)
+                idt_flat2[(size_t)j2 + (size_t)used * t2] = ids[(size_t)t2 * ids_row + j2];
+        ggml_backend_tensor_set(idt2, idt_flat2.data(), 0, idt_flat2.size() * 4);
+        std::vector<float> xv2((size_t)K * used * tok, 0.f);
+        for (int t2 = 0; t2 < tok; ++t2)
+            for (int k2 = 0; k2 < K; ++k2)
+                xv2[(size_t)t2 * K + k2] = x1[(size_t)t2 * K + k2];  // [t][K] 行主序直拷
+        ggml_backend_tensor_set(xs2, xv2.data(), 0, std::min((size_t)ggml_nbytes(xs2), xv2.size() * 4));
+        {
+            ggml_status st2 = ggml_backend_graph_compute(b, gf2);
+            printf("[replay] gemv arm compute st=%d\n", (int)st2); fflush(stdout);
+        }
+        const size_t n2 = (size_t)moe2->ne[0] * moe2->ne[1] * moe2->ne[2] * moe2->ne[3];
+        std::vector<float> g2(n2);
+        ggml_backend_tensor_get(moe2, g2.data(), 0, std::min((size_t)ggml_nbytes(moe2), n2 * 4));
+        const size_t nn2 = std::min(g2.size(), yref.size());
+        double num2 = 0, den2 = 0; size_t bad2 = 0;
+        for (size_t i = 0; i < nn2; ++i) {
+            const double d = (double)g2[i] - yref[i];
+            num2 += d * d; den2 += (double)yref[i] * yref[i];
+            if (fabs(d) > 1e-2 * (1.0 + fabs(yref[i]))) ++bad2;
+        }
+        printf("[replay] GEMV-ARM vs .out: ne=(%lld,%lld,%lld,%lld) NMSE=%.3e bad=%zu/%zu %s\n",
+               (long long)moe2->ne[0], (long long)moe2->ne[1], (long long)moe2->ne[2], (long long)moe2->ne[3],
+               num2 / (den2 > 1e-12 ? den2 : 1), bad2, nn2,
+               num2 / (den2 > 1e-12 ? den2 : 1) < 1e-3 ? "gemv 臂绿=喂对(可看定罪尺)" : "gemv 臂红=喂错(先修输入)");
+        fflush(stdout);
+    }
+    {   // 输入保真闸(2026-12-20)：moe 叶=gemv 输出，必须 ≈ .out（app gemv 金标）。
+        // 若这里就 ≫0 → 重放输入(权重/src1/ids)与 app 现场不同，先修喂再看审计。
+        std::vector<float> gemv_rb((size_t)moe->ne[0] * moe->ne[1] * moe->ne[2] * moe->ne[3]);
+        ggml_backend_tensor_get(moe, gemv_rb.data(), 0, gemv_rb.size() * 4);
+        const size_t nn = std::min(gemv_rb.size(), yref.size());
+        double num = 0, den = 0; size_t badd = 0;
+        for (size_t i = 0; i < nn; ++i) {
+            const double d = (double)gemv_rb[i] - yref[i];
+            num += d * d; den += (double)yref[i] * yref[i];
+            if (fabs(d) > 1e-2 * (1.0 + fabs(yref[i]))) ++badd;
+        }
+        printf("[replay] INPUT-FIDELITY gemv-vs-appgolden: NMSE=%.3e bad=%zu/%zu %s\n",
+               num / (den > 1e-12 ? den : 1), badd, nn,
+               num / (den > 1e-12 ? den : 1) < 1e-4 ? "喂对了(可看审计)" : "<<<< 喂错了,先修输入");
+        fflush(stdout);
+    }
     // [重放双查 2026-12-19 判例定案] gemm 双跑审计 clone 留在 g_i3_audit.a（GPU buffer）
     // ——SO 在 audit 态本就 clone 了 gemm 输出！直接读回 = gemm 臂直读，无需信 moe 叶。
     std::vector<float> out(yref.size());
@@ -936,6 +1230,7 @@ int main() {
     // [节点重放 2026-12-19] MOE_PROBE_REPLAY=<bin>（+ .out 后缀）：读回 app 审计导出的
     // 定罪 down 节点全套输入（真 ids/src1/权重/perm/tile_base/post_router/s1），在 probe
     // 进程里原样重建 gemm 输入并对拍 gemv 金标输出——app 定罪现场的完全可控复现。
+    if (const char * dbgp = getenv("MOE_PROBE_REPLAY_DEBUG")) { run_replay_debug(dbgp); return 0; }
     if (const char * rp = getenv("MOE_PROBE_REPLAY")) {
         ggml_backend_dev_t o = nullptr, c = nullptr;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
