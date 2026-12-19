@@ -36572,11 +36572,34 @@ static void tyl_i3_audit_check(ggml_backend_opencl_context * backend_ctx) {
     clFinish(backend_ctx->queue);
     cl_int e1 = clEnqueueReadBuffer(backend_ctx->queue, g_i3_audit.a, CL_TRUE, 0, g_i3_audit.nb, x.data(), 0, NULL, NULL);
     cl_int e3 = clEnqueueReadBuffer(backend_ctx->queue, g_i3_audit.dst, CL_TRUE, g_i3_audit.off, g_i3_audit.nb, y.data(), 0, NULL, NULL);
+    // [重放双查 2026-12-19] REPLAY_CLONE 落盘点：probe 重放进程 audit 态把 gemm clone
+    // 直写文件（绕过 moe 叶形状疑云，gemm 臂直读）。
+    if (const char * cp = getenv("GGML_OPENCL_MOE_GEMM_CLONEFILE")) {
+        if (cp[0] == '/' && x.size() * 4 == g_i3_audit.nb) {
+            FILE * fc = fopen(cp, "wb");
+            if (fc) { fwrite(x.data(), 4, x.size(), fc); fclose(fc); }
+        }
+    }
     if (e1 || e3) {
         GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT] readback FAIL %s e=%d/%d\n", g_i3_audit.name, e1, e3);
         clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr; return;
     }
     clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr;
+    // [节点重放 dump·stage2] gemv 金标输出(y) + gemm 克隆(x) 落盘，probe 重放对拍的
+    // 「答案卷」。与 stage1 同闸（路径 env），一次性按 down 形。
+    if (const char * dp = getenv("GGML_OPENCL_MOE_GEMM_DUMP")) {
+        static bool s_dumped_out = false;
+        if (!s_dumped_out && strstr(g_i3_audit.name, "K=512 M=2048") && dp[0] == '/') {
+            s_dumped_out = true;
+            std::string p2 = std::string(dp) + ".out";
+            FILE * f2 = fopen(p2.c_str(), "wb");
+            if (f2) { fwrite(y.data(), 4, n, f2); fclose(f2); }
+            std::string p1 = std::string(dp) + ".gemmclone";
+            FILE * f1 = fopen(p1.c_str(), "wb");
+            if (f1) { fwrite(x.data(), 4, n, f1); fclose(f1); }
+            GGML_LOG_WARN("ggml_opencl: [GEMM-DUMP] out+clone %s n=%zu\n", g_i3_audit.name, n);
+        }
+    }
     double num = 0.0, den = 0.0; size_t bad = 0; size_t poison_left = 0;
     for (size_t i = 0; i < n; ++i) {
         // [毒区实验 2026-12-19] gemm 前目标区=0xDEADbeef 位型；clone 里毒残留率
@@ -37495,11 +37518,15 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
             // [tongyi R9 v3 RAW-DIRECT] 权重 raw 直读（核内块行主序寻址），零额外
             // 内存。v2 平面版判死：平面=权重全量副本，整模 +6.4GB → K90 app OOM。
             static bool i3_gemm_logged = false;
-            if (!i3_gemm_logged) {
-                i3_gemm_logged = true;
-                GGML_LOG_INFO("%s: [R9-GEMM] ACTIVE K=%d M=%d E=%d tok=%lld cols=%lld min_tok=%d\n",
-                    __func__, i3_K, i3_M, i3_E, (long long)i3_tok, (long long)i3_cols,
-                    i3_gemm_min_tok);
+            // 判例(2026-12-19)：一次性 static 闩 = 仪器说谎——一进程多形时只有首形
+            // 可见进 gemm，后形静默掉 gemv 也会「全绿」。改为每 (K,M,tok) 元组打一次。
+            {
+                static std::set<std::tuple<int,int,int>> seen_act;
+                if (seen_act.emplace(i3_K, i3_M, (int)i3_tok).second) {
+                    GGML_LOG_INFO("%s: [R9-GEMM] ACTIVE K=%d M=%d E=%d tok=%lld cols=%lld min_tok=%d\n",
+                        __func__, i3_K, i3_M, i3_E, (long long)i3_tok, (long long)i3_cols,
+                        i3_gemm_min_tok);
+                }
             }
             const cl_ulong i3_raw_nb = (cl_ulong)i3_E * i3_M * i3_K / 256 * 98;
             // [毒区实验 2026-12-19 凌晨] 审计态下 gemm 全家桶发射前，先把目标区打满
@@ -37631,9 +37658,93 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                             if (av > 1e2f) ++n_1e2;
                             if (av > 4e3f) ++n_4e3;
                         }
+                        // [S1-SELF 2026-12-19 零假设判官] reorder_b 自家语义: dst[slot]=src[c/used]
+                        // ⇒ 同一 token t 的全部 slot 行必须逐字节相等（不依赖我对 perm/ids 的
+                        // 任何理解）。同组不等 ⇒ reorder_b/gather 定罪；全等 ⇒ s1 无辜、罪在 gemm 核。
+                        size_t s1_groups = 0, s1_bad_groups = 0, s1_slots = 0;
+                        float f_a = 0, f_b = 0; int fb_t = -1;
+                        {
+                            cl_int * pr_p = (cl_int *) malloc(pr_bytes);
+                            std::vector<const float *> first(i3_tok * i3_used, nullptr);
+                            cl_int e3 = pr_p ? clEnqueueReadBuffer(backend_ctx->queue, pr_b, CL_TRUE,
+                                    0, pr_bytes, pr_p, 0, NULL, NULL) : CL_OUT_OF_HOST_MEMORY;
+                            if (e3 == CL_SUCCESS) {
+                                for (uint slot = 0; slot < (uint)n_tile_max * 32; ++slot) {
+                                    const cl_uint c = (cl_uint)pr_p[slot];
+                                    if (c == 0xFFFFFFFFu) continue;
+                                    if (c >= (cl_uint)i3_tok * i3_used) { ++s1_bad_groups; continue; }
+                                    ++s1_slots;
+                                    const float * row = sp + (size_t)slot * i3_K;
+                                    const float ref0 = row[0];
+                                    (void)ref0;
+                                    const float *& seen = first[c];
+                                    if (!seen) { seen = row; ++s1_groups; continue; }
+                                    for (int k = 0; k < i3_K; ++k) {
+                                        const float d = seen[k] - row[k];
+                                        if (d > 0.0f || d < 0.0f) {   // 逐位等（gather 无算术）
+                                            if (fb_t < 0) { fb_t = (int)(c / i3_used); f_a = seen[k]; f_b = row[k]; }
+                                            ++s1_bad_groups; break;
+                                        }
+                                    }
+                                }
+                            }
+                            free(pr_p);
+                        }
                         clEnqueueUnmapMemObject(backend_ctx->queue, s1_b, sp, 0, NULL, NULL);
-                        GGML_LOG_WARN("ggml_opencl: [ACT-PROBE] %s K=%d M=%d tok=%d s1=%.3e n>1e2=%zu n>4e3=%zu nan=%zu inf=%zu\n",
-                                src0->name, i3_K, i3_M, i3_tok, mx, n_1e2, n_4e3, n_nan, n_inf);
+                        // [节点重放 dump 2026-12-19] GGML_OPENCL_MOE_GEMM_DUMP=<path>：
+                        // 首个 down 形整包导出（真 ids/真 src1/真权重/perm/tile_base/
+                        // post_router/s1），probe 端 MOE_PROBE_REPLAY 原样重放 gemm 对拍
+                        // ——app 定罪节点的完全可控复现。一次性（s_dumped 闩）。
+                        if (const char * dp = getenv("GGML_OPENCL_MOE_GEMM_DUMP")) {
+                            static bool s_dumped = false;
+                            if (!s_dumped && i3_K == 512 && i3_M == 2048 && dp[0] == '/') {
+                                s_dumped = true;
+                                struct hdr { cl_uint magic, ver; cl_int K, M, E, used;
+                                             cl_int tok, ids_row; cl_uint cols, ntm; } h = {
+                                    0x5844494Du, 1u, i3_K, i3_M, i3_E, i3_used,
+                                    (cl_int)i3_tok, i3_ids_row, (cl_uint)i3_cols, (cl_uint)n_tile_max };
+                                cl_int er = CL_SUCCESS;
+                                cl_int * ids_a = (cl_int *) clEnqueueMapBuffer(backend_ctx->queue,
+                                        extra2->data_device, CL_TRUE, CL_MAP_READ,
+                                        (cl_ulong)i3_ids_off * 4, (size_t)i3_tok * i3_ids_row * 4, 0, NULL, NULL, &er);
+                                std::vector<cl_int> perm_a((size_t)i3_cols);
+                                std::vector<cl_int> tb_a((size_t)(i3_E + 1));
+                                std::vector<cl_uint> pr_a((size_t)n_tile_max * 32);
+                                std::vector<float> x1_a((size_t)i3_tok * i3_K);
+                                std::vector<uint8_t> rw_a((size_t)i3_raw_nb);
+                                cl_int e_p = clEnqueueReadBuffer(backend_ctx->queue, i3_perm_sub, CL_TRUE, 0,
+                                        perm_a.size() * 4, perm_a.data(), 0, NULL, NULL);
+                                cl_int e_t = clEnqueueReadBuffer(backend_ctx->queue, tb_b, CL_TRUE, 0,
+                                        tb_a.size() * 4, tb_a.data(), 0, NULL, NULL);
+                                cl_int e_r = clEnqueueReadBuffer(backend_ctx->queue, pr_b, CL_TRUE, 0,
+                                        pr_a.size() * 4, pr_a.data(), 0, NULL, NULL);
+                                cl_int e_x = clEnqueueReadBuffer(backend_ctx->queue, extra1->data_device, CL_TRUE,
+                                        (cl_ulong)b_org * 4, x1_a.size() * 4, x1_a.data(), 0, NULL, NULL);
+                                cl_int e_w = clEnqueueReadBuffer(backend_ctx->queue, i3_raw_sub, CL_TRUE, 0,
+                                        rw_a.size(), rw_a.data(), 0, NULL, NULL);
+                                FILE * f = fopen(dp, "wb");
+                                bool ok = f && er == CL_SUCCESS && e_p == CL_SUCCESS && e_t == CL_SUCCESS &&
+                                        e_r == CL_SUCCESS && e_x == CL_SUCCESS && e_w == CL_SUCCESS && ids_a;
+                                if (ok) {
+                                    ok &= fwrite(&h, sizeof(h), 1, f) == 1;
+                                    ok &= fwrite(ids_a, 4, ids_a ? (size_t)i3_tok * i3_ids_row : 0, f) != 0;
+                                    ok &= fwrite(perm_a.data(), 4, perm_a.size(), f) == perm_a.size();
+                                    ok &= fwrite(tb_a.data(), 4, tb_a.size(), f) == tb_a.size();
+                                    ok &= fwrite(pr_a.data(), 4, pr_a.size(), f) == pr_a.size();
+                                    ok &= fwrite(sp, 4, (size_t)i3_K * n_tile_max * 32, f) == (size_t)i3_K * n_tile_max * 32;
+                                    ok &= fwrite(x1_a.data(), 4, x1_a.size(), f) == x1_a.size();
+                                    ok &= fwrite(rw_a.data(), 1, rw_a.size(), f) == rw_a.size();
+                                }
+                                if (f) fclose(f);
+                                if (ids_a) clEnqueueUnmapMemObject(backend_ctx->queue, extra2->data_device, ids_a, 0, NULL, NULL);
+                                GGML_LOG_WARN("ggml_opencl: [GEMM-DUMP] %s -> %s ok=%d raw=%zuMB\n",
+                                        src0->name, dp, (int)ok, rw_a.size() >> 20);
+                            }
+                        }
+                        GGML_LOG_WARN("ggml_opencl: [ACT-PROBE] %s K=%d M=%d tok=%d s1=%.3e n>1e2=%zu n>4e3=%zu nan=%zu inf=%zu S1SELF groups=%zu bad=%zu slots=%zu t=%d a=%.4f b=%.4f %s\n",
+                                src0->name, i3_K, i3_M, i3_tok, mx, n_1e2, n_4e3, n_nan, n_inf,
+                                s1_groups, s1_bad_groups, s1_slots, fb_t, f_a, f_b,
+                                s1_bad_groups ? "<<<< REORDER GUILTY" : "s1-selfconsistent");
                     } else {
                         GGML_LOG_WARN("ggml_opencl: [ACT-PROBE] %s map FAIL e=%d\n", src0->name, em);
                     }
