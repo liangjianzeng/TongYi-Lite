@@ -37601,9 +37601,34 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                     CL_CHECK((s1_img = clCreateImage(backend_ctx->context, CL_MEM_READ_ONLY,
                             &fmt, &desc, NULL, &err), err));
                     size_t g[3] = { ((size_t)(i3_K / 4) + 255) / 256 * 256,
-                                    (size_t)n_tile_max * 32, 1 };
+(size_t)n_tile_max * 32, 1 };
                     size_t l[3] = { 256, 1, 1 };
                     backend_ctx->enqueue_ndrange_kernel(k, 3, g, l, dst);
+                }
+                // [ACT-PROBE 2026-12-19 真激活照妖镜] probe 三轴（合成/真权重/×3000 大幅）
+                // 全绿而 app 有罪 → 剩真激活分布面。审计态下 reorder_b 后回读 s1（聚簇
+                // 激活 = gemm b 侧进料）打幅度谱：max|x|、越 half-dot 安全线计数、NaN/Inf。
+                if (tyl_i3_audit_en()) {
+                    const size_t s1_bytes = (size_t)i3_K * n_tile_max * 32 * sizeof(float);
+                    cl_int em = CL_SUCCESS;
+                    float * sp = (float *) clEnqueueMapBuffer(backend_ctx->queue, s1_b, CL_TRUE,
+                            CL_MAP_READ, 0, s1_bytes, 0, NULL, NULL, &em);
+                    if (sp && em == CL_SUCCESS) {
+                        double mx = 0; size_t n_1e2 = 0, n_4e3 = 0, n_nan = 0, n_inf = 0;
+                        for (size_t q = 0; q < s1_bytes / sizeof(float); ++q) {
+                            const float v = sp[q]; const float av = v < 0 ? -v : v;
+                            if (av != av) { ++n_nan; continue; }
+                            if (av > 3.4e38f) { ++n_inf; continue; }
+                            if (av > mx) mx = av;
+                            if (av > 1e2f) ++n_1e2;
+                            if (av > 4e3f) ++n_4e3;
+                        }
+                        clEnqueueUnmapMemObject(backend_ctx->queue, s1_b, sp, 0, NULL, NULL);
+                        GGML_LOG_WARN("ggml_opencl: [ACT-PROBE] %s K=%d M=%d tok=%d s1=%.3e n>1e2=%zu n>4e3=%zu nan=%zu inf=%zu\n",
+                                src0->name, i3_K, i3_M, i3_tok, mx, n_1e2, n_4e3, n_nan, n_inf);
+                    } else {
+                        GGML_LOG_WARN("ggml_opencl: [ACT-PROBE] %s map FAIL e=%d\n", src0->name, em);
+                    }
                 }
                 // 5) dst zero-fill（洞列语义）+ dst image
                 const size_t dst_bytes = (size_t)i3_cols * i3_M * sizeof(float);
