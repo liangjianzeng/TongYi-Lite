@@ -723,7 +723,28 @@ static void run_replay_debug(const char * path) {
     fread(ids.data(), 4, ids.size(), f); fread(perm.data(), 4, perm.size(), f);
     fread(tb.data(), 4, tb.size(), f); fread(pr.data(), 4, pr.size(), f);
     fread(s1.data(), 4, s1.size(), f); fread(x1.data(), 4, x1.size(), f);
-    fread(rw.data(), 1, rw.size(), f); fclose(f);
+    fread(rw.data(), 1, rw.size(), f);
+    // dump4b 尾（可选）：emap+tt+ids_direct
+    std::vector<uint16_t> em_d(ntm, 0xFFFF); int32_t tt_d = -1;
+    std::vector<int32_t> ids_d(ids.size(), -2);
+    size_t exr = 0;
+    exr += fread(em_d.data(), 2, em_d.size(), f);
+    exr += fread(&tt_d, 4, 1, f);
+    exr += fread(ids_d.data(), 4, ids_d.size(), f);
+    fclose(f);
+    if (exr > 0) {
+        size_t idmis = 0; for (size_t q = 0; q < ids.size(); ++q) idmis += (ids_d[q] != ids[q]);
+        printf("[dbg] dump4b: tt=%d (tb[E]=%d) ids-direct mis=%zu em_d[0..3]=%u %u %u %u\n",
+               tt_d, tb[E], idmis, em_d[0], em_d[1], em_d[2], em_d[3]); fflush(stdout);
+        // emap 自洽：tile∈[tb[e],tb[e+1)) ⇒ emap==e
+        size_t emmis = 0;
+        for (int tile = 0; tile < tt_d; ++tile) {
+            int e2 = -1;
+            for (int e = 0; e < E; ++e) if (tb[e] <= tile && tile < tb[e+1]) { e2 = e; break; }
+            if (e2 < 0 || (int)em_d[tile] != e2) ++emmis;
+        }
+        printf("[dbg] dump4b: emap vs tb 区间 mis=%zu/%d\n", emmis, (int)tt_d); fflush(stdout);
+    }
     std::vector<float> yref((size_t)M * cols);
     if (FILE * fo = fopen((std::string(path) + ".out").c_str(), "rb")) {
         fread(yref.data(), 4, yref.size(), fo); fclose(fo);
@@ -833,15 +854,16 @@ static void run_replay_debug(const char * path) {
         }
         // DEQ16 数学（与 GPU 核同构，float 直算）
         std::vector<float> yc((size_t)M * cols, 0.0f);
+        printf("[dbg] gemm-port: yc=%zuMB enter-compute\\n", yc.size() * 4 / 1048576); fflush(stdout);
         int hits = 0;
-        for (int tile = 0; tile < tt_host && hits < 6; ++tile) {
-            // 只抽 6 个 tile 验（CPU 全量太慢：61MB 权重 dequant 每 tile 2048 行×512）
-            if (tile > 0) break;   // [dbg11] 只算 tile0 防超时
+        for (int tile = 0; tile < tt_host; ++tile) {
+            {
             if (tile % (tt_host / 6 + 1)) continue;
             ++hits;
+            printf("[dbg] gp-outer tile=%d hits=%d\n", tile, hits); fflush(stdout);
             const uint16_t eid = em_h[tile];
-            if (eid == 0xFFFF) { printf("[dbg] gemm-port tile=%d emap=0xFFFF skip\n", tile); fflush(stdout); continue; }
-            printf("[dbg] gemm-port tile=%d eid=%u\n", tile, (unsigned)eid); fflush(stdout);
+            if (eid == 0xFFFF) { printf("[dbg] gp tile=%d sent\\n", tile); fflush(stdout); continue; }
+            printf("[dbg] gp tile=%d e=%u w_off=%zu rw_sz=%zu\\n", tile, (unsigned)eid, (size_t)eid * M * rowb, rw.size()); fflush(stdout);
             const uint8_t * w_e = rw.data() + (size_t)eid * M * rowb;
             for (int lane = 0; lane < 32; ++lane) {
                 const uint32_t c = pr_h[(size_t)tile * 32 + lane];
@@ -849,16 +871,19 @@ static void run_replay_debug(const char * path) {
                 const uint32_t t = c / (uint32_t)used;
                 if ((int)t >= tok) continue;
                 const float * xb = &x1[(size_t)t * K];  // [t][K] 行主序定案（全排列扫描 HIT）
-            printf("[dbg] gemm-port lane=%d c=%u before-m-loop\n", (int)lane, c); fflush(stdout);
+                printf("[dbg] gp lane=%d c=%u t=%u\\n", lane, c, t); fflush(stdout);
                 for (int m = 0; m < M; ++m) {
+                    if (m == 0 || m == 1 || m == 64) { printf("[dbg] gp m=%d\n", m); fflush(stdout); }
                     const uint8_t * wr = w_e + (size_t)m * rowb;
                     double acc = 0.0;
                     for (int blk = 0; blk < K / 256; ++blk) {
+                        if (m < 3) { printf("[dbg] gp blk=%d m=%d\n", blk, m); fflush(stdout); }
                         const uint8_t * q = wr + blk * 98;
                         const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *)q);
                         const uint8_t * qs = q + 2;
                         const uint8_t * sw8 = q + 66;
                         for (int ib = 0; ib < 8; ++ib) {
+                            if (m < 2 && blk < 2) { printf("[dbg] gp ib=%d aux_ok\n", ib); fflush(stdout); }
                             const uint32_t aux = (uint32_t)sw8[2 * ib] | ((uint32_t)sw8[2 * ib + 1] << 16);
                             const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
                             for (int l = 0; l < 4; ++l) {
@@ -877,6 +902,7 @@ static void run_replay_debug(const char * path) {
                     }
                     yc[(size_t)((tile * 32) + (size_t)lane) * M + m] = (float)acc;  // 约定 A': slot=tile*32+lane（与 pr 同位序），m 连续
                 }
+            }
             }
         }
         // 对拍 .out：host tile 槽（pr_h 同位）值 ↔ .out 槽 c=pr_h[tile*32+lane] 的
@@ -1114,6 +1140,28 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
                num2 / (den2 > 1e-12 ? den2 : 1), bad2, nn2,
                num2 / (den2 > 1e-12 ? den2 : 1) < 1e-3 ? "gemv 臂绿=喂对(可看定罪尺)" : "gemv 臂红=喂错(先修输入)");
         fflush(stdout);
+        // [gemv-vs-gemmclone 尺 2026-12-20] SO audit 说 app 内 gemv≈gemm(3e-7)。重放若
+        // 同喂 gemv≈gemmclone(绿) 而 gemv vs .out 红 ⇒ .out 非 gemv 真输出(读时/身份案)；
+        // 若 gemv vs gemmclone 也红 ⇒ 重放端输入/路由仍未复现 app 现场。
+        if (getenv("MOE_PROBE_REPLAY_CLONE")) {
+            std::string cg = std::string(path) + ".gemmclone";
+            FILE * fg = fopen(cg.c_str(), "rb");
+            if (fg) {
+                std::vector<float> gc(yref.size());
+                size_t got = fread(gc.data(), 4, gc.size(), fg); fclose(fg);
+                const size_t nn3 = std::min(g2.size(), got);
+                double n1 = 0, d1 = 0; size_t bad3 = 0;
+                for (size_t i = 0; i < nn3; ++i) {
+                    const double d = (double)g2[i] - gc[i];
+                    n1 += d * d; d1 += (double)gc[i] * gc[i];
+                    if (fabs(d) > 1e-2 * (1.0 + fabs(gc[i]))) ++bad3;
+                }
+                printf("[replay] GEMV-ARM vs gemmclone(app gemm 真输出): NMSE=%.3e bad=%zu/%zu %s\n",
+                       n1 / (d1 > 1e-12 ? d1 : 1), bad3, nn3,
+                       n1 / (d1 > 1e-12 ? d1 : 1) < 1e-3 ? "<<<< 重放 gemv==app gemm=重放可信(.out 身份案)" : "重放 gemv≠app gemm=输入/路由未复现");
+                fflush(stdout);
+            }
+        }
     }
     {   // 输入保真闸(2026-12-20)：moe 叶=gemv 输出，必须 ≈ .out（app gemv 金标）。
         // 若这里就 ≫0 → 重放输入(权重/src1/ids)与 app 现场不同，先修喂再看审计。
