@@ -35936,7 +35936,15 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
 
         // CoopK handles without _bin use the same untiled weight layout as gemm_noshuffle_q4_k_f32.
         // Activations use K-major Q8_1 SoA (K contiguous).
-        if (ggml_cl_coopk_dp4a_narrow_on(backend_ctx, dst, backend_ctx->rows_coopk_dp4a_q4_k)
+        // [急刹 2026-12-19 R8-DENSE-Q4K-TOK4 判例] narrow-dp4a 的 c4 面设备侧定罪：
+        // probe 实测 [DENSE-Q4K] branch=coopk_dp4a_narrow K=2048 M=8192 N=4 cols=4 →
+        // GPU NMSE=3.13（CPU 参考 1.3e-5；同 probe 其余三路 coopmat/bin_ila/generic
+        // 全 NMSE=0，见 bench_ledger 2026-12-19 culprit-captured）。窄列 N<8 一律让路
+        // generic（已验证 NMSE=0 的分支），c2 面虽未单独定罪一并让路（正确性优先，
+        // dspark 门 0.5）。正解=重审 kernel_gemm_coopk_q4_k_q8_1_dp4a_c4 的 c4 核算，
+        // 修到 narrow 也 NMSE=0 后方可解除本让路条件（TODO 已记台账）。
+        if (N >= 8
+            && ggml_cl_coopk_dp4a_narrow_on(backend_ctx, dst, backend_ctx->rows_coopk_dp4a_q4_k)
             && backend_ctx->kernel_gemm_coopk_q4_k_q8_1_dp4a_c4 != nullptr
             && ((N <= 2) ? backend_ctx->kernel_gemm_coopk_q4_k_q8_1_dp4a_c2
                          : backend_ctx->kernel_gemm_coopk_q4_k_q8_1_dp4a_c4) != nullptr) {
