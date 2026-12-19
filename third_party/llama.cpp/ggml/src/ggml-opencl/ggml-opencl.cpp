@@ -36528,13 +36528,20 @@ static bool tyl_i3_audit_en() {
     static const bool v = [] { const char * e = getenv("GGML_OPENCL_MOE_GEMM_AUDIT"); return e && e[0] == '1'; }();
     return v;
 }
+// [追凶调试面 2026-12-19] 手术闸（i3_K>=i3_M）临时放行键：SHAPE=any 恢复全形进
+// gemm（u16-down 定罪形离线复现用）；默认=手术态，生产不可见。
+static bool tyl_i3_gemm_shape_any() {
+    static const bool v = [] { const char * e = getenv("GGML_OPENCL_MOE_GEMM_SHAPE"); return e && strstr(e, "any") != nullptr; }();
+    return v;
+}
 static struct {
     cl_mem a = nullptr; cl_mem dst = nullptr; size_t off = 0; size_t nb = 0;
-    bool pending = false; char name[192] = "";
+    bool pending = false; bool poisoned = false; char name[192] = "";
 } g_i3_audit;
 static void tyl_i3_audit_check(ggml_backend_opencl_context * backend_ctx) {
     if (!g_i3_audit.pending) { return; }
     g_i3_audit.pending = false;
+    // v1 fallthrough 路保留：dst 此刻 = gemv 结果（布局交叠坑见上）
     // [修正 2026-12-18 深夜] 抽样窗版作废：down 形 dst 行距 nb1=M*4=8KB（行有 gap），
     // 连续 float 窗与 gemv 全量窗错位 → 窗口错位可假阳（blk.5 首错恰在 down 首现，
     // 与行 stride 边界吻合）。回全量整块对拍（USB 通道，adbd 压坠案发生在 Tailscale
@@ -36550,15 +36557,23 @@ static void tyl_i3_audit_check(ggml_backend_opencl_context * backend_ctx) {
         clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr; return;
     }
     clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr;
-    double num = 0.0, den = 0.0; size_t bad = 0;
+    double num = 0.0, den = 0.0; size_t bad = 0; size_t poison_left = 0;
     for (size_t i = 0; i < n; ++i) {
+        // [毒区实验 2026-12-19] gemm 前目标区=0xDEADbeef 位型；clone 里毒残留率
+        // ≈100% ⇒ gemm 没写这块（写错地方=image view/基址案，定罪面转移）；
+        // ≈0% ⇒ gemm 写了但算错（算术案）。y=gemv 结果，hole 列在毒态下不参判。
+        if (g_i3_audit.poisoned) {
+            cl_uint u; memcpy(&u, &x[i], 4);
+            if (u == 0xDEADbeefu) ++poison_left;
+        }
         const double d = (double)x[i] - (double)y[i];
         num += d * d; den += (double)y[i] * y[i];
         if (d > 1e-2 || d < -1e-2) ++bad;
     }
     const double nmse = den > 0 ? num / den : (num > 0 ? 1.0 : 0.0);
-    GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT] %s n=%zu/%zu NMSE(gemm_vs_gemv)=%.3e bad1e-2=%zu %s\n",
-                  g_i3_audit.name, n, full, nmse, bad, nmse > 1e-3 ? "<<<< GEMM WRONG" : "ok");
+    GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT] %s n=%zu/%zu NMSE(gemm_vs_gemv)=%.3e bad1e-2=%zu poison=%zu/%zu %s\n",
+                  g_i3_audit.name, n, full, nmse, bad, poison_left, g_i3_audit.poisoned ? n : (size_t)0,
+                  nmse > 1e-3 ? "<<<< GEMM WRONG" : "ok");
 }
 
 static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
@@ -37451,7 +37466,7 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 // （probe 合成数据 u16 真形从未测到=参考阵 RAM 判死，审计器补上这一课）。
                 // 手术 = gemm 臂只收 i3_K>=i3_M 已验证形，down 落 gemv 保正确；核修
                 // （tile/emap/s1 窄 K 面）另行追。
-                i3_K >= i3_M &&
+                (i3_K >= i3_M || tyl_i3_gemm_shape_any()) &&
                 i3_cols <= (long long)INT_MAX &&
                 backend_ctx->kernel_gemm_moe_iq3_xxs_f32 &&
                 backend_ctx->kernel_moe_i3x_tilebase &&
@@ -37467,6 +37482,16 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                     i3_gemm_min_tok);
             }
             const cl_ulong i3_raw_nb = (cl_ulong)i3_E * i3_M * i3_K / 256 * 98;
+            // [毒区实验 2026-12-19 凌晨] 审计态下 gemm 全家桶发射前，先把目标区打满
+            // 0xDEADbeef 毒：clone 毒残留率≈100% ⇒ gemm 写的根本不是这块（image view/
+            // 基址案）；≈0% ⇒ gemm 真写了这块 = 算术错。默认关零扰动。
+            g_i3_audit.poisoned = false;
+            if (tyl_i3_audit_en()) {
+                static const cl_uint i3_poison = 0xDEADbeefu;
+                CL_CHECK(clEnqueueFillBuffer(backend_ctx->queue, extrad->data_device, &i3_poison,
+                        sizeof(i3_poison), (size_t)i3_dst_base, ggml_nbytes(dst), 0, NULL, NULL));
+                g_i3_audit.poisoned = true;
+            }
             {
             cl_mem i3_raw_sub;
             cl_buffer_region i3_rr = { (size_t)i3_src0_off, (size_t)i3_raw_nb };

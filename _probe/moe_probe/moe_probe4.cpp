@@ -11,6 +11,11 @@
 #include <vector>
 
 #include "ggml.h"
+#include "gguf.h"
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml-quants.h"
@@ -189,6 +194,51 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
             if (tries == 7) fprintf(stderr, "WARN: iq2_xs non-finite d persists after 8 tries\n");
         }
     }
+    {   // [真权重定罪面 2026-12-19] app 审计定罪 down u16 真数据算错而 probe 合成全绿
+        // → 最后一个未测轴 = 真权重分布。MOE_PROBE_WGGUF=<gguf路径> + MOE_PROBE_WTENSOR=
+        // <张量名> 时：标准 gguf 读取器（app 同源，认得 gud 定制 writer 的怪文件）取该
+        // 张量量化字节整块覆盖合成量化；类型+形状逐位不合 = 响亮拒载回合成。
+        const char * wg = getenv("MOE_PROBE_WGGUF");
+        const char * wn = getenv("MOE_PROBE_WTENSOR");
+        if (wg && wn && wg[0] && wn[0]) {
+            static std::vector<uint8_t> s_blob; static bool s_tried = false;
+            if (!s_tried) {
+                s_tried = true;
+                struct gguf_init_params pp = { /*no_alloc*/ true, /*ctx*/ nullptr };
+                struct gguf_context * g = gguf_init_from_file(wg, pp);
+                if (!g) { fprintf(stderr, "[wtensor] gguf open FAIL: %s\n", wg); }
+                else {
+                    int idx = gguf_find_tensor(g, wn);
+                    if (idx < 0) { fprintf(stderr, "[wtensor] tensor not found: %s\n", wn); }
+                    else {
+                        const int32_t ttype = gguf_get_tensor_type(g, idx);
+                        const size_t  tsz   = gguf_get_tensor_size(g, idx);
+                        const size_t  want  = qdata.size();
+                        if (ttype != (int32_t)qt || tsz != want) {
+                            fprintf(stderr, "[wtensor] MISMATCH %s type=%d(want %d) size=%zu(want %zu) \xe2\x80\x94 \xe5\x9b\x9e\xe5\x90\x88\xe6\x88\x90\n",
+                                    wn, ttype, (int)qt, tsz, want);
+                        } else {
+                            int fd = open(wg, O_RDONLY);
+                            struct stat st;
+                            if (fd >= 0 && fstat(fd, &st) == 0) {
+                                void * m = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                                if (m != MAP_FAILED) {
+                                    const uint8_t * src = (const uint8_t *) m
+                                            + gguf_get_data_offset(g) + gguf_get_tensor_offset(g, idx);
+                                    s_blob.assign(src, src + tsz);
+                                    munmap(m, (size_t)st.st_size);
+                                    printf("[wtensor] REAL %s <- %s : %zu B\n", wn, wg, tsz);
+                                } else { fprintf(stderr, "[wtensor] mmap FAIL errno=%d\n", errno); }
+                                close(fd);
+                            }
+                        }
+                    }
+                    gguf_free(g);
+                }
+            }
+            if (!s_blob.empty()) { memcpy(qdata.data(), s_blob.data(), qdata.size()); }
+        }
+    }
     std::vector<float> x(K);
     for (auto & v : x) v = frand();
     const bool uni = getenv("MOE_PROBE_UNI") != nullptr;
@@ -233,6 +283,14 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     for (auto & v : w) v = frand();
     std::vector<float> x(K);
     for (auto & v : x) v = frand();
+    // [tongyi R9-正确性 2026-12-18] 激活幅度放大闸（MOE_PROBE_XSCALE）：探针 x=frand
+    // ∈[-1,1] 小幅度测不出 gemm 臂 w 半精度打包在大幅度 app hidden state（|x|~百）
+    // 下的溢出/舍入案——app QA 定罪(gemm 开=答非所问)+NMSE=0 并存的唯一残余差异面。
+    // 参考阵/下发双端同源（x 唯一写入点前移，无第二拷贝）。
+    if (const char * xs = getenv("MOE_PROBE_XSCALE")) {
+        const double f = atof(xs);
+        for (auto & v : x) v = (float)(v * f);
+    }
     std::vector<uint8_t> qdata((size_t)N * E * K * ggml_type_size(qt) / blk);
     fprintf(stderr, "[m1p] before quantize type=%d\n", (int)qt); fflush(stderr);
     {   // [tongyi R10] 同 imatrix 兜底（iq2_xs 族断言）
@@ -707,6 +765,30 @@ int main() {
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok4", true, 4);
     // [tongyi R6 2026-12-17] perm 大 batch 臂（L2 复用改造验收：perm 排序路 + identity 回归）
     run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, "I3X-PREFILL-tok64", true, 64);
+        // [tongyi R9-正确性 2026-12-18 夜] app QA 定罪（1.4K tok 题 gemm 开=答非所问）
+        // 补大形状 CPU 对拍：①历史金标只测 tok64+全 broadcast——**每 token 同激活
+        // 复制形态下 reorder_b 聚簇/perm 类 bug 完全隐形**；本组 broadcast=false 让
+        // 每 token 激活各异（app prefill 真实形态）+ n_used 收小压参考阵 RAM
+        // （O(K*N*u*tok)，u=1/2 可行，u=16×tok512=16.8GB 参考阵不可行判例在册）。
+        if (getenv("MOE_PROBE_I3X_BIG")) {
+            rng_state = 4243;
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 1, "I3X-BIG-tok512-u1-bcastF", false, 512);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 1, "I3X-BIG-tok512-u1-bcastT", true, 512);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 2, "I3X-BIG-down-tok512-u2-bcastF", false, 512);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 2, "I3X-BIG-tok128-u2-bcastF", false, 128);
+            // [tongyi R9-正确性 追加] u=16 盲区（app 真值 n_used=16，probe 历史只
+            // u1/2/8——sort/emap/tile_base 按 n_used 索引的 tile 路径 u16 从未对拍）。
+            // 参考阵 O(K*N*u*tok) 约束下缩 K/N/E 保 u16+tok512（tile 64×32×16 网格
+            // N=64→2 列/K=256→16 k-loop，n_used 维路径仍触发）。
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 256, 64, 32, 16, "I3X-U16-K256-tok512", false, 512);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 256, 64, 32, 16, "I3X-U16-K256-tok64", false, 64);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 128, 32, 16, "I3X-U16-K512N128-tok512", false, 512);
+            // [app 审计定罪形 2026-12-18 夜] app [GEMM-AUDIT] 44/44 全中 ffn_down
+            // K=512 M=2048 u=16（gate/up K2048/M512 全 ok）——probe 此前 down 只测到
+            // u2（参考阵 O(K*N*u*tok) 约束）。tok64 使参考阵 512*2048*16*64*4≈4.3GB
+            // 可行；M=2048/ne 形状与 app 真形逐位同。
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "I3X-U16-down-tok64", false, 64);
+        }
     // [tongyi R7 2026-12-17] 纯计时大形：prefill 100 t/s 战役定 GPU kernel gap。
     // MOE_PROBE_UNI=1 环境切"全同专家"（L2 上限），real/UNI 比值 = 复用余量。
     // n_used=16：MiniCPM5-15B 真 top-k（此前 probe 全用 8，低估一半 slot）。
