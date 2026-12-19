@@ -320,13 +320,20 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
         for (int j = 0; j < n_used; ++j)
             ids[(size_t)t * n_used + j] = uni_ids ? 3 : (j + t * 3) * 7 % E; // spread, differ per token
     // exact dequant reference for the selected experts (by id)
-    std::vector<float> wdq((size_t)K * N * n_used * n_tok);
+    const size_t xls = getenv("MOE_PROBE_XLS") ? (size_t)atoi(getenv("MOE_PROBE_XLS")) : 0;
+    const size_t ref_cap = xls ? ((size_t)n_used * n_tok + xls - 1) / xls : (size_t)n_used * n_tok;
+    std::vector<float> wdq((size_t)K * N * ref_cap);
+    std::vector<int> refslot; refslot.reserve(ref_cap);
     {
         const size_t slice_b = (size_t)N * K * ggml_type_size(qt) / blk;
         std::vector<float> tmp((size_t)K * N);
         int n_ref = 0;
         for (int t = 0; t < n_tok; ++t) {
             for (int j = 0; j < n_used; ++j) {
+                // [XL 抽样金标 2026-12-19] MOE_PROBE_XLS=<stride>：wdq 是 O(K*N*u*tok)
+                // RAM 元凶（tok512×down=17GB 不可行）——按 slot 跨步抽样（取与 n_used
+                // 互素的 stride 即遍历全 t 全 j），只对抽中 slot 去量化/对拍。
+                if (xls && ((size_t)t * n_used + j) % xls) continue;
                 const int e = ids[(size_t)t * n_used + j];
                 if (qt == GGML_TYPE_Q4_0) {
                     dequantize_row_q4_0((const block_q4_0 *)(qdata.data() + (size_t)e * slice_b),
@@ -365,20 +372,18 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
                     die("unsupported type");
                 }
                 memcpy(wdq.data() + (size_t)n_ref * K * N, tmp.data(), (size_t)K * N * sizeof(float));
+                refslot.push_back((int)((size_t)t * n_used + j));
                 ++n_ref;
             }
         }
     }
-    std::vector<std::vector<float>> ref((size_t)n_used * n_tok, std::vector<float>(N));
-    for (int t = 0; t < n_tok; ++t) {
-        for (int j = 0; j < n_used; ++j) {
-            const int slot = t * n_used + j;
-            const float * we = wdq.data() + (size_t)slot * K * N; // slot ref = expert ids[slot]
-            for (int n = 0; n < N; ++n) {
-                double s = 0;
-                for (int k = 0; k < K; ++k) s += (double)we[(size_t)n * K + k] * x[k];
-                ref[slot][n] = (float)s;
-            }
+    std::vector<std::vector<float>> ref(refslot.size(), std::vector<float>(N));
+    for (size_t ri = 0; ri < refslot.size(); ++ri) {
+        const float * we = wdq.data() + (size_t)ri * K * N; // 抽中 slot 顺序存 wdq
+        for (int n = 0; n < N; ++n) {
+            double s = 0;
+            for (int k = 0; k < K; ++k) s += (double)we[(size_t)n * K + k] * x[k];
+            ref[ri][n] = (float)s;
         }
     }
 
@@ -388,24 +393,24 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     std::vector<float> cout_ = vendor_moe(cpu, qt, K, N, E, n_used, n_tok, qdata, x, ids,
                                           "blk.0.ffn_gate_exps.weight", broadcast);
     double worst_gpu = 0, worst_cpu = 0;
-    for (int t = 0; t < n_tok; ++t) {
-        for (int j = 0; j < n_used; ++j) {
-            const int slot = t * n_used + j;
+    for (size_t ri = 0; ri < refslot.size(); ++ri) {
+        {
+            const int slot = refslot[ri];
             std::vector<float> got(out.begin() + (size_t)slot * N, out.begin() + ((size_t)slot + 1) * N);
             std::vector<float> cref(cout_.begin() + (size_t)slot * N, cout_.begin() + ((size_t)slot + 1) * N);
-            const double g = nmse(got, ref[slot]);
+            const double g = nmse(got, ref[ri]);
             worst_gpu = worst_gpu > g ? worst_gpu : g;
-            worst_cpu = worst_cpu > nmse(cref, ref[slot]) ? worst_cpu : nmse(cref, ref[slot]);
+            worst_cpu = worst_cpu > nmse(cref, ref[ri]) ? worst_cpu : nmse(cref, ref[ri]);
             if (getenv("MOE_PROBE_WORSTIDX") && g > 1e-4) {
                 int badm = 0;
-                for (int m = 0; m < N; ++m) if (fabsf(got[m]-ref[slot][m]) > 1e-2f*(1.0f+fabsf(ref[slot][m]))) badm++;
+                for (int m = 0; m < N; ++m) if (fabsf(got[m]-ref[ri][m]) > 1e-2f*(1.0f+fabsf(ref[ri][m]))) badm++;
                 printf("  BAD slot t=%d j=%d (e=%d) badm=%d/%d nmse=%.4f\n",
-                       t, j, ids[t*n_used+j], badm, N, g);
+                       slot / n_used, slot % n_used, ids[slot], badm, N, g);
             }
         }
     }
     printf("worst over %d slots: GPU NMSE=%.6f  CPU NMSE=%.6f\n",
-           n_used * n_tok, worst_gpu, worst_cpu);
+           (int)refslot.size(), worst_gpu, worst_cpu);
     if (getenv("MOE_PROBE_KREF")) {
         // [dspark 2026-10-14] CPU per-k-block contributions for slot 0, rows 0/1
         // (from the DEQUANTIZED quantized weights = exactly what the GPU kernel
@@ -921,6 +926,15 @@ int main() {
     run_shape(ocl, cpu, GGML_TYPE_Q4_K, 512, 128, 1,   8, "B5-K512-E1-u8", true);
     }
 
+    // [XL 判决弹 2026-12-19 一次性电池] app 规模（tok128/256/512×u16）down 形抽样金标：
+    // probe 既有 gold 最大 tok64，app 定罪形 tok512 从未进过 NMSE 域——本电池一发二分
+    // 「核在 app 规模有罪/无罪」。配 MOE_PROBE_XLS=33 抽样 + WTENSOR 可真权重注入。
+    if (getenv("MOE_PROBE_XL")) {
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok128", false, 128);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok256", false, 256);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok512", false, 512);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, "XL-gateup-tok512", false, 512);
+    }
     // [S5 bisection 2026-10-26] dense MUL_MAT on the minicpm-35b-a3b real shapes
     // (hidden=2048; attn_q/qkv N=8192, attn_gate inner=4096, shared-expert
     // 512<->2048; output head q4_K sampled at N=8192). n_tok 1 = decode GEMV.
