@@ -36585,23 +36585,52 @@ static void tyl_i3_audit_check(ggml_backend_opencl_context * backend_ctx) {
         clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr; return;
     }
     clReleaseMemObject(g_i3_audit.a); g_i3_audit.a = nullptr;
+    // [Y-RESYNC 2026-12-20 清晨判例] 毒区全清（gemm 写对全区 252 条全量实证）+ 重放
+    // gemm≡gemv 逐位 + gemv 核 1400 条全绿+产品正解 ⇒ y(现读 gemv) 是唯一红件。假说=
+    // 读 dst 与 gemv 核存在 async 竞态。二次 clFinish+重读对照：resync 绿=竞态石锤
+    // （定罪尺作废，gemm 无罪释放）；resync 仍红=y 真身错（gemv 现场态疑云，另案）。
+    if (!getenv("GGML_OPENCL_MOE_GEMM_NOYRESYNC")) {
+        clFinish(backend_ctx->queue);
+        std::vector<float> y2(n);
+        cl_int e2 = clEnqueueReadBuffer(backend_ctx->queue, g_i3_audit.dst, CL_TRUE,
+                g_i3_audit.off, g_i3_audit.nb, y2.data(), 0, NULL, NULL);
+        if (e2 == CL_SUCCESS) {
+            double n15 = 0, d15 = 0; size_t chg = 0;
+            for (size_t i = 0; i < n; ++i) {
+                if (memcmp(&y[i], &y2[i], 4) != 0) ++chg;
+                const double d = (double)y2[i] - x[i];
+                n15 += d * d; d15 += (double)x[i] * x[i];
+            }
+            GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT-YRESYNC] %s NMSE(resync_y_vs_x)=%.3e y_changed=%zu/%zu %s\n",
+                    g_i3_audit.name, n15 / (d15 > 1e-12 ? d15 : 1), chg, n,
+                    n15 / (d15 > 1e-12 ? d15 : 1) < 1e-3 ? "<<<< RACE: 首读早于 gemv 完成，.out 金标作废"
+                                                         : "resync 仍红=y 真身异");
+        }
+        y = std::move(y2);   // 金标以 resync 版为准（落盘同步修正）
+    }
     // [节点重放 dump·stage2] gemv 金标输出(y) + gemm 克隆(x) 落盘，probe 重放对拍的
     // 「答案卷」。与 stage1 同闸（路径 env），一次性按 down 形。
     // [dump6 2026-12-20·真对落盘] 现场审计对分件落盘：a=gemm 后 dst 快照、dst=gemv 后
     // 现读。此前共用 GGML_OPENCL_MOE_GEMM_DUMP 一个闸，probe 重放环境的 audit 与 app
     // 现场互冒充（replay36 判例：audit6 系重放件冒充现场）。独立 env 分流。
     if (const char * dp = getenv("GGML_OPENCL_MOE_GEMM_AUDITDUMP")) {
-        static bool s_adumped = false;
-        if (!s_adumped && strstr(g_i3_audit.name, "K=512 M=2048") && dp[0] == '/') {
-            s_adumped = true;
-            std::string p1 = std::string(dp) + ".gemv";
+        // [逐轮 2026-12-20 判例] 同形两轮 audit 一绿一红（replay37：r1=2.589e-07,
+        // r2=1.483e+01 且 y_changed=0 非竞态）——首版 static bool 只存绿轮丢了红轮。
+        // 改逐轮落盘 r1/r2/…：红轮 x/y 对 pr 洞集=下一刀解剖料。
+        static int s_adumped = 0;
+        if (s_adumped < 4 && strstr(g_i3_audit.name, "K=512 M=2048") && dp[0] == '/') {
+            ++s_adumped;
+            char suf[32];
+            snprintf(suf, sizeof(suf), ".r%d.gemv", s_adumped);
+            std::string p1 = std::string(dp) + suf;
             FILE * f1 = fopen(p1.c_str(), "wb");
             if (f1) { fwrite(y.data(), 4, n, f1); fclose(f1); }
-            std::string p2 = std::string(dp) + ".gemm";
+            snprintf(suf, sizeof(suf), ".r%d.gemm", s_adumped);
+            std::string p2 = std::string(dp) + suf;
             FILE * f2 = fopen(p2.c_str(), "wb");
             if (f2) { fwrite(x.data(), 4, n, f2); fclose(f2); }
-            GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT-DUMP] %s n=%zu -> %s.gemv/.gemm\n",
-                    g_i3_audit.name, n, dp);
+            GGML_LOG_WARN("ggml_opencl: [GEMM-AUDIT-DUMP] %s n=%zu -> %s.r%d.*\n",
+                    g_i3_audit.name, n, dp, s_adumped);
         }
     }
     if (const char * dp = getenv("GGML_OPENCL_MOE_GEMM_DUMP")) {
@@ -37526,7 +37555,12 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 // （probe 合成数据 u16 真形从未测到=参考阵 RAM 判死，审计器补上这一课）。
                 // 手术 = gemm 臂只收 i3_K>=i3_M 已验证形，down 落 gemv 保正确；核修
                 // （tile/emap/s1 窄 K 面）另行追。
-                (i3_K >= i3_M || tyl_i3_gemm_shape_any()) &&
+                // [真尺定案 2026-12-20 清晨] 旧「gate/up 全 ok 3e-7」= audit 跨轮假绿
+                // 判例作废（同 ctx 重跑 r1 的 y=gemm 值冒充 gemv，台账在册）。真尺 =
+                // GEMV 序 host ref（NMSE=2.1e-49 全绿定案）实测：down 形 gemm 件全红
+                // （8190/8192 行）且三进程逐位一致（app=replay r1=r2）=核确定性有罪。
+                // K>=M「已验证形」的免检声明失去证据基础——shape=any 不再跳过 K>=M 闸。
+                (i3_K >= i3_M) &&
                 i3_cols <= (long long)INT_MAX &&
                 backend_ctx->kernel_gemm_moe_iq3_xxs_f32 &&
                 backend_ctx->kernel_moe_i3x_tilebase &&
