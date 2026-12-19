@@ -280,6 +280,13 @@ int main(int argc, char ** argv) {
     run_case_family("E32G2epg16gu1K2", 32, 2, 16, 1, 2, 20000, 1, 1, 8, &tie_rows);
     run_case_family("E96G6epg16gu5K7", 96, 6, 16, 5, 7, 20000, 1, 0, 9, &tie_rows);
 
+    // [R2'-fix 2026-12-19] MiniCPM5-15B 无分组退化 pin 真形（E160/G1/epg160/gu1/K16，
+    // llama-graph.cpp pin_cp5）：app 真机崩溃暴露的金标盲区——GGUF 无分组元数据时
+    // app 侧 G=0（老代码在 op 构造即断言 abort），probe 手设 G=1 从未对拍过 app 实形。
+    // G=1 → stage2/3 恒过，语义须 == 无分组 plain sigmoid+bias top-K（graph-path 模拟）。
+    run_case_family("E160G1epg160gu1K16", 160, 1, 160, 1, 16, 20000, 0, 0, 11, &tie_rows);
+    run_case_family("E160G1epg160gu1K16_bq", 160, 1, 160, 1, 16, 20000, 1, 1, 12, &tie_rows);
+
     printf("\n== kernel-style 有序 argmax vs std::sort id 分歧行累计 = %d（信息项：仅有限值精确 tie 会分歧）\n", tie_rows);
     printf("== %d pass / %d fail ==\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

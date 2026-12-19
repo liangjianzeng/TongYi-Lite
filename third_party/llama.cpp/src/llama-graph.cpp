@@ -2641,8 +2641,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (fused_router) {
         // w_scale 原样下发：kernel/CPU 核心内按 (ws != 0 && ws != 1) 折算，
         // 与原路径「div 之后 scale」的两级舍入顺序一致
+        // [R2'-fix 2026-12-19] MiniCPM5 GGUF 无分组元数据（n_expert_groups=0）：老代码把
+        //   G=0 原样下发且 epg=n_expert/0 在 arm64 上 UDIV 得 0（不陷入）→ init 期即触
+        //   ggml.c:5526 GGML_ASSERT(n_expert == n_groups*epg) abort（app 真机定罪
+        //   2026-12-19 22:18，probe 手设 G=1 从未复现该面）。pin_cp5 语义=无分组退化：
+        //   显式 G=1、epg=E（核 stage2/3 恒过=plain sigmoid top-K，见上方 R2' 注释）。
+        const int64_t fused_g   = pin_cp5 ? 1 : (int64_t) hparams.n_expert_groups;
+        const int64_t fused_epg = pin_cp5 ? n_expert : n_expert / fused_g;
         ggml_tensor * fused = ggml_moe_topk_fused(ctx0, logits, exp_probs_b,
-                n_expert, hparams.n_expert_groups, n_expert / hparams.n_expert_groups,
+                n_expert, fused_g, fused_epg,
                 // [R2'] pin_cp5 显式 gu=1（无分组模型 n_group_used 默认 0 → 核内全 mask 坏）
                 pin_cp5 ? 1 : hparams.n_group_used, n_expert_used, w_scale);
         cb(fused, "ffn_moe_topk_fused", il);

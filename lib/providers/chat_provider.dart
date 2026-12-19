@@ -641,6 +641,11 @@ class ChatNotifier extends StateNotifier<bool> {
     List<String>? imagePaths,
     List<String>? attachmentPaths,
     String? audioPath,
+    // [测量口 2026-12-18] prefill 判据专用（measure_cmd 独传，UI 恒 null=零扰动）：
+    // 截断生成预算（修「反复写故事」浪费）+ 首 token 时戳回调（prefill=1K tok 首字
+    // 时间判据的直接来源，此前 measure 只有 tSendReturn=全程,decode 淹没 prefill）。
+    int? measureMaxTokens,
+    void Function()? onFirstToken,
   }) async {
     // 槽位门控 + 顶部同步占位（注册与检查之间无 await，防双开竞态）。
     // 路由未定时先按纯槽位计数预检；路由确定后再补「本地互斥」校验。
@@ -662,7 +667,9 @@ class ChatNotifier extends StateNotifier<bool> {
           imagePath: imagePath,
           imagePaths: imagePaths,
           attachmentPaths: attachmentPaths,
-          audioPath: audioPath);
+          audioPath: audioPath,
+          measureMaxTokens: measureMaxTokens,
+          onFirstToken: onFirstToken);
     } finally {
       _unregisterTurn(conversationId);
     }
@@ -1071,6 +1078,8 @@ class ChatNotifier extends StateNotifier<bool> {
     List<String>? imagePaths,
     List<String>? attachmentPaths,
     String? audioPath,
+    int? measureMaxTokens,   // [测量口] 透传自 sendMessage（UI 恒 null=零扰动）
+    void Function()? onFirstToken,
   }) async {
     // P2 聊天直达生图（用户 2026-11-10「做，马上」）：`/图 <提示词>` 客户端
     // 拦截，不进模型也不进工具循环——普通聊天/智能体模式同一入口。与智能体
@@ -1295,6 +1304,7 @@ class ChatNotifier extends StateNotifier<bool> {
                 imagePaths: localImages.isNotEmpty ? localImages : null,
                 audioPath: audioPath,
                 maxTokens:
+                    measureMaxTokens ??
                     1024, // on-device cap: large token budgets make long runs unbearable
                 temperature: 0.7,
                 topP: 0.9,
@@ -1335,7 +1345,12 @@ class ChatNotifier extends StateNotifier<bool> {
 
         var lastStreamSave = DateTime.now();
 
+        bool ftFired = false; // [测量口] 首 token 时戳（null 回调时零成本）
         await for (final token in tokenStream) {
+          if (!ftFired) {
+            ftFired = true;
+            onFirstToken?.call();
+          }
           if (token.isEmpty) continue;
 
           tokenCount++;
