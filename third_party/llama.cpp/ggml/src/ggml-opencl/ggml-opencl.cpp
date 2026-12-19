@@ -37710,6 +37710,7 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                                 std::vector<cl_int> perm_a((size_t)i3_cols);
                                 std::vector<cl_int> tb_a((size_t)(i3_E + 1));
                                 std::vector<cl_uint> pr_a((size_t)n_tile_max * 32);
+
                                 std::vector<float> x1_a((size_t)i3_tok * i3_K);
                                 std::vector<uint8_t> rw_a((size_t)i3_raw_nb);
                                 cl_int e_p = clEnqueueReadBuffer(backend_ctx->queue, i3_perm_sub, CL_TRUE, 0,
@@ -37756,6 +37757,25 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                                         GGML_LOG_WARN("ggml_opencl: [GEMM-DUMP] x1-layout: bsub 缓存件未命中(不可判)\n");
                                     }
                                 }
+                                // [死表续战刀 2026-12-20·修正] emap/tt 读取必须在 gemm 核
+                                // 入队之后（锚点=e_w 前）——此前放在核前读到 scatter 前零态。
+                                cl_int e_em = CL_SUCCESS, e_tt = CL_SUCCESS, e_ir = CL_SUCCESS;
+                                std::vector<cl_ushort> em_a((size_t)n_tile_max);
+                                cl_int tt_a = -1;
+                                std::vector<cl_int> idsr_a((size_t)i3_tok * i3_ids_row);
+                                // [dump4b] 权威 ids 区快照：extra2 基址+tilebase 实际使用的
+                                // 元素偏移（此前「行主序」语义全是 sp 自洽推断，无直接证据）。
+                                e_em = clEnqueueReadBuffer(backend_ctx->queue, em_b, CL_TRUE, 0,
+                                        em_a.size() * 2, em_a.data(), 0, NULL, NULL);
+                                e_tt = clEnqueueReadBuffer(backend_ctx->queue, tt_b, CL_TRUE, 0,
+                                        sizeof(cl_int), &tt_a, 0, NULL, NULL);
+                                e_ir = clEnqueueReadBuffer(backend_ctx->queue, extra2->data_device,
+                                        CL_TRUE, (cl_ulong)i3_ids_off * 4, idsr_a.size() * 4,
+                                        idsr_a.data(), 0, NULL, NULL);
+                                GGML_LOG_WARN("ggml_opencl: [GEMM-DUMP] ids-direct vs map: mis=%d | emap[0..3]=%u %u %u %u tt=%d(ntm=%u) e_em=%d e_tt=%d e_ir=%d\n",
+                                        (int)(ids_a ? [&]{ size_t m2=0; for (size_t q=0;q<idsr_a.size();++q) m2 += (ids_a[q]!=idsr_a[q]); return (int)m2; }() : -1),
+                                        (unsigned)em_a[0], (unsigned)em_a[1], (unsigned)em_a[2], (unsigned)em_a[3],
+                                        tt_a, (unsigned)n_tile_max, (int)e_em, (int)e_tt, (int)e_ir);
                                 cl_int e_w = clEnqueueReadBuffer(backend_ctx->queue, i3_raw_sub, CL_TRUE, 0,
                                         rw_a.size(), rw_a.data(), 0, NULL, NULL);
                                 // 权重导出保真闸(2026-12-20)：dump 的 SoA raw 区与 gemv 实际
@@ -37783,6 +37803,10 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                                     ok &= fwrite(sp, 4, (size_t)i3_K * n_tile_max * 32, f) == (size_t)i3_K * n_tile_max * 32;
                                     ok &= fwrite(x1_a.data(), 4, x1_a.size(), f) == x1_a.size();
                                     ok &= fwrite(rw_a.data(), 1, rw_a.size(), f) == rw_a.size();
+                                    // dump4b 尾追加（v1 读者只读前缀，向后兼容）
+                                    ok &= fwrite(em_a.data(), 2, em_a.size(), f) == em_a.size();
+                                    ok &= fwrite(&tt_a, 4, 1, f) == 1;
+                                    ok &= fwrite(idsr_a.data(), 4, idsr_a.size(), f) == idsr_a.size();
                                 }
                                 if (f) fclose(f);
                                 if (ids_a) clEnqueueUnmapMemObject(backend_ctx->queue, extra2->data_device, ids_a, 0, NULL, NULL);
