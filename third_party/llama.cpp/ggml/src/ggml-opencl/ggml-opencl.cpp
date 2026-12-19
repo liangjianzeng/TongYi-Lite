@@ -37718,10 +37718,59 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                                         tb_a.size() * 4, tb_a.data(), 0, NULL, NULL);
                                 cl_int e_r = clEnqueueReadBuffer(backend_ctx->queue, pr_b, CL_TRUE, 0,
                                         pr_a.size() * 4, pr_a.data(), 0, NULL, NULL);
+                                // 判例(2026-12-20)：b_org=offset+view_offs 是**字节**单位
+                                // （bsub 以 origin=b_org 直传即证）——此前 ×4 读偏 4 倍，
+                                // 重放 x1 全垃圾=「喂错输入 NMSE=1」假案的总根。
                                 cl_int e_x = clEnqueueReadBuffer(backend_ctx->queue, extra1->data_device, CL_TRUE,
-                                        (cl_ulong)b_org * 4, x1_a.size() * 4, x1_a.data(), 0, NULL, NULL);
+                                        (cl_ulong)b_org, x1_a.size() * 4, x1_a.data(), 0, NULL, NULL);
+                                // 判例(2026-12-20 x1 全错位案)：b_org 单位与 cl_buffer_region
+                                // origin 传法两处必须一致——先验「×4 版」是否与 reorder_b 的
+                                // bsub 同字节区（src1-check 全 mis=此路读错位置的铁证）。
+                                // 双候选对账(2026-12-20)：见上。x1 语义定案=列主序
+                                // float[K][tok]（src1 ne1==1 时 (k,t) 偏移 k*tok+t）——
+                                // ggml n_rows 打包判例，ne11 在此路径恒 1。
+                                cl_int e_x4 = CL_SUCCESS;
+                                {
+                                    std::vector<float> xb_a((size_t)i3_cols * i3_K);
+                                    cl_mem bsub_ro = nullptr;
+                                    const size_t b_sz_want = (size_t)i3_tok * (size_t)i3_ne11 * (size_t)i3_K * 4;
+                                    for (int ci = 0; ci < 160 && !bsub_ro; ++ci) {
+                                        auto & ce = backend_ctx->moe_b_cache[ci];
+                                        if (ce.sub && ce.src == extra1->data_device &&
+                                                ce.origin == (size_t)b_org && ce.size == b_sz_want) bsub_ro = ce.sub;
+                                    }
+                                    if (bsub_ro) {
+                                        e_x4 = clEnqueueReadBuffer(backend_ctx->queue, bsub_ro, CL_TRUE, 0,
+                                                xb_a.size() * 4, xb_a.data(), 0, NULL, NULL);
+                                        if (e_x4 == CL_SUCCESS) {
+                                            size_t mis = 0;
+                                            for (uint32_t slot = 0; slot < (uint32_t)i3_cols; ++slot) {
+                                                const uint32_t t = slot / (uint32_t)i3_used;
+                                                if ((int)t >= i3_tok) continue;
+                                                if (fabsf(xb_a[(size_t)slot * i3_K] - sp[(size_t)slot * i3_K]) > 1e-5f) ++mis;
+                                            }
+                                            GGML_LOG_WARN("ggml_opencl: [GEMM-DUMP] x1-layout: bsub 缓存件 vs s1 mis=%u/%u (0=bsub 区=s1 语义源)\n",
+                                                    (unsigned)mis, (unsigned)i3_cols);
+                                        }
+                                    } else {
+                                        GGML_LOG_WARN("ggml_opencl: [GEMM-DUMP] x1-layout: bsub 缓存件未命中(不可判)\n");
+                                    }
+                                }
                                 cl_int e_w = clEnqueueReadBuffer(backend_ctx->queue, i3_raw_sub, CL_TRUE, 0,
                                         rw_a.size(), rw_a.data(), 0, NULL, NULL);
+                                // 权重导出保真闸(2026-12-20)：dump 的 SoA raw 区与 gemv 实际
+                                // 消费的原始区逐位对账——b 侧定罪的前提，此前从未验过。
+                                {
+                                    std::vector<uint8_t> rw2_a(rw_a.size());
+                                    cl_int e_w2 = clEnqueueReadBuffer(backend_ctx->queue, i3_src0_raw,
+                                            CL_TRUE, (cl_ulong)i3_src0_off, rw2_a.size(), rw2_a.data(), 0, NULL, NULL);
+                                    size_t wmis = 0;
+                                    if (e_w2 == CL_SUCCESS) {
+                                        for (size_t i = 0; i < rw_a.size(); ++i) wmis += (rw_a[i] != rw2_a[i]);
+                                    } else { wmis = (size_t)-1; }
+                                    GGML_LOG_WARN("ggml_opencl: [GEMM-DUMP] weights-export fidelity: diff_bytes=%zu/%zu (0=导出=gemv 真读区)\n",
+                                            wmis, rw_a.size());
+                                }
                                 FILE * f = fopen(dp, "wb");
                                 bool ok = f && er == CL_SUCCESS && e_p == CL_SUCCESS && e_t == CL_SUCCESS &&
                                         e_r == CL_SUCCESS && e_x == CL_SUCCESS && e_w == CL_SUCCESS && ids_a;
