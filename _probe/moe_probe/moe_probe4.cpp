@@ -727,6 +727,21 @@ int main() {
         // K-scaling（R8 定罪）：K÷8 = dequant/FMA 量÷8、行数不变——时间线性跟 K 走
         // 即 dequant-ALU/FMA-bound（与权重/y 流量无关）。
         run_bench(ocl, GGML_TYPE_IQ3_XXS, 256, 512, 160, 16, 512, "I3X-K256-tok512-u16");
+        // [门0 dspark 定价 2026-12-19] accept 定价曲线：verify 批 tok∈{1,3,5,8,16}×真三形
+        // （draft 长度 k 的 spec-verify 每步 GPU 时延 = MTP 净收益定价的除数）。纯 timing
+        // 无参考阵（run_bench 契约）；MOE_PROBE_DRAWS=1 才跑（零扰动默认）。
+        if (getenv("MOE_PROBE_DRAWS")) {
+            const int toks[5] = { 1, 3, 5, 8, 16 };
+            for (int tk : toks) {
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "G0-gateup-tok%d", tk);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, tk, lbl);
+                snprintf(lbl, sizeof(lbl), "G0-down-tok%d", tk);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, tk, lbl);
+                snprintf(lbl, sizeof(lbl), "G0-up-tok%d", tk);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, tk, lbl);
+            }
+        }
         return 0;
     }
 
