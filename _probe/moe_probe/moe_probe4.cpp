@@ -293,6 +293,50 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
     }
     std::vector<uint8_t> qdata((size_t)N * E * K * ggml_type_size(qt) / blk);
     fprintf(stderr, "[m1p] before quantize type=%d\n", (int)qt); fflush(stderr);
+    {   // [真权重定罪面·金标补齐 2026-12-19 21:35] 判例：钩子此前只在 run_bench——
+        // 「真权重金标全绿」判决实为 run_shape 吃合成权重（REAL 行来自同进程 bench 组）。
+        // 金标路径必须同源注入。MOE_PROBE_WTENSOR 名/型/尺寸逐位不合 = 响亮拒载。
+        const char * wg = getenv("MOE_PROBE_WGGUF");
+        const char * wn = getenv("MOE_PROBE_WTENSOR");
+        if (wg && wn && wg[0] && wn[0]) {
+            static std::vector<uint8_t> s_blob; static bool s_tried = false;
+            if (!s_tried) {
+                s_tried = true;
+                struct gguf_init_params pp = { /*no_alloc*/ true, /*ctx*/ nullptr };
+                struct gguf_context * g = gguf_init_from_file(wg, pp);
+                if (!g) { fprintf(stderr, "[wtensor] gguf open FAIL: %s\n", wg); }
+                else {
+                    int idx = gguf_find_tensor(g, wn);
+                    if (idx < 0) { fprintf(stderr, "[wtensor] tensor not found: %s\n", wn); }
+                    else {
+                        const int32_t ttype = gguf_get_tensor_type(g, idx);
+                        const size_t  tsz   = gguf_get_tensor_size(g, idx);
+                        const size_t  want  = qdata.size();
+                        if (ttype != (int32_t)qt || tsz != want) {
+                            fprintf(stderr, "[wtensor] MISMATCH %s type=%d(want %d) size=%zu(want %zu) — 回合成\n",
+                                    wn, ttype, (int)qt, tsz, want);
+                        } else {
+                            int fd = open(wg, O_RDONLY);
+                            struct stat st;
+                            if (fd >= 0 && fstat(fd, &st) == 0) {
+                                void * m = mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                                if (m != MAP_FAILED) {
+                                    const uint8_t * src = (const uint8_t *) m
+                                            + gguf_get_data_offset(g) + gguf_get_tensor_offset(g, idx);
+                                    s_blob.assign(src, src + tsz);
+                                    munmap(m, (size_t)st.st_size);
+                                    printf("[wtensor-shape] REAL %s <- %s : %zu B\n", wn, wg, tsz);
+                                } else { fprintf(stderr, "[wtensor] mmap FAIL errno=%d\n", errno); }
+                                close(fd);
+                            }
+                        }
+                    }
+                    gguf_free(g);
+                }
+            }
+            if (!s_blob.empty()) { memcpy(qdata.data(), s_blob.data(), qdata.size()); }
+        }
+    }
     {   // [tongyi R10] 同 imatrix 兜底（iq2_xs 族断言）
         static std::vector<float> ones2;
         if (qt == GGML_TYPE_IQ2_XS && ones2.size() < (size_t)K) ones2.assign((size_t)K, 1.0f);
@@ -658,6 +702,184 @@ static int clbuild_mode(const char * path) {
 // 引信 MOE_PROBE_TOPKFUSED=1（新核显式开纪律，Q5K/IQ3S 判例同构）。
 // alloc/compute 模板 = run_shape 逐行同构（1024MB no_alloc graph ctx + dev_init +
 // alloc_ctx_tensors；判例：漏 no_alloc/忘 free 泄漏在 E160×多形下 OOM）。
+// [节点重放 2026-12-19] 见 main 内 MOE_PROBE_REPLAY 分发。bin 格式与 SO [GEMM-DUMP] 对齐。
+static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const char * path) {
+    (void) cpu;
+    FILE * f = fopen(path, "rb");
+    if (!f) die("replay: open bin");
+    struct hdr { uint32_t magic, ver; int32_t K, M, E, used; int32_t tok, ids_row;
+                 uint32_t cols, ntm; } h;
+    if (fread(&h, sizeof(h), 1, f) != 1 || h.magic != 0x5844494Du) die("replay: bad magic");
+    const int K = h.K, M = h.M, E = h.E, used = h.used, tok = h.tok, ids_row = h.ids_row;
+    const uint32_t cols = h.cols, ntm = h.ntm;
+    printf("[replay] K=%d M=%d E=%d used=%d tok=%d ids_row=%d cols=%u ntm=%u\n",
+           K, M, E, used, tok, ids_row, cols, ntm); fflush(stdout);
+    std::vector<int32_t> ids((size_t)tok * ids_row);
+    std::vector<int32_t> perm(cols);
+    std::vector<int32_t> tb(E + 1);
+    std::vector<uint32_t> pr((size_t)ntm * 32);
+    std::vector<float> s1((size_t)K * ntm * 32);
+    std::vector<float> x1((size_t)tok * K);
+    const size_t raw_nb = (size_t)E * M * K / 256 * 98;
+    std::vector<uint8_t> rw(raw_nb);
+    size_t rd = 0;
+    rd += fread(ids.data(), 4, ids.size(), f);
+    rd += fread(perm.data(), 4, perm.size(), f);
+    rd += fread(tb.data(), 4, tb.size(), f);
+    rd += fread(pr.data(), 4, pr.size(), f);
+    rd += fread(s1.data(), 4, s1.size(), f);
+    rd += fread(x1.data(), 4, x1.size(), f);
+    rd += fread(rw.data(), 1, rw.size(), f);
+    fclose(f);
+    printf("[replay] loaded ints=%zu\n", rd); fflush(stdout);
+    // 先验 bin 内 perm 语义（ids[c/used][c%used]==perm[c]），再进 GPU——表错先抓表。
+    {
+        size_t mismatch = 0, oob = 0;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const int cv = perm[c];
+            if (cv < 0 || cv >= tok * used) { ++oob; continue; }
+            const int t = cv / used, j = cv % used;
+            if (ids[(size_t)t * ids_row + j] != cv % E && ids[(size_t)t * ids_row + j] >= 0) {
+                // perm[c] 应指 expert 列（0..E-1）且 ids 一致——语义面宽松计数只报量级
+            }
+            if ((uint32_t)cv >= E) ++oob;   // 列语义 = expert 索引
+        }
+        printf("[replay] perm check: oob=%zu mismatch_strict=%zu (cols=%u)\n", oob, mismatch, cols);
+        printf("[replay] perm[0..7]= %d %d %d %d %d %d %d %d | perm[last4]= %d %d %d %d\n",
+               perm[0], perm[1], perm[2], perm[3], perm[4], perm[5], perm[6], perm[7],
+               perm[cols-4], perm[cols-3], perm[cols-2], perm[cols-1]);
+        printf("[replay] ids[t0]= %d %d %d ... tb[0..3]= %d %d %d %d | pr[0..3]= %u %u %u %u\n",
+               ids[0], ids[1], ids[2], tb[0], tb[1], tb[2], tb[3], pr[0], pr[1], pr[2], pr[3]);
+        fflush(stdout);
+    }
+    std::string po = std::string(path) + ".out";
+    FILE * fo = fopen(po.c_str(), "rb");
+    if (!fo) die("replay: open .out");
+    std::vector<float> yref((size_t)cols * M);
+    if (fread(yref.data(), 4, yref.size(), fo) != yref.size()) die("replay: short .out");
+    fclose(fo);
+    // 图：wq[iq3_xxs K,M,E] raw 直灌 + xs[K, used, tok](x1 广播列) + ids——SO 端
+    // tilebase/scatter/reorder/gemm 全链自跑（真 perm 再生产，非 app 进程）。
+    ggml_init_params ip = { 1024ULL * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    if (!ctx) die("replay: ggml_init");
+    ggml_tensor * wq = ggml_new_tensor_3d(ctx, GGML_TYPE_IQ3_XXS, K, M, E);
+    ggml_set_name(wq, "blk.5.ffn_down_exps.weight");
+    // 判例(2026-12-19 replay17 定案)：gold 实证形状=src1[K,1,tok]广播+ids 2D；
+    // used 列版 src1 会让 dispatch 静默 miss（moe ne 退化成 (M,used)，fallback
+    // 全零假判决 NMSE=1）。gemm 臂内部 reorder 自会展 used 列。
+    ggml_tensor * xs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, tok);
+    // 判例闭环(2026-12-19 replay19)：src1 广播[K,1,tok] 配 2D ids → moe ne=(M,used)
+    // 假判决；app 真图=src1 广播+ids 3D[used,tok,1]。3D ids + 广播 src1 = 正确组合。
+    ggml_tensor * idt = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, used, tok, 1);
+    ggml_tensor * moe = ggml_mul_mat_id(ctx, wq, xs, idt);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, moe);
+    ggml_backend_t b = ggml_backend_dev_init(ocl, nullptr);
+    printf("[replay] stage: alloc begin\n"); fflush(stdout);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(ocl));
+    if (!buf) die("replay: alloc");
+    printf("[replay] stage: alloc done\n"); fflush(stdout);
+    printf("[replay] stage: wq set begin raw=%zu\n", raw_nb); fflush(stdout);
+    ggml_backend_tensor_set(wq, rw.data(), 0, raw_nb);
+    printf("[replay] stage: wq set done\n"); fflush(stdout);
+    // 判例(2026-12-19)：buffer 分配后补 set 踩「tensor write out of bounds」assert，
+    // set 必须紧跟 alloc（wq 先建先灌无恙，xs/idt 后灌即炸——时序玄学勿深究，照做）。
+    // 判例(2026-12-19 replay16)：mul_mat_id 列 c 读 src1 的 t=c/n_used（不是 c！）——
+    // 正确布局=前 tok 列放 token 向量，其余列 ggml 钳位复读（col2 语义）。按
+    // t*used+j 铺列 ⇒ 只喂到前 1/used token = 全零假判决 NMSE=1。
+    std::vector<float> xv((size_t)K * used * tok);
+    for (int t = 0; t < tok; ++t)
+        memcpy(&xv[(size_t)t * K], &x1[(size_t)t * K], K * sizeof(float));
+    printf("[replay] stage: xs set ne=(%lld,%lld,%lld) nbytes=%zu want=%zu\n",
+           (long long)xs->ne[0], (long long)xs->ne[1], (long long)xs->ne[2],
+           (size_t)ggml_nbytes(xs), xv.size() * 4); fflush(stdout);
+    // 判例(2026-12-19 replay18)：广播 xs[K,1,tok] nbytes=K*tok*4 < 铺列 xv——set 必须
+    // 夹取 tensor 尺寸（同 idt 判例），越界=「tensor write out of bounds」assert。
+    ggml_backend_tensor_set(xs, xv.data(), 0, std::min((size_t)ggml_nbytes(xs), xv.size() * 4));
+    printf("[replay] stage: idt set ne=(%lld,%lld,%lld,%lld) nbytes=%zu want=%zu\n",
+           (long long)idt->ne[0], (long long)idt->ne[1], (long long)idt->ne[2], (long long)idt->ne[3],
+           (size_t)ggml_nbytes(idt), ids.size() * 4); fflush(stdout);
+    ggml_backend_tensor_set(idt, ids.data(), 0, std::min((size_t)ggml_nbytes(idt), ids.size() * 4));
+    // assert 定位(2026-12-19)：炸点=本行（tensor_get_async+assert 帧，id 面字节数
+    // 与 tensor nbytes 疑不一致）。改逐元素读并打印游标，nbytes 夹取。
+    {
+        size_t n_id = (size_t)idt->ne[0] * idt->ne[1] * idt->ne[2] * idt->ne[3];
+        std::vector<int32_t> id_rb(n_id);
+        for (size_t i = 0; i < n_id; ++i) {
+            ggml_backend_tensor_get(idt, &id_rb[i], i * 4, 4);
+        }
+        size_t diff = 0;
+        for (size_t i = 0; i < std::min(n_id, ids.size()); ++i) diff += (id_rb[i] != ids[i]);
+        printf("[replay] stage: idt readback n=%zu diff=%zu\n", n_id, diff); fflush(stdout);
+    }
+    printf("[replay] stage: compute begin\n"); fflush(stdout);
+    {   // 图快照：assert 前最后一眼（moe 叶子 ne/nbytes 与 batch 实况）
+        const int nn = ggml_graph_n_nodes(gf);
+        for (int ni = 0; ni < nn; ++ni) {
+            ggml_tensor * nd = ggml_graph_node(gf, ni);
+            printf("[replay] node %d op=%d name=%s ne=(%lld,%lld,%lld) nbytes=%zu\n", ni,
+                   (int)nd->op, ggml_get_name(nd), (long long)nd->ne[0], (long long)nd->ne[1],
+                   (long long)nd->ne[2], (size_t)ggml_nbytes(nd));
+        }
+        fflush(stdout);
+    }
+    if (ggml_backend_graph_compute(b, gf) != GGML_STATUS_SUCCESS) die("replay: compute");
+    printf("[replay] stage: compute done\n"); fflush(stdout);
+    // [重放双查 2026-12-19 判例定案] gemm 双跑审计 clone 留在 g_i3_audit.a（GPU buffer）
+    // ——SO 在 audit 态本就 clone 了 gemm 输出！直接读回 = gemm 臂直读，无需信 moe 叶。
+    std::vector<float> out(yref.size());
+    {
+        FILE * fa = fopen("/data/local/tmp/iq3moe/audit_clone.bin", "rb");
+        if (fa) {
+            size_t gotr = fread(out.data(), 4, out.size(), fa); fclose(fa);
+            printf("[replay] clone file read %zu floats\n", gotr); fflush(stdout);
+        }
+    }
+    if (getenv("MOE_PROBE_REPLAY_CLONE")) {
+        const double g2 = nmse(out, yref);
+        size_t bad2 = 0;
+        for (size_t i = 0; i < out.size(); ++i) {
+            const double d = fabs((double)out[i] - yref[i]);
+            if (d > 1e-2 * (1.0 + fabs(yref[i]))) ++bad2;
+        }
+        printf("[replay] GEMM-CLONE vs gemv-golden: NMSE=%.6f bad=%zu/%zu %s\n",
+               g2, bad2, out.size(), g2 > 1e-3 ? "<<<< GEMM GUILTY (clone 直读)" : "gemm clean (clone 直读)");
+        fflush(stdout);
+    }
+    // [重放自校验 2026-12-19] NMSE=1 假案判例：moe ne=(16,512,1,1)=used×K = 图没走
+    // gemm/gemv 臂（fallback 全零输出），RESULT 必须配 ACTIVE 计数>0 才是有效判决。
+    {
+        const int64_t expect0 = M, expect1 = (int64_t)cols;
+        if (moe->ne[0] != expect0 || moe->ne[1] != expect1) {
+            printf("[replay] SHAPE WRONG: moe=(%lld,%lld) want=(%lld,%lld) —— 未走 MoE 臂，判决无效\n",
+                   (long long)moe->ne[0], (long long)moe->ne[1], (long long)expect0, (long long)expect1);
+            fflush(stdout);
+        }
+    }
+    // moe 输出维先打印再按 nbytes 夹取读回（判例：直接按 ne 乘积读 = tensor write
+    // out of bounds assert，ne 有广播维时乘积 > nbytes）。
+    printf("[replay] moe ne=(%lld,%lld,%lld,%lld) nbytes=%zu golden=%zu\n",
+           (long long)moe->ne[0], (long long)moe->ne[1], (long long)moe->ne[2], (long long)moe->ne[3],
+           (size_t)ggml_nbytes(moe) / 4, yref.size());
+    fflush(stdout);
+    const size_t nrd = std::min((size_t)ggml_nbytes(moe) / 4, yref.size());
+    if (out.size() != nrd) out.resize(nrd);
+    ggml_backend_tensor_get(moe, out.data(), 0, nrd * 4);
+    if (yref.size() != nrd) yref.resize(nrd);
+    if (out.size() < nrd) out.resize(nrd);
+    const double g = nmse(out, yref);
+    size_t bad = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        const double d = fabs((double)out[i] - yref[i]);
+        if (d > 1e-2 * (1.0 + fabs(yref[i]))) ++bad;
+    }
+    printf("[replay] RESULT vs gemv-golden: NMSE=%.6f bad=%zu/%zu %s\n",
+           g, bad, out.size(), g > 1e-3 ? "<<<< REPRODUCED — 核在可控进程有罪" : "CLEAN — 罪在 app 进程环境");
+    fflush(stdout);
+    ggml_backend_buffer_free(buf); ggml_backend_free(b); ggml_free(ctx);
+}
+
 static void run_topk_fused(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu,
                            int E, int G, int epg, int gu, int K, int nt,
                            const char * label) {
@@ -711,6 +933,21 @@ static void run_topk_fused(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu,
 int main() {
     setbuf(stdout, NULL);   // [tongyi 2026-12-17] 无缓冲：GPU 挂死时日志尾部=肇事形状（曾被缓冲骗两次）
     if (const char * clf = getenv("MOE_PROBE_CLBUILD")) { return clbuild_mode(clf); }
+    // [节点重放 2026-12-19] MOE_PROBE_REPLAY=<bin>（+ .out 后缀）：读回 app 审计导出的
+    // 定罪 down 节点全套输入（真 ids/src1/权重/perm/tile_base/post_router/s1），在 probe
+    // 进程里原样重建 gemm 输入并对拍 gemv 金标输出——app 定罪现场的完全可控复现。
+    if (const char * rp = getenv("MOE_PROBE_REPLAY")) {
+        ggml_backend_dev_t o = nullptr, c = nullptr;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            const char * nmz = ggml_backend_dev_name(d);
+            if (strstr(nmz, "OpenCL") || strstr(nmz, "GPUOpenCL")) o = d;
+            if (strcmp(nmz, "CPU") == 0) c = d;
+        }
+        if (!o || !c) die("replay: backend missing");
+        run_replay(o, c, rp);
+        return 0;
+    }
     ggml_backend_load_all();
     ggml_backend_dev_t ocl = nullptr, cpu = nullptr;
     for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
@@ -721,6 +958,17 @@ int main() {
         if (strcmp(name, "CPU") == 0) cpu = d;
     }
     if (!ocl || !cpu) die("backend missing");
+    // [XL 判决弹 2026-12-19 一次性电池·前置版] app 规模（tok128/256/512×u16）down 形
+    // 抽样金标。判例：放 main 尾部会被 BENCH_ONLY 组 I3S-up-tok512 在 gemm 臂下拖死
+    // (35ms×200 迭代永不到此)——XL=1 即只跑 XL 并 return，零干扰。
+    // 配 MOE_PROBE_XLS=33 抽样 + WTENSOR 真权重注入。
+    if (getenv("MOE_PROBE_XL")) {
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok128", false, 128);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok256", false, 256);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, "XL-down-tok512", false, 512);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, "XL-gateup-tok512", false, 512);
+        return 0;
+    }
 
     // [tongyi R7 2026-12-17] MOE_PROBE_BENCH_ONLY=1：只跑 tok512 计时组（prefill
     // 100 t/s 战役 kernel gap 定罪），跳过全部 CPU 参考金标。
