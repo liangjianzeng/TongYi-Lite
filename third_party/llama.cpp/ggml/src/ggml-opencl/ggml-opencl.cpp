@@ -35661,6 +35661,9 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
 
     if (use_bin && ggml_cl_mul_mat_coopmat(backend_ctx, backend_ctx->kernel_gemm_noshuffle_q4_k_f32_coopmat,
             { extra0_q4_k->q, extra0_q4_k->s, extra0_q4_k->d, extra0_q4_k->dm }, src1, dst, K, M, N)) {
+        // [暗雷路标 2026-12-19 R8-DENSE-Q4K-TOK4] 一次性分支定罪日志（NMSE=20 归因）。
+        static bool w_c = false;
+        if (!w_c) { w_c = true; GGML_LOG_WARN("ggml_opencl: [DENSE-Q4K] branch=coopmat K=%d M=%d N=%d\n", K, M, N); }
         return;
     }
 
@@ -35672,6 +35675,8 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
                 warned = true;
             }
         }
+        static bool w_i = false;
+        if (!w_i) { w_i = true; GGML_LOG_WARN("ggml_opencl: [DENSE-Q4K] branch=bin_ila K=%d M=%d N=%d\n", K, M, N); }
         ggml_cl_mul_mat_q4_k_f32_adreno_ila(backend, src0, src1, dst);
         return;
     }
@@ -35936,6 +35941,9 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
             && ((N <= 2) ? backend_ctx->kernel_gemm_coopk_q4_k_q8_1_dp4a_c2
                          : backend_ctx->kernel_gemm_coopk_q4_k_q8_1_dp4a_c4) != nullptr) {
             const int    cols            = (N <= 2) ? 2 : 4;
+            // [暗雷路标 2026-12-19 R8-DENSE-Q4K-TOK4] 一次性分支定罪日志。
+            static bool w_n = false;
+            if (!w_n) { w_n = true; GGML_LOG_WARN("ggml_opencl: [DENSE-Q4K] branch=coopk_dp4a_narrow K=%d M=%d N=%d cols=%d\n", K, M, N, cols); }
             const size_t size_qa         = (size_t)cols * K * sizeof(cl_char);
             const size_t n_blocks_padded = (size_t)cols * (K / 32);
             const size_t size_qa_prev    = backend_ctx->prealloc_moe_qa.size;
@@ -36176,6 +36184,10 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
             CL_CHECK((q_img = clCreateImage(context, CL_MEM_READ_ONLY, &img_fmt, &img_desc, NULL, &err), err));
         }
 
+        {   // [暗雷路标 2026-12-19 R8-DENSE-Q4K-TOK4] generic 多列路一次性日志。
+            static bool w_g = false;
+            if (!w_g) { w_g = true; GGML_LOG_WARN("ggml_opencl: [DENSE-Q4K] branch=generic cok=%d r1=%d K=%d M=%d N=%d\n", (int)use_cok, (int)use_r1, K, M, N); }
+        }
         kernel = use_cok  ? backend_ctx->kernel_gemm_noshuffle_q4_k_f32_cok
                : use_r1   ? backend_ctx->kernel_gemm_noshuffle_q4_k_f32_r1
                : use_kimg ? backend_ctx->kernel_gemm_noshuffle_q4_k_f32_kimg
