@@ -935,7 +935,18 @@ static void run_replay(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, const cha
     rd += fread(s1.data(), 4, s1.size(), f);
     rd += fread(x1.data(), 4, x1.size(), f);
     rd += fread(rw.data(), 1, rw.size(), f);
+    // dump4b 尾追加：emap(ntm u16)+tt(i32)+ids_direct(tok*ids_row i32)——读到多少算多少
+    std::vector<uint16_t> em_dump((size_t)ntm, 0xFFFF);
+    int32_t tt_dump = -1;
+    std::vector<int32_t> ids_direct((size_t)tok * ids_row, -1);
+    size_t extra_rd = 0;
+    extra_rd += fread(em_dump.data(), 2, em_dump.size(), f);
+    extra_rd += fread(&tt_dump, 4, 1, f);
+    extra_rd += fread(ids_direct.data(), 4, ids_direct.size(), f);
     fclose(f);
+    printf("[replay] dump4b extra=%zu tt_dump=%d em_dump[0..3]=%u %u %u %u | ids_direct[t0]=%d %d %d\n",
+           extra_rd, tt_dump, em_dump[0], em_dump[1], em_dump[2], em_dump[3],
+           ids_direct[0], ids_direct[1], ids_direct[2]); fflush(stdout);
     printf("[replay] loaded ints=%zu\n", rd); fflush(stdout);
     {   // src1 语义自查(2026-12-20)：S1SELF 已证 s1[slot*K+k]=x[t*K+k]（t=slot/used）。
         // 若 x1 真是 [t][K] 行序，逐 slot 应全等。不等=x1 dump 语义/偏移错位（嫌疑：
