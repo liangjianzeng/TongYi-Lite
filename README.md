@@ -500,6 +500,9 @@ FFI 进程内推理，完全离线（飞行模式可验证）；与推理模型�
   **IQ3_S + Q5_K（2026-12-17 raw 直读收官，blk.27 清零＝MiniCPM5 专家全 GPU；Q5K 平反案
   HyperOS 级联非内核，K90 金标 9 形状×双审 NMSE=0 + buft-probe 747 行 0 CPU）**，
   **prefill fused GEMM 三路（2026-12-18 R11c：q6_K gemm+gemv 真机金标 0×6 转正默认开、
+  R9 iq3_xxs gemm **手术降级**〔2026-12-19 app QA 正确性定罪：ffn_down 窄 K 形（K512/M2048
+  u16）真数据算错 44/44，形门 `i3_K>=i3_M` 只收 gate/up 宽 K 形、down 落 gemv 保正确，
+  默认关 `ecf37d73`+手术 `53ad428c`，解禁须过 app 双跑审计〔`GGML_OPENCL_MOE_GEMM_AUDIT`〕〕、
   iq2_xs gemm 能力储备、R12 iq3_s gemm〔down×3 ≈4%，出生即坏案破案核，K90 金标 ACTIVE 铁证
   +三形 GPU NMSE≈0，默认关 `GGML_OPENCL_MOE_GEMM_IQ3S=1` 显式开待测量窗转正〕〔GGUF 权威普查：现模型无 iq2_xs/q6_K 专家，双路均为储备；
   现役 iq3_xxs/iq4_xs/iq3_s/q5_K 专家已全 GPU〕，急刹 `GGML_OPENCL_MOE_GEMM_Q6K=0`/`_IQ2XS=0`）**，

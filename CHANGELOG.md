@@ -8,7 +8,38 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **OpenCL MoE：R9 iq3_xxs gemm 正确性定罪与手术降级（2026-12-18 深夜～19）**：app QA
+  背靠背定罪（1.4K tok 故事理解题：gemm 开=答非所问 `"the"`/空、关=正解「老管理员」），
+  "UI 12s"战绩作废＝垃圾态提速；`GGML_OPENCL_MOE_GEMM` 撤回默认关（`ecf37d73`）后加
+  **手术形门 `i3_K >= i3_M`**（`53ad428c`）＝gemm 只收已验证宽 K 形（gate/up，审计
+  NMSE 3e-7），down 形 K512/M2048 u16（44/44 全崩，NMSE 2.5~9.8）落 gemv 保正确。
+  双驱动（830/E031.47 + 740/E031.41）probe 19 形合成金标全绿（含 u16-down 真形）→
+  嫌疑收窄真权重数据唯一未测轴，核修在册（tile/emap/s1 窄 K 面，解禁须过同形审计）。
+
 ### Added
+
+- **OpenCL MoE：app 内双跑审计器 + 定罪三连（2026-12-19）**：①`GGML_OPENCL_MOE_GEMM_AUDIT=1`
+  gemm 结果同队列 clone→fallthrough gemv→出口对拍，`[GEMM-AUDIT] name/shape/NMSE/bad/poison`
+  逐节点定罪（本轮定罪 ffn_down 44/44 的武器）；毒区实验（gemm 前目标区填 `0xDEADbeef`，
+  clone 毒残留率区分"写错地方/真算术错"）。②probe 真权重上机器：`MOE_PROBE_WGGUF`/
+  `MOE_PROBE_WTENSOR` 标准 gguf 读取器直读设备模型抽真量化字节灌入金标（合成数据三隐形面
+  补最后一面）。③`GGML_OPENCL_MOE_GEMM_SHAPE=any` 追凶调试键（默认=手术态）。④新金标形
+  `I3X-U16-down-tok64`（复刻 app down 真形，参考阵 4.3GB 可行域）。
+
+- **测量口升级（2026-12-19）**：measure ack 新增 `tFirstToken`（prefill 正式判据
+  tFirstToken−tLoadDone，1K tok ≤10s 可直测）+ 请求侧 `maxTokens` 截断（QA 轮不再全量
+  生成）。判例配套：conf 单行多 env=整行一键（applied 日志可验尸）、install 必见 Success。
+
+- **OpenCL dense q4_K 分支路标（门 0.5 前置，2026-12-19）**：`R8-DENSE-Q4K-TOK4`
+  （out-like q4K K2048/N8192/tok4 GPU NMSE=20.03，dspark spec-verify 前置雷）四候选路
+  （coopmat/bin_ila/coopk_dp4a_narrow/generic）一次性 WARN 路标落地（`e8096ec7`），
+  probe 重跑即点名凶手核。
+
+- **R5 双机金标（2211133C/Adreno740/E031.41.03.64）首启（2026-12-19）**：probe 七件套
+  建台（libomp NDK 补件 + vendor `libOpenCL.so.1` 软链判例），REAL/I3X/I4XS/BIG/U16 族
+  19 形 GPU NMSE=0；fused-topk 金标行欠账在册。
 
 - **OpenCL MoE：q6_K/iq2_xs gemm 双臂转正默认开（R11c 转正轮，2026-12-18）**：
   真机金标全绿（q6_K 双路六形 0×6 + i2x gemm 首真跑）后，两开关由"默认关显式开"
