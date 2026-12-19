@@ -154,6 +154,15 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     final nonce = (cmd['nonce'] ?? '').toString();
     final modelId = (cmd['modelId'] ?? '').toString();
     final prompt = (cmd['prompt'] ?? '').toString();
+    // [测量口 2026-12-18] prefill 判据轮：maxTokens=1 截断生成 + ack 记 tFirstToken
+    // （prefill ≈ tFirstToken - tLoadDone）。缺省/0 = 旧行为逐字节不变。
+    final maxTokens = cmd['maxTokens'] is num
+        ? (cmd['maxTokens'] as num).toInt()
+        : int.tryParse('${cmd['maxTokens']} ?? 0') ?? 0;
+    // [测量口 2026-12-19 R2'] newSession=true ⇒ 本发前新建会话再发送（判例：A/B 背靠背
+    // 6 发打同一会话，故事答案逐发滚进历史，pos 4451+ 时单发 decode 超 320s ack 窗，
+    // 且长上下文把 decode ms/字抬高——两臂都不公平。缺省=旧行为逐字节不变）。
+    final newSession = cmd['newSession'] == true || '${cmd['newSession']}' == '1';
     final timeoutMs = cmd['timeoutMs'] is num
         ? (cmd['timeoutMs'] as num).toInt()
         : int.tryParse('${cmd['timeoutMs']}') ?? _kDefaultTimeoutMs;
@@ -183,6 +192,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     String? error;
     int? tLoadDone;
     int? tSendReturn;
+    int? tFirstToken; // [测量口] 首 token 到达时戳（prefill 判据）
     try {
       if (modelId.isEmpty) {
         error = 'missing_model_id';
@@ -204,7 +214,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
           // 2) 发消息：会话 id / notifier 的取法照抄 home_screen
           //    （_setCurrentConversation + chatNotifierProvider.notifier）。
           //    路由（本地 / API / 智能体）由当前设置决定，与 UI 手动发送一致。
-          final conversationId = await _resolveConversationId();
+          final conversationId = await _resolveConversationId(forceNew: newSession);
           if (conversationId.isEmpty) {
             error = 'no_conversation';
           } else {
@@ -215,7 +225,9 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
               try {
                 await ref
                     .read(chatNotifierProvider.notifier)
-                    .sendMessage(conversationId, prompt)
+                    .sendMessage(conversationId, prompt,
+                        measureMaxTokens: maxTokens > 0 ? maxTokens : null,
+                        onFirstToken: () => tFirstToken ??= _nowMs())
                     .timeout(Duration(milliseconds: remain));
                 tSendReturn = _nowMs();
                 ok = true;
@@ -241,6 +253,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         tCmdSeen: tCmdSeen,
         tLoadDone: tLoadDone,
         tSendReturn: tSendReturn,
+        tFirstToken: tFirstToken,
         error: error,
         backend: backendOverride,
         nonce: nonce,
@@ -299,13 +312,19 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
   /// 没有（还没进过首页 / 列表为空）就按 `_initConversation` 那套先
   /// ensureLoaded、空则建一条，再镜像进 [currentConversationIdProvider]
   /// （同 `_setCurrentConversation`，保持「哪一串是当前会话」只有一个真源）。
-  Future<String> _resolveConversationId() async {
+  Future<String> _resolveConversationId({bool forceNew = false}) async {
     if (!mounted) return '';
-    final existing = ref.read(currentConversationIdProvider);
-    if (existing != null && existing.isNotEmpty) return existing;
+    if (!forceNew) {
+      final existing = ref.read(currentConversationIdProvider);
+      if (existing != null && existing.isNotEmpty) return existing;
+    }
 
     final notifier = ref.read(conversationsProvider.notifier);
     await notifier.ensureLoaded();
+    if (forceNew) {
+      // [R2'] 每发钉死上下文=基线口径（无历史），列表头插即最新（见 create 惯用法）
+      await notifier.create();
+    }
     var conversations = ref.read(conversationsProvider);
     if (conversations.isEmpty) {
       await notifier.create();
@@ -326,6 +345,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     required int tCmdSeen,
     int? tLoadDone,
     int? tSendReturn,
+    int? tFirstToken,
     String? error,
     String? backend,
     String nonce = '',
@@ -342,6 +362,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         'tCmdSeen': tCmdSeen,
         'tLoadDone': tLoadDone,
         'tSendReturn': tSendReturn,
+        'tFirstToken': tFirstToken,
         'error': error,
         'backend': backend,
         'nonce': nonce,
