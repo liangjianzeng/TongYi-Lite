@@ -3111,6 +3111,10 @@ struct InferenceEngine {
                     // path's decode-only timer, whose excluded sampler/emit cost
                     // is negligible).
                     t_start = std::chrono::high_resolution_clock::now();
+                    // 门0 分相账时点（声明提在循环顶：draft 段有条件跳过，
+                    // 变量若声明在 if 内则 verify/sample 相跨作用域不可见）
+                    std::chrono::high_resolution_clock::time_point
+                        t_ph0 = t_start, t_ph1 = t_start, t_ph2 = t_start, t_ph3 = t_start;
                     // 1) generate a fresh draft from the MTP head
                     // （mtp_spec_dead：草稿引擎连续空产已被判死，跳过整个
                     // draft+seq_rm 段，verify 退化为 n_draft=0 的普通解码。）
@@ -3132,7 +3136,12 @@ struct InferenceEngine {
                                 // batch. Keep the block full until acceptance really
                                 // collapses, then halve the verify batch instead of
                                 // throwing away the paid forward.
-                                mtp_adaptive_max = (rate >= 0.35f) ? n_draft_max :
+                                // 探针（2026-12-20 门0字节账）：conf 里
+                                // GGML_DSPARK_FORCE_BUDGET=1 钉住满预算，测
+                                // accept@L7 与 verify 行成本弹性，判"固定开销
+                                // 主导 vs 行成本主导"。仅诊断用，不参与产品语义。
+                                mtp_adaptive_max = getenv("GGML_DSPARK_FORCE_BUDGET") ? n_draft_max :
+                                                   (rate >= 0.35f) ? n_draft_max :
                                                    (rate >= 0.20f) ? std::max(2, n_draft_max / 2) : 1;
                             }
                             LOGI("[%s] adaptive n_draft=%d (accept_rate=%.2f)", driver_tag,
@@ -3150,7 +3159,9 @@ struct InferenceEngine {
                             /*.prompt   =*/ &mtp_prompt_tgt,
                             /*.result   =*/ &draft,
                         };
+                        t_ph0 = std::chrono::high_resolution_clock::now();
                         common_speculative_draft(mtp_spec);
+                        t_ph1 = std::chrono::high_resolution_clock::now();
                         LOGI("[%s] drafted %zu tokens", driver_tag, draft.size());
                         reportSpecLog("[%s] drafted %zu tokens", driver_tag, draft.size());
                         if (draft.empty()) {
@@ -3198,6 +3209,7 @@ struct InferenceEngine {
                     }
                     LOGI("[%s] verify batch: id_last=%d n_past=%d n_draft=%zu", driver_tag, mtp_id_last, mtp_n_past - 1, draft.size());
                     const int dec_ret = safe_decode(context, batch_tgt);
+                    t_ph2 = std::chrono::high_resolution_clock::now();
                     t_end = std::chrono::high_resolution_clock::now();
                     if (dec_ret != 0) {
                         LOGE("[%s] llama_decode failed ret=%d at n_past=%d", driver_tag, dec_ret, mtp_n_past - 1);
@@ -3223,6 +3235,17 @@ struct InferenceEngine {
 
                     // 4) sample the target logits, accept as many drafts as match
                     auto ids = common_sampler_sample_and_accept_n(mtp_smpl, context, draft);
+                    {
+                        // 门0 分相账：一轮 = draft前向 + verify批量 + 采样接受，
+                        // 三相毫秒各打一份，判 885ms/轮 花在哪相。
+                        t_ph3 = std::chrono::high_resolution_clock::now();
+                        LOGI("[%s] phase-ms: draft=%lld verify=%lld sample=%lld n_draft=%zu",
+                             driver_tag,
+                             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t_ph1 - t_ph0).count(),
+                             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t_ph2 - t_ph1).count(),
+                             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t_ph3 - t_ph2).count(),
+                             draft.size());
+                    }
                     LOGI("[%s] sampled ids.size=%zu draft.size=%zu", driver_tag, ids.size(), draft.size());
                     if (ids.empty()) break;
                     common_speculative_accept(mtp_spec, seq_id, (uint16_t)(ids.size() - 1));
