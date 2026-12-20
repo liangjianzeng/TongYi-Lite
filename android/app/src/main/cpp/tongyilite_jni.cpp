@@ -1140,6 +1140,19 @@ struct InferenceEngine {
             // head lands on the first-registered iGPU (OpenCL) while the
             // target lives on Vulkan, splitting the KV/injection path.
             draft_params.devices = model_params.devices;
+            // 判卷探针（2026-12-20 accept 塌方案）：conf 写 TONGYILITE_DSPARK_DRAFT_CPU=1
+            // 把 draft 整头钉 CPU——accept 回升 → GPU 侧 bf16(f16-stored) 数值畸变定罪；
+            // 不动 → 图谱接线路径问题。仅诊断用。
+            if (getenv("TONGYILITE_DSPARK_DRAFT_CPU")) {
+                LOGI("dspark draft pinned to CPU (accept decisor probe)");
+                draft_params.n_gpu_layers = 0;
+                draft_params.devices = nullptr;
+            } else if (getenv("TONGYILITE_DSPARK_NGL")) {
+                // 逐层判卷旋钮（2026-12-20 q8 后 accept 仍 0.053 → 畸变在激活算子链）：
+                // conf 写 TONGYILITE_DSPARK_NGL=0/1/2 分层放 GPU，二分首个畸变层。
+                draft_params.n_gpu_layers = atoi(getenv("TONGYILITE_DSPARK_NGL"));
+                LOGI("dspark draft n_gpu_layers override = %d (probe)", draft_params.n_gpu_layers);
+            }
             draft_model = llama_model_load_from_file(draft_path, draft_params);
             if (!draft_model) {
                 LOGE("Failed to load dspark draft model -> dspark disabled");
@@ -3239,12 +3252,22 @@ struct InferenceEngine {
                         // 门0 分相账：一轮 = draft前向 + verify批量 + 采样接受，
                         // 三相毫秒各打一份，判 885ms/轮 花在哪相。
                         t_ph3 = std::chrono::high_resolution_clock::now();
-                        LOGI("[%s] phase-ms: draft=%lld verify=%lld sample=%lld n_draft=%zu",
+                        char d0p[24] = "", t0p[24] = "";
+                        if (!draft.empty()) {
+                            int n = llama_token_to_piece(vocab, draft[0], d0p, sizeof(d0p), 0, true);
+                            if (n < 0) snprintf(d0p, sizeof(d0p), "<ctl:%d>", draft[0]);
+                        }
+                        if (!ids.empty()) {
+                            int n = llama_token_to_piece(vocab, ids[0], t0p, sizeof(t0p), 0, true);
+                            if (n < 0) snprintf(t0p, sizeof(t0p), "<ctl:%d>", ids[0]);
+                        }
+                        LOGI("[%s] phase-ms: draft=%lld verify=%lld sample=%lld n_draft=%zu cmp: d0='%s'(id=%d) t0='%s'(id=%d) hit=%d",
                              driver_tag,
                              (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t_ph1 - t_ph0).count(),
                              (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t_ph2 - t_ph1).count(),
                              (long long)std::chrono::duration_cast<std::chrono::milliseconds>(t_ph3 - t_ph2).count(),
-                             draft.size());
+                             draft.size(), d0p, draft.empty() ? -1 : draft[0], t0p, ids.empty() ? -1 : ids[0],
+                             (!draft.empty() && !ids.empty() && draft[0] == ids[0]) ? 1 : 0);
                     }
                     LOGI("[%s] sampled ids.size=%zu draft.size=%zu", driver_tag, ids.size(), draft.size());
                     if (ids.empty()) break;
