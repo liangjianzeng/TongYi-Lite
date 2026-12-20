@@ -645,6 +645,10 @@ class ChatNotifier extends StateNotifier<bool> {
     // 截断生成预算（修「反复写故事」浪费）+ 首 token 时戳回调（prefill=1K tok 首字
     // 时间判据的直接来源，此前 measure 只有 tSendReturn=全程,decode 淹没 prefill）。
     int? measureMaxTokens,
+    // [测量口 2026-12-20 dspark 门 1/2] 采样温度覆盖（measure_cmd 独传，UI 恒 null=
+    // 零扰动）：on-device 路此前硬编码 0.7，官方 dspark accept 牌面是 greedy 口径，
+    // temp=0.7 下 top_k/top_p/temperature 链把 accept 压成黑红（判例在册）。
+    double? measureTemp,
     void Function()? onFirstToken,
   }) async {
     // 槽位门控 + 顶部同步占位（注册与检查之间无 await，防双开竞态）。
@@ -669,6 +673,7 @@ class ChatNotifier extends StateNotifier<bool> {
           attachmentPaths: attachmentPaths,
           audioPath: audioPath,
           measureMaxTokens: measureMaxTokens,
+          measureTemp: measureTemp,
           onFirstToken: onFirstToken);
     } finally {
       _unregisterTurn(conversationId);
@@ -1079,6 +1084,7 @@ class ChatNotifier extends StateNotifier<bool> {
     List<String>? attachmentPaths,
     String? audioPath,
     int? measureMaxTokens,   // [测量口] 透传自 sendMessage（UI 恒 null=零扰动）
+    double? measureTemp,     // [测量口 2026-12-20] 温度覆盖，同上零扰动约定
     void Function()? onFirstToken,
   }) async {
     // P2 聊天直达生图（用户 2026-11-10「做，马上」）：`/图 <提示词>` 客户端
@@ -1306,7 +1312,7 @@ class ChatNotifier extends StateNotifier<bool> {
                 maxTokens:
                     measureMaxTokens ??
                     1024, // on-device cap: large token budgets make long runs unbearable
-                temperature: 0.7,
+                temperature: measureTemp ?? 0.7,
                 topP: 0.9,
               );
         }

@@ -166,6 +166,12 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     // 6 发打同一会话，故事答案逐发滚进历史，pos 4451+ 时单发 decode 超 320s ack 窗，
     // 且长上下文把 decode ms/字抬高——两臂都不公平。缺省=旧行为逐字节不变）。
     final newSession = cmd['newSession'] == true || '${cmd['newSession']}' == '1';
+    // [测量口 2026-12-20 dspark 门 1/2] temp 覆盖：on-device 路硬编码 0.7（chat_provider
+    // :1309），官方 accept 牌面是 greedy 口径——不设 0 无法逐 token 等值对拍。
+    // 缺省 = 旧行为逐字节不变。
+    final double? tempOverride = cmd['temp'] is num
+        ? (cmd['temp'] as num).toDouble()
+        : double.tryParse('${cmd['temp']}');
     final timeoutMs = cmd['timeoutMs'] is num
         ? (cmd['timeoutMs'] as num).toInt()
         : int.tryParse('${cmd['timeoutMs']}') ?? _kDefaultTimeoutMs;
@@ -184,6 +190,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     // 的 draft 判定链（目录声明/文件完整/尺寸≥99%）原样生效。缺省 = 跟随用户设置，
     // 旧行为逐字节不变。
     final dsparkRaw = (cmd['dspark'] ?? '').toString().trim().toLowerCase();
+    final bool dsparkOverride = dsparkRaw == '1' || dsparkRaw == 'true' ||
+        dsparkRaw == '0' || dsparkRaw == 'false';
     if (dsparkRaw == '1' || dsparkRaw == 'true' || dsparkRaw == '0' || dsparkRaw == 'false') {
       final dsparkOn = dsparkRaw == '1' || dsparkRaw == 'true';
       final sp = ref.read(settingsProvider.notifier);
@@ -219,7 +227,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         // 1) 加载模型（同模型已加载时 loadModel 内部直接返回 true；
         //    带 backend 覆盖时先卸载强制走新后端，见脚本头注释）。
         final loaded =
-            await _loadModel(modelId, deadline, backendOverride: backendOverride);
+            await _loadModel(modelId, deadline,
+                backendOverride: backendOverride, forceReload: dsparkOverride);
         if (loaded == null) {
           error = 'load_timeout';
         } else if (!loaded) {
@@ -242,6 +251,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
                     .read(chatNotifierProvider.notifier)
                     .sendMessage(conversationId, prompt,
                         measureMaxTokens: maxTokens > 0 ? maxTokens : null,
+                        measureTemp: tempOverride,
                         onFirstToken: () => tFirstToken ??= _nowMs())
                     .timeout(Duration(milliseconds: remain));
                 tSendReturn = _nowMs();
@@ -301,14 +311,15 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
   /// [backendOverride] 非空时先卸载当前模型再加载（loadModel 同模型短路会
   /// 绕过后端切换），后端只影响本次加载、不读写用户设置。
   Future<bool?> _loadModel(String modelId, int deadline,
-      {String? backendOverride}) async {
+      {String? backendOverride, bool forceReload = false}) async {
     if (!mounted) return null;
     final manager = ref.read(modelManagerProvider.notifier);
     while (manager.isBusy) {
       if (_nowMs() >= deadline || !mounted) return null;
       await Future<void>.delayed(_kBusyRetryInterval);
     }
-    if (backendOverride != null && ref.read(modelManagerProvider).isLoaded) {
+    if ((backendOverride != null || forceReload) &&
+        ref.read(modelManagerProvider).isLoaded) {
       debugPrint('[measure] backend=$backendOverride → 卸载当前模型强制重载');
       await manager.unloadModel();
     }
