@@ -39,6 +39,9 @@ import '../providers/index.dart'
         conversationsProvider,
         currentConversationIdProvider,
         modelManagerProvider;
+// settingsProvider 在 settings_provider.dart 定义、index.dart 未 re-export（上轮
+// 判例：只加 show 不加 import = 静默 invisible，编译才炸）——直接具名导入。
+import '../providers/settings_provider.dart' show settingsProvider;
 
 /// 命令 / 回执目录：与模型清单、vk_flags.conf 同一外部目录（App 已有读写权限）。
 const String kMeasureDir = '/storage/emulated/0/TongYiLite';
@@ -176,6 +179,18 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
       'cpu' => 'cpu',
       _ => 'invalid',
     };
+    // [测量口 2026-12-20 dspark 点火] dspark='1'/'0' 显式覆盖双开关（全局总闸 +
+    // 该模型卡片闸）并走官方 setter 持久化——与 UI 手拨逐字节同语义，model_provider
+    // 的 draft 判定链（目录声明/文件完整/尺寸≥99%）原样生效。缺省 = 跟随用户设置，
+    // 旧行为逐字节不变。
+    final dsparkRaw = (cmd['dspark'] ?? '').toString().trim().toLowerCase();
+    if (dsparkRaw == '1' || dsparkRaw == 'true' || dsparkRaw == '0' || dsparkRaw == 'false') {
+      final dsparkOn = dsparkRaw == '1' || dsparkRaw == 'true';
+      final sp = ref.read(settingsProvider.notifier);
+      await sp.setEnableDsparkFeature(dsparkOn);
+      if (modelId.isNotEmpty) await sp.setEnableDspark(modelId, dsparkOn);
+      debugPrint('[measure] dspark override=$dsparkOn (model=$modelId)');
+    }
     debugPrint('[measure] cmd tag=$tag nonce=$nonce model=$modelId '
         'promptChars=${prompt.length} timeoutMs=$timeoutMs '
         'backend=${backendOverride ?? '(settings)'}');
