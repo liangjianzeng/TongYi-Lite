@@ -195,6 +195,10 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     if (dsparkRaw == '1' || dsparkRaw == 'true' || dsparkRaw == '0' || dsparkRaw == 'false') {
       final dsparkOn = dsparkRaw == '1' || dsparkRaw == 'true';
       final sp = ref.read(settingsProvider.notifier);
+      // 判例（2026-12-20 冷启动覆盖被吞）：不先 ensureLoaded 就写，启动期异步
+      // _load 完成时会把这份覆盖连新带旧一起 state= 整体盖掉（settings_provider:38
+      // 首帧加载竞态闸对所有落盘入口强制，测量口独漏）。
+      await sp.ensureLoaded();
       await sp.setEnableDsparkFeature(dsparkOn);
       if (modelId.isNotEmpty) await sp.setEnableDspark(modelId, dsparkOn);
       debugPrint('[measure] dspark override=$dsparkOn (model=$modelId)');
