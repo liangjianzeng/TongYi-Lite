@@ -2,6 +2,7 @@
 
 #include "ggml-alloc.h"
 #include "ggml.h"
+#include "ggml-opencl.h"   // [dspark] ggml_backend_opencl_buft_is_svm (bank gate)
 #include "gguf.h"
 #include "llama-hparams.h"
 #include "llama.h"
@@ -2232,12 +2233,120 @@ bool llama_model_loader::load_all_data(
                 }
             }
         }
+    // [dspark 2026-12-20 bf16-bank fix] The dspark OpenCL-SVM bank (fd_bo
+    // persistent-map) has is_host=true, so loaders write RAW GGUF bytes into the
+    // GPU-visible pool with no per-tensor hook — a BF16 tensor lands as raw bf16
+    // bits while every "bf16 treated as f16" kernel (mul_mat src0 reinterpret,
+    // cpy/repeat/sigmoid f16-kernel reuse) decodes them with f16 semantics.
+    // Measured consequence: the DSpark head's 39 bf16 tensors produced garbage
+    // logits on GPU (accept_rate 0.05-0.15) vs identical draft pinned to CPU
+    // (accept_rate 0.43). Normalize at the single choke point right after all
+    // tensor bytes have landed: convert bf16 -> true f16 IN PLACE (same 2B/elem,
+    // so nb[]/offsets are untouched) and flip the declared type to F16, which
+    // also lifts GET_ROWS (markov_w1) into the native-f16 GPU whitelist.
+    // Tensors on CPU/mmap host buffers are deliberately left alone — CPU kernels
+    // decode bf16 correctly, and mmap pages may be shared read-only.
+    int bf16_total = 0, bf16_converted = 0, n_tensors_ctx = 0;
+    int n_bf16_null = 0;
+    long long hist_bf16 = 0, hist_f16 = 0, hist_f32 = 0, hist_q = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        ++n_tensors_ctx;
+        if (t->type == GGML_TYPE_BF16) {
+            ++bf16_total;
+            ++hist_bf16;
+            if (!t->data) {
+                ++n_bf16_null;
+            }
+        } else if (t->type == GGML_TYPE_F16) {
+            ++hist_f16;
+        } else if (t->type == GGML_TYPE_F32) {
+            ++hist_f32;
+        } else if (ggml_is_quantized(t->type)) {
+            ++hist_q;
+        }
+    }
+    LLAMA_LOG_ERROR("%s: [load-summary] gguf_tensors=%lld ctx_tensors=%d bf16=%lld(f32? no, null=%d) f16=%lld f32=%lld quant=%lld\n",
+                    __func__, (long long) gguf_get_n_tensors(metadata), n_tensors_ctx, hist_bf16, n_bf16_null,
+                    hist_f16, hist_f32, hist_q);
+    for (ggml_backend_buffer_t buf : bufs) {
+        if (!buf) {
+            continue;
+        }
+        const bool is_host = ggml_backend_buffer_is_host(buf);
+        ggml_backend_dev_t bdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+        const char * dev_name = "<none>";
+        if (bdev) {
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(bdev, &props);
+            dev_name = props.name ? props.name : "<null>";
+        }
+        char * base = (char *) ggml_backend_buffer_get_base(buf);
+        const size_t bsize = ggml_backend_buffer_get_size(buf);
+        // count bf16 tensors living in this buffer (data-pointer range match)
+        int in_buf = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_BF16 || !t->data) {
+                continue;
+            }
+            char * tp = (char *) t->data;
+            if (tp >= base && tp < base + bsize) {
+                ++in_buf;
+            }
+        }
+        if (bf16_total && in_buf) {
+            LLAMA_LOG_ERROR("%s: [bf16-probe] buf dev=%s is_host=%d size=%.1fMiB holds %d/%d bf16 tensors\n",
+                            __func__, dev_name, is_host ? 1 : 0, bsize / 1048576.0, in_buf, bf16_total);
+        }
+        if (!is_host || !in_buf) {
+            continue;
+        }
+        // the dspark bank buft is the only OpenCL buffer that is host-addressable
+        // [dspark 2026-12-20 fix] the SVM bank's buft_get_device() returns NULL
+        // (SVM bufts report no device), so the old dev==OpenCL gate never fired
+        // and the 39 dspark bf16 weights landed as raw bf16 bits in the
+        // GPU-visible bank — every f16-decoding kernel then read them as junk
+        // (host x86 CPU=0.5 / CUDA=0.5 / device OpenCL=0.07 three-arm diff).
+        // Use the exported SVM predicate instead of device identity.
+        GGML_UNUSED(bdev);
+        if (!ggml_backend_opencl_buft_is_svm(ggml_backend_buffer_get_type(buf))) {
+            continue;
+        }
+        int elements = 0;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_BF16 || !t->data) {
+                continue;
+            }
+            char * tp = (char *) t->data;
+            if (tp < base || tp >= base + bsize) {
+                continue;
+            }
+            const int64_t nelem = ggml_nelements(t);
+            uint16_t * bits = (uint16_t *) tp;
+            for (int64_t i = 0; i < nelem; i++) {
+                // bf16 bits are the top 16 bits of the fp32 value
+                const float v = ggml_bf16_to_fp32(*(const ggml_bf16_t *) &bits[i]);
+                bits[i] = ggml_fp32_to_fp16(v);
+            }
+            t->type = GGML_TYPE_F16;
+            ++bf16_converted;
+            elements += (int) (nelem & 0x7fffffff);
+        }
+        LLAMA_LOG_ERROR("%s: [bf16-probe] normalized %d bf16 tensors (%d elems) on OpenCL host bank -> f16\n",
+                        __func__, bf16_converted, elements);
+    }
+    if (bf16_total && !bf16_converted) {
+        LLAMA_LOG_ERROR("%s: [bf16-probe] WARNING: %d bf16 tensors present but none normalized\n",
+                        __func__, bf16_total);
+    }
+
+
         if (progress_callback) {
             // Even though the model is done loading, we still honor
             // cancellation since we need to free allocations.
             return progress_callback(1.0f, progress_callback_user_data);
         }
     }
+
 
     return true;
 }

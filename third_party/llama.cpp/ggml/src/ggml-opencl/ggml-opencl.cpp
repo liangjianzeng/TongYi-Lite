@@ -14297,8 +14297,17 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             const char * e = getenv("GGML_OPENCL_NODEDUMP");
             return e && e[0] == '1';
         }();
+        // [dspark 2026-12-20] NODEDUMP_SMALL=1：只 dump 节点数 < 400 的图——dspark
+        // draft 的 block 图（2 stage + markov）约 150 节点，target 的 48 层 verify/
+        // decode 图 >1200 节点，天然分离；此前 4000-cap 被 target 吃光导致 draft 侧
+        // 一行都抓不到。
+        static const bool nodedump_small = [] {
+            const char * e = getenv("GGML_OPENCL_NODEDUMP_SMALL");
+            return e && e[0] == '1';
+        }();
+        const bool nodedump_graph_ok = !nodedump_small || cgraph->n_nodes < 400;
         static int nodedump_cnt = 0;
-        if (nodedump_en && nodedump_cnt < 4000 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node)) {
+        if (nodedump_en && nodedump_graph_ok && nodedump_cnt < 200000 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node)) {
             ++nodedump_cnt;
             const size_t nb = ggml_nbytes(node);
             std::vector<float> host(nb / sizeof(float));
@@ -15845,6 +15854,16 @@ static bool ggml_opencl_supports_op_inner(ggml_backend_dev_t dev, const struct g
             if (op->src[0]->type == GGML_TYPE_F16) {
                 return true;
             } else if (op->src[0]->type == GGML_TYPE_BF16) {
+                // [dspark 判卷探针 2026-12-20] conf GGML_OPENCL_BF16_CPU=1 把 bf16
+                // MUL_MAT 钉 CPU——若 accept 从 0.05x 回升到 ~0.43，定罪 GPU 对
+                // bf16 字节（f16 位读法）的畸变；不动则畸变在激活/其它算子。
+                static const bool tyl_bf16_cpu = [] {
+                    const char * e = getenv("GGML_OPENCL_BF16_CPU");
+                    return e && e[0] == '1';
+                }();
+                if (tyl_bf16_cpu) {
+                    return false;
+                }
                 return true;
             } else if (op->src[0]->type == GGML_TYPE_F32) {
                 return op->src[1]->type == GGML_TYPE_F32;
@@ -16024,6 +16043,14 @@ static bool ggml_opencl_supports_op_inner(ggml_backend_dev_t dev, const struct g
                 return e && e[0] == '1';
             }();
             if (a7x_moe_id_cpu) {
+                return false;
+            }
+            // [dspark 2026-12-20 定罪判卷] bf16 权重的 MUL_MAT_ID（dspark/dflash 草稿头
+            // 的 MoE up/gate/down_exps）在 Adreno 上产出畸变：GPU 路 accept 0.223(code)，
+            // 仅这一族钉 CPU 即回 0.470（=宿主 CPU 官方口径 0.507，draft 仍 216ms 官方牌速）。
+            // 数值 bug 在内核侧（形状类未定），产品路由先钉 CPU；env=1 可放行回 GPU 侦查。
+            if (op->src[0] && op->src[0]->type == GGML_TYPE_BF16 &&
+                ![] { const char * e = getenv("GGML_OPENCL_MOE_ID_BF16_GPU"); return e && e[0] == '1'; }()) {
                 return false;
             }
             // [tongyi R2 2026-10-25] 准入判定唯一实现 = 路由表 resolve_admission
@@ -21528,6 +21555,26 @@ static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
                         e3->base_off + offset, size, data, 0, NULL, NULL));
             return;
         }
+    }
+
+    // [tongyi markov-fix 2026-12-20] bf16 权重在设备侧以 f16 编码存储（见上传路径
+    // "convert bf16 to f16 and store as f16"）。CPU 消费者按【声明类型 bf16】索要
+    // 字节：若直接回读原始 f16 位，CPU 兜底算子（真机实锤：dspark markov_w1
+    // GET_ROWS，OpenCL 白名单无 BF16 掉 CPU）会把 f16 位当 bf16 解码 = 全垃圾，
+    // 块行 1..6 依赖该表全灭（accept 0.149 判卷现场）。回读后 f16→f32→bf16
+    // 反变换，交还声明类型语义正确的字节。
+    if (tensor->type == GGML_TYPE_BF16) {
+        ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
+        GGML_ASSERT(extra);
+        GGML_ASSERT(offset % sizeof(ggml_fp16_t) == 0 && size % sizeof(ggml_fp16_t) == 0);
+        const int64_t n = (int64_t)(size / sizeof(ggml_fp16_t));
+        std::vector<uint16_t> tmp((size_t) n);
+        CL_CHECK(clEnqueueReadBuffer(queue, extra->data_device, CL_TRUE,
+                    extra->offset + tensor->view_offs + offset, size, tmp.data(), 0, NULL, NULL));
+        std::vector<float> f32((size_t) n);
+        ggml_fp16_to_fp32_row(tmp.data(), f32.data(), n);
+        ggml_fp32_to_bf16_row_ref(f32.data(), (ggml_bf16_t *) data, n);
+        return;
     }
 
 #ifdef GGML_OPENCL_SOA_Q
@@ -37560,7 +37607,12 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 // GEMV 序 host ref（NMSE=2.1e-49 全绿定案）实测：down 形 gemm 件全红
                 // （8190/8192 行）且三进程逐位一致（app=replay r1=r2）=核确定性有罪。
                 // K>=M「已验证形」的免检声明失去证据基础——shape=any 不再跳过 K>=M 闸。
-                (i3_K >= i3_M) &&
+                // [翻案 2026-12-20 主机解剖] 有罪判翻案：audit8/9 双跑件主机复核——
+                // down 形 gemm 件 ≡ 手算真值（NMSE 3.4e-07 全 8192 列绿）、gemv 件 ≡ 真值
+                // （1.7e-13，audit8.r1）——原红判据基础 = gemm(对) vs 坏 gemv fallthrough
+                // （r2+ 激活行读错 x1[c] 而非 x1[t]），判据塌 = 「gemm 有罪」作废。重接
+                // SHAPE=any 跳过 K>=M 闸：down 进 gemm 走端到端真 QA 判决（AUDIT=0 纯 gemm）。
+                ((i3_K >= i3_M) || tyl_i3_gemm_shape_any()) &&
                 i3_cols <= (long long)INT_MAX &&
                 backend_ctx->kernel_gemm_moe_iq3_xxs_f32 &&
                 backend_ctx->kernel_moe_i3x_tilebase &&
