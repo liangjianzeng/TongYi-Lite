@@ -847,6 +847,24 @@
         "maxContextTokens": 524288,
         "recommendedNctx": 16384,
         "mtpSupported": false
+      },
+      "dspark": {
+        "sizeMB": 822.5,
+        "sizeMBDisplay": "822 MB",
+        "mirrors": [
+          {
+            "url": "https://modelscope.cn/models/OpenBMB/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/master/MiniCPM5-15B-A2.5B-DSpark.gguf",
+            "source": "modelscope"
+          },
+          {
+            "url": "https://hf-mirror.com/OpenBMB/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf",
+            "source": "hf-mirror"
+          },
+          {
+            "url": "https://huggingface.co/OpenBMB/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf",
+            "source": "huggingface"
+          }
+        ]
       }
     },
     {
