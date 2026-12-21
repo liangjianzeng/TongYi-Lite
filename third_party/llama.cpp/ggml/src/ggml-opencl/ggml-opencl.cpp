@@ -30571,7 +30571,7 @@ static void ggml_cl_flash_attn_decompose(
             CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_ulong), &nb2));
             CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_mem),   &extra_rows->data_device));
             CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_ulong), &rows_off));
-            size_t gws[3] = { (size_t)((n_kv + 31) / 32) * 8, (size_t)((d_i + 31) / 32) * 32, (size_t) n_head_kv };
+            size_t gws[3] = { (size_t)((d_i + 31) / 32) * 32, (size_t)((n_kv + 31) / 32) * 8, (size_t) n_head_kv };
             size_t lws[3] = { 32, 8, 1 };
             backend_ctx->enqueue_ndrange_kernel(kern, 3, gws, lws, dst);
         }
