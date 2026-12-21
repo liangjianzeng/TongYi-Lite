@@ -30537,6 +30537,15 @@ static void ggml_cl_flash_attn_decompose(
     ggml_tensor_extra_cl extra_rgk, extra_rgv;
     if (rows_t) {
         GGML_ASSERT(backend_ctx->kernel_fa_rows_gather_f16 != nullptr);
+        {
+            static bool logged = false;
+            if (!logged) {
+                logged = true;
+                GGML_LOG_INFO("ggml_opencl: [B'] decompose rows fast path ACTIVE"
+                              " (pre-gather %d x %d/%d, generic chain)\n",
+                              (int) n_kv, (int) dk, (int) dv);
+            }
+        }
         backend_ctx->prealloc_fa_rgk.allocate(backend_ctx->context,
             (size_t)(n_head_kv * n_kv * dk) * sizeof(ggml_fp16_t));
         backend_ctx->prealloc_fa_rgv.allocate(backend_ctx->context,
@@ -30576,10 +30585,24 @@ static void ggml_cl_flash_attn_decompose(
             backend_ctx->enqueue_ndrange_kernel(kern, 3, gws, lws, dst);
         }
 
-        ggml_cl_fa_decompose_scratch_tensor(kg, extra_rgk, backend_ctx->prealloc_fa_rgk.buffer,
-                                            GGML_TYPE_F16, dk, n_kv, n_head_kv);
-        ggml_cl_fa_decompose_scratch_tensor(vg, extra_rgv, backend_ctx->prealloc_fa_rgv.buffer,
-                                            GGML_TYPE_F16, dv, n_kv, n_head_kv);
+        // 行主序 [d, n_kv, n_head_kv]（nb[1]=d*n_head_kv*2B）——decompose 的 packed-K
+        // layout gate 与 v_transpose/KQV 的 nb 读取都按 KV-cache 语义，helper 的
+        // head-major contiguous 会被 gate 静默拒（K30 判例），手工设 nb。
+        auto setup_rowmajor = [](ggml_tensor & t, ggml_tensor_extra_cl & extra, cl_mem buf,
+                                 int64_t d_, int64_t rows_, int64_t heads_) {
+            memset(&t, 0, sizeof(t));
+            t.type  = GGML_TYPE_F16;
+            t.ne[0] = d_; t.ne[1] = rows_; t.ne[2] = heads_; t.ne[3] = 1;
+            t.nb[0] = sizeof(ggml_fp16_t);
+            t.nb[1] = t.nb[0] * d_ * heads_;
+            t.nb[2] = t.nb[1] * rows_;
+            t.nb[3] = t.nb[2] * heads_;
+            extra.reset();
+            extra.data_device = buf;
+            t.extra = &extra;
+        };
+        setup_rowmajor(kg, extra_rgk, backend_ctx->prealloc_fa_rgk.buffer, dk, n_kv, n_head_kv);
+        setup_rowmajor(vg, extra_rgv, backend_ctx->prealloc_fa_rgv.buffer, dv, n_kv, n_head_kv);
         k = &kg;
         v = &vg;
     }
@@ -30901,7 +30924,7 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     const ggml_tensor * mask  = dst->src[3];
 
     if (backend_ctx->gpu_family != ADRENO) {
-        return false;
+        return false;   // lambda 未定义（在 env 之后），保持静默即可——非 Adreno 无诊断价值
     }
 
     static const int env = []{
@@ -30910,8 +30933,19 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     }();
 
     if (env == 0) {
-        return false;
+        return false;   // 同上：env=0 = 本来就要关，无需点名
     }
+
+    // [B' 诊断 2026-12-21] FA_DECOMPOSE=1 时点名首个 rejection 原因（一次），根治
+    // 快路被 gate 静默拒的判卷黑洞（K30 判例：连跑 4 轮以为在测快路，实为 gate 拒）。
+    auto decomp_rej = [](const char * reason) {   // env 是 static，直接引用禁捕获
+        static int n_logged = 0;
+        if (env == 1 && n_logged < 8) {
+            n_logged++;
+            GGML_LOG_WARN("ggml_opencl: [B'] decompose rejected: %s\n", reason);
+        }
+        return false;
+    };
 
     const int64_t n_q       = q->ne[1];
     const int64_t n_kv      = k->ne[1];
@@ -30925,27 +30959,27 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
                               backend_ctx->adreno_gen == ADRENO_GPU_GEN::X1E;
 
     if (n_q < 2) {
-        return false;
+        return decomp_rej("n_q<2");
     }
     if (q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
         k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16) {
-        return false;
+        return decomp_rej("types");
     }
     if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || dst->ne[3] != 1) {
-        return false;
+        return decomp_rej("ne3");
     }
     if (n_head_kv <= 0 || n_head < n_head_kv || n_head % n_head_kv != 0) {
-        return false;
+        return decomp_rej("head_kv");
     }
     if (k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) {
-        return false;
+        return decomp_rej("nb0");
     }
     // K and Q must be packed [dk, head, row], as the KV cache and the permuted Q
     // are. mul_mat sends the KQ to the image KQ kernel only for this layout;
     // other K views can reach the KQV image kernel there and give wrong results.
     if (k->nb[2] != (size_t) dk * sizeof(ggml_fp16_t) || k->nb[1] != (size_t) dk * n_head_kv * sizeof(ggml_fp16_t) ||
         q->nb[0] != sizeof(float) || q->nb[2] != (size_t) dk * sizeof(float) || q->nb[1] != (size_t) dk * n_head * sizeof(float)) {
-        return false;
+        return decomp_rej("packed_layout");
     }
 
     // soft_max applies scale, mask, ALiBi and sinks, but not the softcap.
@@ -30956,21 +30990,25 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
     memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
     if (logit_softcap != 0.0f) {
-        return false;
+        return decomp_rej("softcap");
     }
 
     // The deferred softmax kernel needs an f16 mask and rows that divide by 4.
     if (mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[0] < n_kv || (n_kv % 4) != 0) {
-        return false;
+        return decomp_rej("mask_f16_or_mod4");
     }
 
     const std::pair<int, int> dk_dv = {(int) dk, (int) dv};
     if (backend_ctx->fa.v_transpose_f16.count(dk_dv) == 0) {
-        return false;
+        return decomp_rej("no_v_transpose_kernel");
     }
 
     static const char * p8_env = getenv("GGML_OPENCL_FA_KQ_P8");
-    const bool kq_p8 = (!p8_env || p8_env[0] != '0') && measured_gen &&
+    // [dspark-optimize 2026-12-21] GGML_OPENCL_FA_DECOMPOSE=1（env==1，B' 快路的显式
+    // 调试语义）时弃走 p8 系：kq_p8 及下游 kqv_direct/small_p8 全锚 (n_kv%64)==0，
+    // rows 表逻辑行数几乎永不满足 → n_q<32 verify 批 return false，快路胎死（K30 首验
+    // "不炸"实为静默不走链的假阳性）。env=1 = 强制 generic mul_mat 链，双机同路。
+    const bool kq_p8 = env != 1 && (!p8_env || p8_env[0] != '0') && measured_gen &&
         backend_ctx->kernel_mul_mm_f16_f32_kq_p8 != nullptr &&
         backend_ctx->kernel_mul_mm_q8_f32_kqv != nullptr &&
         backend_ctx->kernel_fa_v_transpose_q8 != nullptr &&
@@ -30997,7 +31035,7 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     const bool small_p8 = backend_ctx->adreno_gen == ADRENO_GPU_GEN::X2E &&
         kq_p8 && dk >= 128 && n_kv >= 1024;
     // Small batches without direct PV need P8 and a long KV cache on X2E.
-    if (n_q < 32 && !kqv_direct && !small_p8) {
+    if (n_q < 32 && !kqv_direct && !small_p8 && env != 1) {
         return false;
     }
 
@@ -31095,6 +31133,14 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
 
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
     if (ggml_cl_adreno_xmem_attn_can_use(backend_ctx, q, k, dst)) {
+        {   // [B' 探针] xmem 拦截点名（一次性/形状）——K30 判例：verify 批被预编
+            // attention 内核劫走，rows/decompose 全家桶不跑而日志无声（0.9 t/s 之谜）。
+            static int seen[8]; static int n_seen = 0; bool dup = false;
+            const int key = (int) q->ne[1];
+            for (int i = 0; i < n_seen; i++) dup |= (seen[i] == key);
+            if (!dup && n_seen < 8) { seen[n_seen++] = key;
+                GGML_LOG_WARN("ggml_opencl: [B'] xmem_attn intercepted n_q=%d\n", key); }
+        }
         ggml_cl_adreno_xmem_attn_run(backend, q, k, dst);
         return;
     }
@@ -31123,6 +31169,19 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
     const ggml_tensor * rows_t   = dst->src[5];
     const bool          rows_mode = rows_t != nullptr && is_mixed && d_head_q == d_head_v &&
                                     [] { const char * e = getenv("GGML_OPENCL_FA_ROWS"); return !e || e[0] != '0'; }();
+    {   // [B' 分流探针 2026-12-21] 一次性点名 verify 批的去向（bin/rows/decompose/BM）。
+        static int logged_n = 0;
+        const int key = (int) (q->ne[1]) * 100 + (rows_mode ? 1 : 0);
+        static int seen_keys[16]; static int n_keys = 0;
+        bool dup = false;
+        for (int i = 0; i < n_keys; i++) dup |= (seen_keys[i] == key);
+        if (!dup && n_keys < 16 && logged_n < 12) {
+            seen_keys[n_keys++] = key; logged_n++;
+            GGML_LOG_WARN("ggml_opencl: [B'] fa分流 n_q=%d n_kv=%d rows_mode=%d is_f16=%d mixed=%d dh=%d\n",
+                          (int) q->ne[1], (int) k->ne[1], (int) rows_mode, (int) is_f16,
+                          (int) is_mixed, d_head_q);
+        }
+    }
     const bool is_q8_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
     const bool is_q4_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
 
