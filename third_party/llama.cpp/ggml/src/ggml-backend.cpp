@@ -1851,6 +1851,19 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                                 need_new_split ? "weights-reuse" : "backend-switch",
                                 node->name, ggml_op_name(node->op),
                                 tyl_w ? tyl_w->name : "?", tyl_w_bid, tyl_w_use);
+                            // [dspark 2026-12-20 verify税山] 岛内容点名：上一段后端与本段不同
+                            // （= 刚跨过一个岛/段切换），把该段全部节点列出——CPU 岛元凶算子
+                            // 直接从 trigger 反推不可得（trigger 是新段首节点），此块补全。
+                            if (i_split >= 1) {
+                                struct ggml_backend_sched_split * tyl_prev = &sched->splits[i_split - 1];
+                                if (tyl_prev->backend_id != node_backend_id) {
+                                    for (int j = tyl_prev->i_start; j < i && j < tyl_prev->i_start + 24; j++) {
+                                        struct ggml_tensor * tn2 = ggml_graph_node(graph, j);
+                                        fprintf(f, "[island-dbg] seg#%d b=%d node='%s' op=%s\n",
+                                            i_split - 1, tyl_prev->backend_id, tn2->name, ggml_op_name(tn2->op));
+                                    }
+                                }
+                            }
                             fclose(f);
                         }
                     }

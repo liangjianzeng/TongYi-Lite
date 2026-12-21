@@ -76,6 +76,10 @@ const Duration _kBusyRetryInterval = Duration(milliseconds: 200);
 int _nowMs() => DateTime.now().millisecondsSinceEpoch;
 
 /// 测量命令轮询挂件（无 UI）。只在 [kDebugMode] 下起表。
+/// [测量口 2026-12-20 verify税山] contextSize 覆盖位：measure_cmd 解析写入，
+/// model_provider 加载路由消费（null=跟随设置）。每轮命令重设，无跨轮残留。
+int? measureContextSizeOverride;
+
 class MeasureCmdProbe extends ConsumerStatefulWidget {
   const MeasureCmdProbe({super.key});
 
@@ -203,6 +207,41 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
       if (modelId.isNotEmpty) await sp.setEnableDspark(modelId, dsparkOn);
       debugPrint('[measure] dspark override=$dsparkOn (model=$modelId)');
     }
+    // [测量口 2026-12-20 全GPU加载] smartMoe='0'/'1' 显式覆盖「智能 MoE 加载」开关
+    // （settings_provider.setSmartMoeEnabled，与 UI 手拨逐字节同语义）。关闭后
+    // split-MoE 槽库停用、专家随整包 mmap 进 dense 全卸 GPU（in-place 整包含专家区，
+    // 非 -les 剥离版，不会缺张量）。缺省=跟随用户设置，旧行为逐字节不变。
+    final smartMoeRaw = (cmd['smartMoe'] ?? '').toString().trim().toLowerCase();
+    final bool smartMoeOverride = smartMoeRaw == '1' || smartMoeRaw == 'true' ||
+        smartMoeRaw == '0' || smartMoeRaw == 'false';
+    if (smartMoeOverride) {
+      final smartMoeOn = smartMoeRaw == '1' || smartMoeRaw == 'true';
+      final sp = ref.read(settingsProvider.notifier);
+      await sp.ensureLoaded();
+      await sp.setSmartMoeEnabled(smartMoeOn);
+      debugPrint('[measure] smartMoe override=$smartMoeOn');
+    }
+    // [测量口 2026-12-20 落盘竞态修复] setXxx 覆盖走 _persist() 防抖落盘（400ms
+    // 窗口），await 即返回、磁盘未写；而 model_provider 加载路由经
+    // settingsServiceProvider.load() 现读磁盘（无缓存）。窗口未到期 → load 读到
+    // 旧磁盘值，覆盖改了内存 state 却对加载路由不生效（小米13 判例：磁盘旧值 true
+    // → 智能 MoE 槽库没关、全卸没测成；K40 上轮"生效"是撞运气磁盘旧值恰为 false）。
+    // 测量口语义要求「覆盖立即对加载生效」，这里强制把防抖窗口里的写刷到磁盘。
+    // dspark/smartMoe 两路同病同修。
+    // [测量口 2026-12-20 verify税山] contextSize=N 显式覆盖 nCtx（容量假说判据：
+    // 12288 ctx 的 48 层 f16 KV cache 超 GPU 预算 → attention 整层被踹 CPU 岛、
+    // verify 税 890ms；缩小后 FA 岛应随之消失）。消费点 = model_provider 加载路由。
+    // 缺省 = 旧行为逐字节不变。
+    final ctxParsed = int.tryParse((cmd['contextSize'] ?? '').toString().trim());
+    final ctxOverride = ctxParsed != null && ctxParsed >= 512;
+    measureContextSizeOverride = ctxOverride ? ctxParsed : null;
+    if (ctxOverride) debugPrint('[measure] contextSize override=$ctxParsed');
+    if (dsparkOverride || smartMoeOverride || ctxOverride) {
+      // flushForTest 标注 @visibleForTesting；测量口非测试代码，显式忽略该 lint。
+      // ignore: invalid_use_of_visible_for_testing_member
+      await ref.read(settingsProvider.notifier).flushForTest();
+      debugPrint('[measure] settings flushed to disk (anti-debounce race fix)');
+    }
     debugPrint('[measure] cmd tag=$tag nonce=$nonce model=$modelId '
         'promptChars=${prompt.length} timeoutMs=$timeoutMs '
         'backend=${backendOverride ?? '(settings)'}');
@@ -232,7 +271,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         //    带 backend 覆盖时先卸载强制走新后端，见脚本头注释）。
         final loaded =
             await _loadModel(modelId, deadline,
-                backendOverride: backendOverride, forceReload: dsparkOverride);
+                backendOverride: backendOverride,
+                forceReload: dsparkOverride || smartMoeOverride || ctxOverride);
         if (loaded == null) {
           error = 'load_timeout';
         } else if (!loaded) {
