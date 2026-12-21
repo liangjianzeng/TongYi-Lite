@@ -256,6 +256,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     final deadline = tCmdSeen + budget;
     var ok = false;
     String? error;
+    String? responsePreview;
     int? tLoadDone;
     int? tSendReturn;
     int? tFirstToken; // [测量口] 首 token 到达时戳（prefill 判据）
@@ -291,7 +292,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
               error = 'send_timeout';
             } else {
               try {
-                await ref
+                final resp = await ref
                     .read(chatNotifierProvider.notifier)
                     .sendMessage(conversationId, prompt,
                         measureMaxTokens: maxTokens > 0 ? maxTokens : null,
@@ -300,6 +301,10 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
                     .timeout(Duration(milliseconds: remain));
                 tSendReturn = _nowMs();
                 ok = true;
+                // [dspark-optimize 2026-12-21 M-A] 响应文本入 ack：Phase A 对拍要
+                // 设备 greedy 前缀 vs 宿主 golden（argmax 签名）。全量响应可达数 KB，
+                // 截前 500 字符足够 32-token 判决窗；null 安全。
+                responsePreview = resp.length > 500 ? resp.substring(0, 500) : resp;
               } on TimeoutException {
                 // 原生回合无法从外部取消，超时的这一轮它会自己跑完；
                 // 判读只认 ack：send_ms 记 -1、error=send_timeout。
@@ -325,6 +330,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         tFirstToken: tFirstToken,
         error: error,
         backend: backendOverride,
+        responsePreview: responsePreview,
         nonce: nonce,
       );
       // 兜底再删一次（读到手时已删，正常路径这里是 no-op）。
@@ -418,6 +424,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     int? tFirstToken,
     String? error,
     String? backend,
+    String? responsePreview,
     String nonce = '',
   }) async {
     try {
@@ -435,6 +442,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         'tFirstToken': tFirstToken,
         'error': error,
         'backend': backend,
+        'responsePreview': responsePreview,
         'nonce': nonce,
       }));
       await tmp.rename(kMeasureAckPath);
