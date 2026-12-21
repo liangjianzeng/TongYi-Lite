@@ -543,6 +543,14 @@ struct ggml_opencl_fa_kernels {
     std::map<std::pair<int, int>, cl_kernel> f32_f16_split_k_img;    // DK=512 prefill split, K via image1d_buffer_t
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1;
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_split;       // flash-decoding K-split
+    // [dspark verify税山二期 2026-12-21] unified gather FA（op->src[5] 行索引）：
+    // 同 .cl 源带 -D FA_ROWS_IDX 的并行车次（kidx 间址）。q1_rows 供 n_q==1 decode，
+    // bm_rows/bm_split_rows 供 n_q>1（verify 批）。编译失败=缺席→门回老行为踹 CPU。
+    std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_rows;
+    std::map<std::pair<int, int>, cl_kernel> f32_f16_bm_rows;
+    std::map<std::pair<int, int>, cl_kernel> f32_f16_bm_split_rows;
+    // (dk, dv, variant) 已试集：rows 编译失败也只试一次，门按缺席回 CPU 岛（不静默错值）
+    std::set<std::tuple<int, int, int>> fa_rows_attempted;
     // vec decode
     std::map<std::pair<int, int>, cl_kernel> f32_f16_q1_vec;
     bool f32_f16_vec_512_attempted = false;
@@ -10258,6 +10266,12 @@ static bool ggml_opencl_ensure_fa_f32_f16_prefill_512(ggml_backend_opencl_contex
     return true;
 }
 
+// [dspark verify税山二期] rows 车闸：env GGML_OPENCL_FA_ROWS=0 整体退回老行为
+static bool ggml_opencl_fa_rows_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_OPENCL_FA_ROWS"); return !e || e[0] != '0'; }();
+    return on;
+}
+
 // Compile one (variant, dk, dv); memoised. false = compiler rejected.
 static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_ctx, int dk, int dv, ggml_opencl_fa_variant variant) {
     const std::pair<int, int> dk_dv = {dk, dv};
@@ -10291,8 +10305,12 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             // prefill kernel; check the q1 kernel instead so that repeated
             // calls return a consistent result.
             const bool decode_only = (dk == 512);
-            if (decode_only ? (backend_ctx->fa.f32_f16_q1.count(dk_dv) > 0)
-                            : (backend_ctx->fa.f32_f16.count(dk_dv)    > 0)) {
+            // [dspark verify税山二期] rows 未试时不许 memo 短路（否则 case 里的 rows
+            // 并行车次永远轮不到；重入会重编普通核+覆盖 map，一次性句柄泄漏可接受）
+            if ((decode_only ? (backend_ctx->fa.f32_f16_q1.count(dk_dv) > 0)
+                             : (backend_ctx->fa.f32_f16.count(dk_dv)    > 0)) &&
+                (!ggml_opencl_fa_rows_enabled() ||
+                 backend_ctx->fa.fa_rows_attempted.count({dk, dv, FA_VARIANT_F32_F16}))) {
                 return true;
             }
             break;
@@ -10310,7 +10328,10 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             break;
         }
         case FA_VARIANT_F32_F16_SPLIT: {
-            if (backend_ctx->fa.f32_f16_split.count(dk_dv)) {
+            // [dspark verify税山二期] 同上：rows 版 BM-split 未试时不短路
+            if (backend_ctx->fa.f32_f16_split.count(dk_dv) &&
+                (!ggml_opencl_fa_rows_enabled() ||
+                 backend_ctx->fa.fa_rows_attempted.count({dk, dv, FA_VARIANT_F32_F16_SPLIT}))) {
                 return true;
             }
             break;
@@ -10437,6 +10458,32 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             if (err == CL_SUCCESS) {
                 backend_ctx->fa.f32_f16_q1_split[{dk, dv}] = k_split;
                 ggml_opencl_log_fa_kernel_spill(backend_ctx, k_split, "flash_attn_f32_f16_q1_split", dk, dv);
+            }
+            // [dspark verify税山二期 2026-12-21] FA-rows 并行车次（unified gather，见
+            // struct 注释）：同 .cl 源 + -D FA_ROWS_IDX，q1_rows 供 n_q==1、bm_rows 供
+            // n_q>1（verify 批）。编译失败=缺席，门按缺席回老行为（CPU 岛），绝不静默错值。
+            if (ggml_opencl_fa_rows_enabled() &&
+                !backend_ctx->fa.fa_rows_attempted.count({dk, dv, FA_VARIANT_F32_F16})) {
+                backend_ctx->fa.fa_rows_attempted.insert({dk, dv, FA_VARIANT_F32_F16});
+                cl_program prog_rows = build_program_from_source_ex(
+                    backend_ctx->context, backend_ctx->device, src.c_str(),
+                    opts + opts_cl_c_gqa4 + " -D FA_ROWS_IDX",
+                    /*fatal=*/false, "fa f32_f16 rows", backend_ctx->queue);
+                if (prog_rows) {
+                    cl_kernel kr = clCreateKernel(prog_rows, "flash_attn_f32_f16_q1", &err);
+                    if (err == CL_SUCCESS) {
+                        backend_ctx->fa.f32_f16_q1_rows[{dk, dv}] = kr;
+                        ggml_opencl_log_fa_kernel_spill(backend_ctx, kr, "flash_attn_f32_f16_q1_rows", dk, dv);
+                    }
+                    if (!fa_decode_only) {
+                        cl_kernel kbr = clCreateKernel(prog_rows, "flash_attn_f32_f16", &err);
+                        if (err == CL_SUCCESS) {
+                            backend_ctx->fa.f32_f16_bm_rows[{dk, dv}] = kbr;
+                            ggml_opencl_log_fa_kernel_spill(backend_ctx, kbr, "flash_attn_f32_f16_bm_rows", dk, dv);
+                        }
+                    }
+                    clReleaseProgram(prog_rows);
+                }
             }
             // q1_vec decode kernel (DV-split + subgroup reduce)
             cl_kernel k_q1_vec = clCreateKernel(prog, "flash_attn_f32_f16_q1_vec", &err);
@@ -10795,6 +10842,23 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
             backend_ctx->fa.f32_f16_split[{dk, dv}]               = k;
             backend_ctx->fa.f32_f16_split_wg_size[{dk, dv}]       = cfg->bm * cfg->n_split;
             backend_ctx->fa.f32_f16_split_nkv_threshold[{dk, dv}] = cfg->nkv_split_threshold;
+            // [dspark verify税山二期] rows 版 BM-split（n_q>1 且 n_kv 过阈时用）
+            if (ggml_opencl_fa_rows_enabled() &&
+                !backend_ctx->fa.fa_rows_attempted.count({dk, dv, FA_VARIANT_F32_F16_SPLIT})) {
+                backend_ctx->fa.fa_rows_attempted.insert({dk, dv, FA_VARIANT_F32_F16_SPLIT});
+                cl_program prog_rows = build_program_from_source_ex(
+                    backend_ctx->context, backend_ctx->device, src.c_str(),
+                    opts + opts_cl_c_gqa4 + " -D FA_ROWS_IDX",
+                    /*fatal=*/false, "fa f32_f16 split rows", backend_ctx->queue);
+                if (prog_rows) {
+                    cl_kernel ksr = clCreateKernel(prog_rows, "flash_attn_f32_f16", &err);
+                    if (err == CL_SUCCESS) {
+                        backend_ctx->fa.f32_f16_bm_split_rows[{dk, dv}] = ksr;
+                        ggml_opencl_log_fa_kernel_spill(backend_ctx, ksr, "flash_attn_f32_f16_bm_split_rows", dk, dv);
+                    }
+                    clReleaseProgram(prog_rows);
+                }
+            }
             break;
         }
         case FA_VARIANT_Q8_0_SPLIT:
@@ -15404,6 +15468,8 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
     return r;
 }
 
+// [dspark verify税山二期] 前向声明：门（supports_inner）需触发 rows 内核编译
+static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_ctx, int dk, int dv, ggml_opencl_fa_variant variant);
 static bool ggml_opencl_supports_op_inner(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
@@ -16255,6 +16321,50 @@ static bool ggml_opencl_supports_op_inner(ggml_backend_dev_t dev, const struct g
             }
             // K/V row lists (ggml_flash_attn_ext_rows) are not supported
             if (op->src[5] != nullptr) {
+                static bool diag0 = false;
+                if (!diag0) {
+                    diag0 = true;
+                    GGML_LOG_ERROR("[fa-rows-diag0] q=%d k=%d v=%d idx=%d ne0q=%d ne0v=%d nkv=%d src5n0=%d\n",
+                                   op->src[0] ? (int) op->src[0]->type : -1,
+                                   op->src[1] ? (int) op->src[1]->type : -1,
+                                   op->src[2] ? (int) op->src[2]->type : -1,
+                                   (int) op->src[5]->type,
+                                   op->src[0] ? (int) op->src[0]->ne[0] : -1,
+                                   op->src[2] ? (int) op->src[2]->ne[0] : -1,
+                                   (int) op->ne[3], (int) op->src[5]->ne[0]);
+                }
+                // [dspark verify税山二期 2026-12-21] unified 记忆路径的 gather FA
+                // （src[5]=行索引 i64）：只收 q-f32 + k/v-f16 + dk==dv 且 rows 内核
+                // 已在位（ensure 幂等触发编译，缺席=编译失败=回老行为踹 CPU，不静默
+                // 错值）。env GGML_OPENCL_FA_ROWS=0 回归兜底。
+                const ggml_tensor * rq = op->src[0];
+                const ggml_tensor * rk = op->src[1];
+                const ggml_tensor * rv = op->src[2];
+                static const bool fa_rows_env = [] { const char * e = getenv("GGML_OPENCL_FA_ROWS"); return !e || e[0] != '0'; }();
+                const bool shape_ok = fa_rows_env && rq && rk && rv &&
+                                      rq->type == GGML_TYPE_F32 && rk->type == GGML_TYPE_F16 &&
+                                      rv->type == GGML_TYPE_F16 && rq->ne[0] == rv->ne[0] &&
+                                      // unified gather 的 rows 实锤为 I32（diag0 判例：idx=26；
+                                      // llama-graph attn_mask.rows=I32）。I64 形态不收（CPU 岛兜底，
+                                      // 内核只编了 i32 读取车）
+                                      op->src[5]->type == GGML_TYPE_I32;
+                if (shape_ok) {
+                    ggml_opencl_ensure_fa_variant(backend_ctx, (int) rq->ne[0], (int) rv->ne[0], FA_VARIANT_F32_F16);
+                    const std::pair<int, int> kd{ (int) rq->ne[0], (int) rv->ne[0] };
+                    static bool diag_once = false;
+                    if (!diag_once) {
+                        diag_once = true;
+                        GGML_LOG_ERROR("[fa-rows-diag] q=%d k=%d v=%d idx=%d ne0q=%d ne0v=%d q1rows=%zu bmrows=%zu\n",
+                                       (int) rq->type, (int) rk->type, (int) rv->type, (int) op->src[5]->type,
+                                       (int) rq->ne[0], (int) rv->ne[0],
+                                       backend_ctx->fa.f32_f16_q1_rows.count(kd),
+                                       backend_ctx->fa.f32_f16_bm_rows.count(kd));
+                    }
+                    if (backend_ctx->fa.f32_f16_q1_rows.count(kd) ||
+                        backend_ctx->fa.f32_f16_bm_rows.count(kd)) {
+                        return true;
+                    }
+                }
                 return false;
             }
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
@@ -30934,6 +31044,14 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
 
     const bool is_f16 = q->type == GGML_TYPE_F16;
     const bool is_mixed = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16;
+
+    // [dspark verify税山二期 2026-12-21] unified gather FA：dst=op 直连 src[5]（compute 处
+    // func(backend, tensor->src[0], tensor->src[1], tensor)）。rows_mode 时强制走带 kidx
+    // 间址的 q1_rows/bm_rows/bm_split_rows，并停用 decompose/mq/vec/local_tile/kv_pad
+    // 等未打补丁车路；门（supports_inner）已保证同形状 rows 内核在位，缺席响亮 abort。
+    const ggml_tensor * rows_t   = dst->src[5];
+    const bool          rows_mode = rows_t != nullptr && is_mixed && d_head_q == d_head_v &&
+                                    [] { const char * e = getenv("GGML_OPENCL_FA_ROWS"); return !e || e[0] != '0'; }();
     const bool is_q8_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
     const bool is_q4_0 = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0;
 
@@ -31001,7 +31119,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                                   ((((d_head_q == 64 && mq_gqa == 8) || (d_head_q == 128 && mq_gqa == 4)) &&
                                     backend_ctx->has_subgroup_shuffle) ||
                                    ((d_head_q == 256 || d_head_q == 512) && (mq_gqa == 4 || mq_gqa == 8)) ||
-                                   mq_decode_x2e);
+                                   mq_decode_x2e) && !rows_mode;
     const bool mq_decode_shape = mq_decode_kernel && n_q == 1;
     // compile on the first call for this shape (the warmup is a prefill), not on the first decode
     if (mq_decode_kernel) {
@@ -31009,7 +31127,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
     }
 
     // after all lazy compiles, so the decode kernels are built during warmup as on the fused path
-    if (n_q > 1 && ggml_cl_flash_attn_decompose_dispatch(backend, q, k, dst)) {
+    if (n_q > 1 && !rows_mode && ggml_cl_flash_attn_decompose_dispatch(backend, q, k, dst)) {
         return;
     }
 
@@ -31037,7 +31155,9 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
     const bool use_split_kernel = (n_q > 1 && is_mixed &&
         backend_ctx->gpu_family != INTEL &&
         backend_ctx->fa.f32_f16_split.count(dk_dv) > 0 &&
-        n_kv >= backend_ctx->fa.f32_f16_split_nkv_threshold.at(dk_dv));
+        n_kv >= backend_ctx->fa.f32_f16_split_nkv_threshold.at(dk_dv) &&
+        // [dspark verify税山二期] rows 只在 rows 版 split 内核在位时才用 split（否则几何/wg 与替换核不符）
+        (!rows_mode || backend_ctx->fa.f32_f16_bm_split_rows.count(dk_dv) > 0));
     const bool use_split_q8_0 = (use_native_q8_0 && backend_ctx->gpu_family != INTEL &&
         backend_ctx->fa.f32_q8_0_split.count(dk_dv) > 0 &&
         n_kv >= backend_ctx->fa.f32_q8_0_split_nkv_threshold.at(dk_dv));
@@ -31131,7 +31251,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
         } else if (is_mixed) {
             static const char * lt_env = getenv("GGML_OPENCL_FA_LOCAL_TILE");
             static const bool   lt_on  = (lt_env != NULL) && (lt_env[0] != '0');
-            if (lt_on && d_head_q == 128 && d_head_v == 128 &&
+            if (!rows_mode && lt_on && d_head_q == 128 && d_head_v == 128 &&
                 backend_ctx->fa.f32_f16_q1_local_tile.count(dk_dv) > 0) {
                 kernel = backend_ctx->fa.f32_f16_q1_local_tile.at(dk_dv);
                 use_local_tile = true;
@@ -31139,7 +31259,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
                 static const char * f16_vec_dk128_env = getenv("GGML_OPENCL_FA_F16_VEC_DK128");
                 static const bool   f16_vec_dk128_off = (f16_vec_dk128_env != NULL) && (f16_vec_dk128_env[0] == '0');
                 const int dv_gate = f16_vec_dk128_off ? 256 : 128;
-                if (d_head_v >= dv_gate &&
+                if (!rows_mode && d_head_v >= dv_gate &&
                     backend_ctx->fa.f32_f16_q1_vec.count(dk_dv) > 0) {
                     kernel = backend_ctx->fa.f32_f16_q1_vec.at(dk_dv);
                     use_q1_vec = true;
@@ -31191,6 +31311,18 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
         else if (is_q8_0 && backend_ctx->fa.f32_q8_0_q1.count(dk_dv)) { kernel = backend_ctx->fa.f32_q8_0_q1.at(dk_dv); }
         else if (is_q4_0 && backend_ctx->fa.f32_q4_0_q1.count(dk_dv)) { kernel = backend_ctx->fa.f32_q4_0_q1.at(dk_dv); }
         else if (backend_ctx->fa.f32_q1.count(dk_dv))                 { kernel = backend_ctx->fa.f32_q1.at(dk_dv); }
+    }
+    // [dspark verify税山二期 2026-12-21] rows 内核覆盖（rows_mode 定义见 is_mixed 下注释）：
+    // 几何与普通核一致，仅 K/V 行偏移换 kidx 间址；门已保证在位，缺席响亮 abort。
+    if (rows_mode) {
+        if (n_q > 1) {
+            kernel = use_split_kernel
+                ? backend_ctx->fa.f32_f16_bm_split_rows.at(dk_dv)
+                : backend_ctx->fa.f32_f16_bm_rows.at(dk_dv);
+        } else {
+            kernel = backend_ctx->fa.f32_f16_q1_rows.at(dk_dv);
+        }
+        GGML_ASSERT(kernel != NULL && "fa rows kernel missing despite gate");
     }
     GGML_ASSERT(kernel != NULL);
 
@@ -31475,7 +31607,7 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
     // make sure prepass kernels are compiled
     const bool have_kv_pad = backend_ctx->fa.kv_pad_f16.count(dk_dv) > 0;
     const bool have_blk    = backend_ctx->fa.blk_f16.count(dk_dv) > 0;
-    const bool use_kv_pad = use_mixed_prepass && (n_kv % block_n != 0) && have_kv_pad;
+    const bool use_kv_pad = use_mixed_prepass && (n_kv % block_n != 0) && have_kv_pad && !rows_mode;
     // blk prepass: per-KV-tile mask class (0=masked, 1=mixed, 2=unmasked).
     // Consumed identically by f32_f16, q8_0 and q4_0 prefill kernels.
     const bool use_quant_prepass = (use_native_q8_0 || use_native_q4_0) && !use_fd;
@@ -31806,6 +31938,17 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
     }
 
     if (n_q == 1) {
+        // [dspark verify税山二期] rows 内核尾参（rows_void/rows_off）：位置按 CL_KERNEL_NUM_ARGS
+        // 反推（q1_rows 42 参→40/41；BM 系列带 pad 参→尾二），避免逐核数参数表。
+        if (rows_mode) {
+            cl_uint nargs = 0;
+            CL_CHECK(clGetKernelInfo(kernel, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, nullptr));
+            ggml_tensor_extra_cl * extra_rows = (ggml_tensor_extra_cl *) rows_t->extra;
+            GGML_ASSERT(extra_rows != nullptr && "fa rows index tensor not on GPU");
+            const cl_ulong rows_off = extra_rows->offset + rows_t->view_offs;
+            CL_CHECK(clSetKernelArg(kernel, nargs - 2, sizeof(cl_mem),   &extra_rows->data_device));
+            CL_CHECK(clSetKernelArg(kernel, nargs - 1, sizeof(cl_ulong), &rows_off));
+        }
         if (use_local_tile) {
             const size_t lt_wg = 128;
             size_t local_work_size[]  = { lt_wg, 1, 1 };
