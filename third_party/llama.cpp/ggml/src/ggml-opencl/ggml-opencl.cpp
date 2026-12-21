@@ -30593,10 +30593,13 @@ static void ggml_cl_flash_attn_decompose(
             memset(&t, 0, sizeof(t));
             t.type  = GGML_TYPE_F16;
             t.ne[0] = d_; t.ne[1] = rows_; t.ne[2] = heads_; t.ne[3] = 1;
+            // KV-cache 同款行打包：row stride = d*n_head*2，head stride = d*2——
+            // gather 核写模式 (row*head_n+d) 与此三方一致（静态审第三弹：nb[2] 曾错
+            // 写 nb[1]*rows，packed-K gate nb[2]==dk*2 静默拒 + v_transpose 读头错位）。
             t.nb[0] = sizeof(ggml_fp16_t);
             t.nb[1] = t.nb[0] * d_ * heads_;
-            t.nb[2] = t.nb[1] * rows_;
-            t.nb[3] = t.nb[2] * heads_;
+            t.nb[2] = t.nb[0] * d_;
+            t.nb[3] = t.nb[1] * rows_;
             extra.reset();
             extra.data_device = buf;
             t.extra = &extra;
