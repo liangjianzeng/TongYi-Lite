@@ -31937,18 +31937,33 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
         CL_CHECK(clSetKernelArg(kernel, 40, sizeof(cl_mem),    &blk_buffer));
     }
 
+    // [K90-crash-fix 2026-12-21] rows 内核尾参统一入口：n_q==1（q1_rows）与 n_q>1
+    // （bm_rows/bm_split_rows）两条 dispatch 都要设，位置按 CL_KERNEL_NUM_ARGS 反推
+    // （q1_rows 尾二=40/41；BM 系列带 pad 参尾二=48/49）。曾只在 n_q==1 分支内联存在，
+    // verify 批（n_q>1）漏设 → Adreno 830 clEnqueueNDRangeKernel -52 (INVALID_KERNEL_ARGS)
+    // → CL_CHECK ASSERT(0)（our_crash.log 18:00/18:09 定罪；650 驱动纵容故 K30 无恙）。
+    auto set_fa_rows_tail_args = [&]() {
+        if (!rows_mode) {
+            return;
+        }
+        cl_uint nargs = 0;
+        CL_CHECK(clGetKernelInfo(kernel, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, nullptr));
+        GGML_ASSERT(nargs >= 2 && "fa rows kernel without tail args compiled");
+        ggml_tensor_extra_cl * extra_rows = (ggml_tensor_extra_cl *) rows_t->extra;
+        GGML_ASSERT(extra_rows != nullptr && "fa rows index tensor not on GPU");
+        const cl_ulong rows_off = extra_rows->offset + rows_t->view_offs;
+        CL_CHECK(clSetKernelArg(kernel, nargs - 2, sizeof(cl_mem),   &extra_rows->data_device));
+        CL_CHECK(clSetKernelArg(kernel, nargs - 1, sizeof(cl_ulong), &rows_off));
+    };
+
     if (n_q == 1) {
         // [dspark verify税山二期] rows 内核尾参（rows_void/rows_off）：位置按 CL_KERNEL_NUM_ARGS
         // 反推（q1_rows 42 参→40/41；BM 系列带 pad 参→尾二），避免逐核数参数表。
-        if (rows_mode) {
-            cl_uint nargs = 0;
-            CL_CHECK(clGetKernelInfo(kernel, CL_KERNEL_NUM_ARGS, sizeof(nargs), &nargs, nullptr));
-            ggml_tensor_extra_cl * extra_rows = (ggml_tensor_extra_cl *) rows_t->extra;
-            GGML_ASSERT(extra_rows != nullptr && "fa rows index tensor not on GPU");
-            const cl_ulong rows_off = extra_rows->offset + rows_t->view_offs;
-            CL_CHECK(clSetKernelArg(kernel, nargs - 2, sizeof(cl_mem),   &extra_rows->data_device));
-            CL_CHECK(clSetKernelArg(kernel, nargs - 1, sizeof(cl_ulong), &rows_off));
-        }
+        // [K90-crash-fix 2026-12-21] 尾参设置曾只在本分支存在：n_q>1 的 BM tile 路（dspark
+        // verify 批）漏设 rows_void/rows_off → clEnqueueNDRangeKernel error -52
+        // (CL_INVALID_KERNEL_ARGS) → CL_CHECK ASSERT(0)，Adreno 830 必崩、650 纵容掩盖
+        // （台账 2026-12-21 our_crash.log 18:00/18:09 双发定罪）。抽成 lambda 三路共用。
+        set_fa_rows_tail_args();
         if (use_local_tile) {
             const size_t lt_wg = 128;
             size_t local_work_size[]  = { lt_wg, 1, 1 };
@@ -31985,6 +32000,8 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
         backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_work_size, local_work_size, dst);
     } else {
         const size_t wg_size = (size_t) wg_size_fa;
+        set_fa_rows_tail_args();
+        // （n_q>1 BM tile 路补尾参——K90 crash-fix，见 n_q==1 分支注释）
         size_t local_work_size[] = { wg_size, 1 };
         size_t global_work_size[] = { (size_t)((n_q + block_m - 1) / block_m) * wg_size, (size_t)(n_head * n_batch) };
         backend_ctx->enqueue_ndrange_kernel(kernel, 2, global_work_size, local_work_size, dst);
