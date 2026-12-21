@@ -1124,6 +1124,12 @@ struct ggml_backend_opencl_context {
 
     // scratch for the decomposed flash attention prefill, sized per query chunk
     ggml_cl_buffer prealloc_fa_vt;
+    // [dspark-optimize Phase B' 2026-12-21] rows_mode 下 verify 批走 decompose 快路的
+    // 预聚物化 scratch（K/V 各一块连续 [n_head_kv*n_kv, dk/dv] f16）+ 单实例 gather 核。
+    // conf 门 GGML_OPENCL_FA_DECOMP_ROWS=1 默认关，包内可 AB。
+    ggml_cl_buffer prealloc_fa_rgk;
+    ggml_cl_buffer prealloc_fa_rgv;
+    cl_kernel kernel_fa_rows_gather_f16 = nullptr;
     ggml_cl_buffer prealloc_fa_kq;
     ggml_cl_buffer prealloc_fa_kqv;
     ggml_cl_buffer prealloc_fa_sums;
@@ -10072,6 +10078,13 @@ static void ggml_opencl_ensure_fa_pre_kernels(ggml_backend_opencl_context * back
     cl_kernel k_v_transpose_f16 = clCreateKernel(prog_pre_f16, "flash_attn_v_transpose_f16", &err);
     if (err == CL_SUCCESS) {
         backend_ctx->fa.v_transpose_f16[{dk, dv}] = k_v_transpose_f16;
+        // [Phase B'] 同 program 的 rows 预聚物化核，维度无关，建一次即可；缺失=快路关。
+        if (backend_ctx->kernel_fa_rows_gather_f16 == nullptr) {
+            cl_kernel k_rg = clCreateKernel(prog_pre_f16, "flash_attn_pre_rows_gather_f16", &err);
+            if (err == CL_SUCCESS) {
+                backend_ctx->kernel_fa_rows_gather_f16 = k_rg;
+            }
+        }
     }
     if (backend_ctx->kernel_fa_v_transpose_q8 == nullptr && backend_ctx->has_integer_dot) {
         backend_ctx->kernel_fa_v_transpose_q8 = clCreateKernel(prog_pre_f16, "flash_attn_v_transpose_q8", &err);
@@ -30502,7 +30515,8 @@ static void ggml_cl_fa_decompose_write_chunk(
 static void ggml_cl_flash_attn_decompose(
     ggml_backend_t backend,
     const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst,
-    int64_t n_q_chunk, float scale, float max_bias
+    int64_t n_q_chunk, float scale, float max_bias,
+    const ggml_tensor * rows_t
 ) {
     auto * backend_ctx = (ggml_backend_opencl_context *) backend->context;
     const ggml_tensor * v = dst->src[2];
@@ -30513,6 +30527,62 @@ static void ggml_cl_flash_attn_decompose(
     const int64_t dv = v->ne[0];
     const int64_t n_head = q->ne[2];
     const int64_t n_head_kv = k->ne[2];
+    const int64_t dk = q->ne[0];
+
+    // [dspark-optimize Phase B' 2026-12-21] verify 批（unified KV / rows_mode）走
+    // decompose 快路：先把 rows[0..n_kv) 指向的 K/V 物理行预聚物化成连续 scratch，
+    // 之后 v_transpose/KQ/KQV 全链按 raw 寻址零改动复用（k/v 指针就地伪装）。
+    // 纯拷贝核不引入新数值；行表与 BM rows 路同源（src[5]），口径一致。
+    ggml_tensor kg, vg;
+    ggml_tensor_extra_cl extra_rgk, extra_rgv;
+    if (rows_t) {
+        GGML_ASSERT(backend_ctx->kernel_fa_rows_gather_f16 != nullptr);
+        backend_ctx->prealloc_fa_rgk.allocate(backend_ctx->context,
+            (size_t)(n_head_kv * n_kv * dk) * sizeof(ggml_fp16_t));
+        backend_ctx->prealloc_fa_rgv.allocate(backend_ctx->context,
+            (size_t)(n_head_kv * n_kv * dv) * sizeof(ggml_fp16_t));
+
+        ggml_tensor_extra_cl * extra_rows = (ggml_tensor_extra_cl *) rows_t->extra;
+        GGML_ASSERT(extra_rows != nullptr);
+        const cl_ulong rows_off = extra_rows->offset + rows_t->view_offs;
+
+        const int n_kv_i = (int) n_kv;
+        const int n_head_kv_i = (int) n_head_kv;
+
+        struct { const ggml_tensor * src; int d; cl_mem buf; } rg[2] = {
+            { k, (int) dk, backend_ctx->prealloc_fa_rgk.buffer },
+            { v, (int) dv, backend_ctx->prealloc_fa_rgv.buffer },
+        };
+        for (int i = 0; i < 2; i++) {
+            ggml_tensor_extra_cl * ex = (ggml_tensor_extra_cl *) rg[i].src->extra;
+            const cl_ulong src_off = ex->offset + rg[i].src->view_offs;
+            const cl_ulong nb1 = rg[i].src->nb[1];
+            const cl_ulong nb2 = rg[i].src->nb[2];
+            const int d_i = rg[i].d;
+            cl_kernel kern = backend_ctx->kernel_fa_rows_gather_f16;
+            cl_uint a = 0;
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_mem),   &ex->data_device));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_ulong), &src_off));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_mem),   &rg[i].buf));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(int),      &n_kv_i));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(int),      &d_i));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(int),      &n_head_kv_i));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_ulong), &nb1));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_ulong), &nb2));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_mem),   &extra_rows->data_device));
+            CL_CHECK(clSetKernelArg(kern, a++, sizeof(cl_ulong), &rows_off));
+            size_t gws[3] = { (size_t)((n_kv + 31) / 32) * 8, (size_t)((d_i + 31) / 32) * 32, (size_t) n_head_kv };
+            size_t lws[3] = { 32, 8, 1 };
+            backend_ctx->enqueue_ndrange_kernel(kern, 3, gws, lws, dst);
+        }
+
+        ggml_cl_fa_decompose_scratch_tensor(kg, extra_rgk, backend_ctx->prealloc_fa_rgk.buffer,
+                                            GGML_TYPE_F16, dk, n_kv, n_head_kv);
+        ggml_cl_fa_decompose_scratch_tensor(vg, extra_rgv, backend_ctx->prealloc_fa_rgv.buffer,
+                                            GGML_TYPE_F16, dv, n_kv, n_head_kv);
+        k = &kg;
+        v = &vg;
+    }
 
     const std::pair<int, int> dk_dv = {(int) q->ne[0], (int) dv};
 
@@ -30822,7 +30892,8 @@ static void ggml_cl_flash_attn_decompose_kq_p8(
 // GGML_OPENCL_FA_KQ_INT8=0 keeps F16 KQ; =1 enables int8 KQ for supported shapes.
 static bool ggml_cl_flash_attn_decompose_dispatch(
     ggml_backend_t backend,
-    const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst
+    const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst,
+    const ggml_tensor * rows_t
 ) {
     ggml_backend_opencl_context * backend_ctx = (ggml_backend_opencl_context *)backend->context;
 
@@ -30990,7 +31061,7 @@ static bool ggml_cl_flash_attn_decompose_dispatch(
     if (kq_p8) {
         ggml_cl_flash_attn_decompose_kq_p8(backend, q, k, dst, n_q_chunk, scale, max_bias, kqv_direct, kq_int8);
     } else {
-        ggml_cl_flash_attn_decompose(backend, q, k, dst, n_q_chunk, scale, max_bias);
+        ggml_cl_flash_attn_decompose(backend, q, k, dst, n_q_chunk, scale, max_bias, rows_t);
     }
     return true;
 }
@@ -31127,7 +31198,11 @@ static void ggml_cl_flash_attn(ggml_backend_t backend, const ggml_tensor * q, co
     }
 
     // after all lazy compiles, so the decode kernels are built during warmup as on the fused path
-    if (n_q > 1 && !rows_mode && ggml_cl_flash_attn_decompose_dispatch(backend, q, k, dst)) {
+    // [Phase B'] rows_mode 放行：conf 写 GGML_OPENCL_FA_DECOMP_ROWS=1 时 verify 批带
+    // rows 表走 decompose+pre-gather 快路（默认仍关，走 BM tile）。
+    static const bool decomp_rows = getenv("GGML_OPENCL_FA_DECOMP_ROWS") != nullptr;
+    if (n_q > 1 && (!rows_mode || decomp_rows) &&
+        ggml_cl_flash_attn_decompose_dispatch(backend, q, k, dst, rows_mode ? rows_t : nullptr)) {
         return;
     }
 

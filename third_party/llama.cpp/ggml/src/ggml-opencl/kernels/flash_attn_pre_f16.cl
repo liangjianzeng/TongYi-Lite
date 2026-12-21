@@ -204,6 +204,44 @@ __kernel void flash_attn_v_transpose_f16(
 }
 
 // Transpose V and quantize each block of 32 KV rows for the int8 KQV GEMM.
+
+// [dspark-optimize Phase B' 2026-12-21] rows 预聚物化核：verify 批（unified KV /
+// rows_mode）走 decompose 快路前，把 rows[0..n_rows) 指向的 K 或 V 物理行拷成
+// 连续 [n_rows, d] f16 scratch——decompose 的 v_transpose/KQ/KQV 全链零改动复用。
+// 纯拷贝核，不引入新数值路径（argmax 翻转修复的另一半：verify 与单 token 同算子）。
+// 布局：src_void + src_offset + head*src_nb2 + rows[k]*src_nb1 -> dst[head*n_rows+k][d]
+__kernel void flash_attn_pre_rows_gather_f16(
+    const global void * src_void, ulong src_offset,
+    global half * dst,
+    const int n_rows,
+    const int d,
+    const int n_head,
+    const ulong src_nb1,
+    const ulong src_nb2,
+    const global void * rows_void, ulong rows_offset
+) {
+    const int k    = get_group_id(0) * FA_VT_TILE;
+    const int d0   = get_group_id(1) * FA_VT_TILE;
+    const int head = get_group_id(2);
+
+    const int lx = get_local_id(0);
+    const int ly = get_local_id(1);
+
+    const global long * rows = (const global long *) ((const global char *) rows_void + rows_offset);
+    const global char * src_head = (const global char *) src_void + src_offset + (ulong) head * src_nb2;
+
+    for (int r = 0; r < FA_VT_TILE; r += FA_VT_ROWS) {
+        const int kk = k + ly + r;
+        const int dd = d0 + lx;
+        half val = (half) 0.0f;
+        if (kk < n_rows && dd < d) {
+            const ulong phys = (ulong) rows[kk];
+            val = ((const global half *) (src_head + phys * src_nb1))[dd];
+        }
+        dst[((ulong) head * n_rows + kk) * d + dd] = val;
+    }
+}
+
 __kernel void flash_attn_v_transpose_q8(
     const global void * v_void, ulong v_offset,
     global void * vt_q_void,            // char, [n_head_kv][dv][kv_pitch]
