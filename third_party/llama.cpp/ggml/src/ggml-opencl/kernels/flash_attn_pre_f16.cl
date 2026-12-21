@@ -240,7 +240,9 @@ __kernel void flash_attn_pre_rows_gather_f16(
             const ulong phys = (ulong) rows[kk];
             val = ((const global half *) (src_head + phys * src_nb1))[dd];
         }
-        dst[((ulong) head * n_rows + kk) * d + dd] = val;
+        // 行主序 [d, n_rows, head]（与 KV cache 同 layout，decompose packed-K gate 只放行
+        // nb[1]=d*n_head*2B 的 K）——head 在最内层跨步。
+        dst[((ulong) kk * n_head + head) * d + dd] = val;
     }
 }
 
