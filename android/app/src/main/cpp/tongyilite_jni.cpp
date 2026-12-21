@@ -1172,6 +1172,17 @@ struct InferenceEngine {
                 // block, so on a bandwidth-bound 27B target the speculative path
                 // nets ~zero gain. Use the full trained block.
                 n_draft_max = dspark_block_size;
+                // [dspark-optimize 2026-12-21] n_max 决测旋钮：官方 dspark greedy spec 用
+                // n_max=4（block7 训练），我们在跑全块 7——verify batch 与 n 线性相关
+                // （batch=n+1），小 n 换更便宜的 verify 轮。conf 写 TONGYILITE_DSPARK_NMAX=4
+                // 即可决测（0/超界=维持全块）。
+                if (const char * e = getenv("TONGYILITE_DSPARK_NMAX")) {
+                    const int nreq = std::atoi(e);
+                    if (nreq > 0 && nreq <= dspark_block_size) {
+                        n_draft_max = nreq;
+                        LOGI("dspark n_draft_max override via env = %d (block=%d)", nreq, dspark_block_size);
+                    }
+                }
                 // split-MoE: the verify batch (n_draft+1 tokens x n_expert_used
                 // experts) must fit the slot bank or the slot graph throws
                 // mid-generation. Keep ubatch = bank/k and draft = bank/k-3 so
