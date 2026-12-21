@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/model_info.dart';
 import '../models/model_catalog.dart';
 import '../services/inference_service.dart';
+import '../services/measure_cmd.dart' show measureContextSizeOverride;
 import '../services/model_storage_service.dart';
 import 'settings_provider.dart';
 import 'shared_providers.dart' show inferenceServiceProvider;
@@ -536,7 +537,7 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         enableGpu: gpu.enableGpu,
         gpuLayers: gpu.gpuLayers,
         gpuBackend: gpuBackendOverride ?? gpu.gpuBackend,
-        nCtx: gpu.contextSize,
+        nCtx: measureContextSizeOverride ?? gpu.contextSize,
         enableMtp: mtp,
         mmprojPath: mmprojPath, // null = 单文件自包含 VL；两文件形态由原生 mtmd_init 加载
         draftPath: draftPath,

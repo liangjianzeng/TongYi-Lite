@@ -1479,6 +1479,16 @@ struct InferenceEngine {
         // Per-turn KV clearing still uses llama_memory_seq_rm(0,0,n_ctx), which is
         // the documented API and works correctly on the unified buffer.
         ctx_params.kv_unified = true;
+        // [dspark verify税山 2026-12-20 判卷探针] 统一 KV 是"整块单 buffer"分配：
+        // 放不下即整体落 CPU，48 层 attention(FA+RESHAPE+GET_ROWS) 全踹 CPU 岛，
+        // verify 890ms 里 GPU 核时仅 ~100ms。宿主官方 server unified=false 同模型
+        // FA 在 GPU。conf 写 TONGYILITE_KV_UNI_OFF=1 → 走 classic 逐层分配（可部分
+        // 卸载）。注意判例：classic 大容量 prefill 曾有 garbage-logits 病（本行上
+        // 注释），此探针仅供小 prompt 计时判卷，不得进产品默认。
+        if (getenv("TONGYILITE_KV_UNI_OFF")) {
+            ctx_params.kv_unified = false;
+            LOGE("KV unified: DISABLED by TONGYILITE_KV_UNI_OFF (probe only)");
+        }
 
         // KV cache precision (设置→推理引擎→KV 精度): K quantized per setting,
         // default q4_0. V follows K when flash-attn is on: the OpenCL FA kernel

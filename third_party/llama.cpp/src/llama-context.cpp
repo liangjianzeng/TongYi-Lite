@@ -3257,14 +3257,31 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    // [dspark 2026-12-20 verify税山] env TONGYILITE_DECODE_DEBUG=1：三相计时——
+    // pre(线程池/expert 复位) / sched(sched_graph_compute_async 全程，含 CPU 岛拆分
+    // 与等 GPU) / tail(threadpool pause)。verify=915ms 而 GPU 核时仅 ~100ms，本探针
+    // 把税挂到哪一段从猜变成量。ERROR 级（判例：INFO 在设备侧被吞不可信）。
+    static const bool ddt = [] { const char * e = getenv("TONGYILITE_DECODE_DEBUG"); return e && e[0] == '1'; }();
+    const int64_t t_dd0 = ddt ? ggml_time_us() : 0;
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
+    const int64_t t_dd1 = ddt ? ggml_time_us() : 0;
+
     // stop polling while the other backends wrap up
     if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
         pause_fn(tp);
+    }
+
+    if (ddt) {
+        const int64_t t_dd2 = ggml_time_us();
+        LLAMA_LOG_ERROR("%s: [ddbg] ctx=%p nodes=%d splits=%d batched=%d pre=%ldus sched=%ldus tail=%ldus\n",
+                        __func__, (void *) this, (int) ggml_graph_n_nodes(gf),
+                        (int) ggml_backend_sched_get_n_splits(sched.get()), (int) batched,
+                        (long) (t_dd1 - t_dd0), (long) (t_dd2 - t_dd1), (long) (t_dd2 - t_dd0));
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));

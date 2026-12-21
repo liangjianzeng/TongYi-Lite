@@ -1274,6 +1274,8 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_get_rows_f32, kernel_get_rows_f16, kernel_get_rows_i32, kernel_get_rows_q4_0;
     cl_kernel kernel_get_rows_f32_flat = nullptr;   // [tongyi SSM state R-275] get_rows 甜点刀
     cl_kernel kernel_set_rows_f32_i64, kernel_set_rows_f32_i32, kernel_set_rows_f16_i64, kernel_set_rows_f16_i32;
+    // [dspark verify税山 C案] half 值版（值=F16/cache=F16，unified KV 写回）
+    cl_kernel kernel_set_rows_f16h_i64, kernel_set_rows_f16h_i32;
     cl_kernel kernel_set_rows_q8_0_i64, kernel_set_rows_q8_0_i32;
     cl_kernel kernel_set_rows_q8_0_soa_i64, kernel_set_rows_q8_0_soa_i32;
     cl_kernel kernel_set_rows_q4_0_i64, kernel_set_rows_q4_0_i32;
@@ -6329,6 +6331,9 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         CL_CHECK((backend_ctx->kernel_set_rows_f32_i32 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_f32_i32", &err), err));
         CL_CHECK((backend_ctx->kernel_set_rows_f16_i64 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_f16_i64", &err), err));
         CL_CHECK((backend_ctx->kernel_set_rows_f16_i32 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_f16_i32", &err), err));
+        // [dspark verify税山 C案] half 值版注册（缺内核=驱动编译失败会在此响亮报错，不静默降级）
+        CL_CHECK((backend_ctx->kernel_set_rows_f16h_i64 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_f16h_i64", &err), err));
+        CL_CHECK((backend_ctx->kernel_set_rows_f16h_i32 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_f16h_i32", &err), err));
         CL_CHECK((backend_ctx->kernel_set_rows_q8_0_i64 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_q8_0_i64", &err), err));
         CL_CHECK((backend_ctx->kernel_set_rows_q8_0_i32 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_q8_0_i32", &err), err));
         CL_CHECK((backend_ctx->kernel_set_rows_q8_0_soa_i64 = clCreateKernel(backend_ctx->program_set_rows, "kernel_set_rows_q8_0_soa_i64", &err), err));
@@ -15490,7 +15495,29 @@ static bool ggml_opencl_supports_op_inner(ggml_backend_dev_t dev, const struct g
                 // TODO: add support
                 // ref: https://github.com/ggml-org/llama.cpp/pull/14274
 #pragma message("TODO: implement BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL support (https://github.com/ggml-org/llama.cpp/pull/14661)")
-                if (op->src[0]->type != GGML_TYPE_F32) {
+                // [dspark verify税山 C案 2026-12-20] 上游门把"值张量(src[0])非 F32"
+                // 一刀切拒收。unified 记忆路径把 K/V ggml_cast 成 f16 才进 SET_ROWS →
+                // 每层 KV 写回落 CPU 岛 → 48 层 attention 流配逐层同步 = verify 890ms
+                // (GPU 核时 ~100ms)。判例教训：src[0]=值张量、cache 类型=op->type
+                // （call site (src[0],src[1],op) 实读语义）。放行 值=F16∧cache=F16
+                // （新 kernel_set_rows_f16h_* half 位拷贝，与 CPU f16 set_rows 同语义）；
+                // 其余值型维持拒绝。env GGML_OPENCL_SET_ROWS_F16=0 回归兜底，
+                // GGML_OPENCL_SET_ROWS_PROBE=1 打出两侧真实类型。
+                static const bool sr_f16 = [] { const char * e = getenv("GGML_OPENCL_SET_ROWS_F16"); return !e || e[0] != '0'; }();
+                if ([] { const char * e = getenv("GGML_OPENCL_SET_ROWS_PROBE"); return e && e[0] == '1'; }()) {
+                    static std::atomic<int> sr_logs { 0 };
+                    if (sr_logs.fetch_add(1) < 40) {
+                        GGML_LOG_ERROR("[setrows-probe] name=%s values(src0)=%s cache(op->type)=%s idx=%s ne00=%lld\n",
+                                       op->name ? op->name : "?",
+                                       ggml_type_name(op->src[0] ? op->src[0]->type : GGML_TYPE_COUNT),
+                                       ggml_type_name(op->type),
+                                       ggml_type_name(op->src[1] ? op->src[1]->type : GGML_TYPE_COUNT),
+                                       (long long) op->ne[0]);
+                    }
+                }
+                const bool vals_f16_f16 = sr_f16 && op->src[0] && op->src[0]->type == GGML_TYPE_F16 &&
+                                          op->type == GGML_TYPE_F16;
+                if (op->src[0]->type != GGML_TYPE_F32 && !vals_f16_f16) {
                     return false;
                 }
                 switch (op->type) {
@@ -17345,6 +17372,23 @@ static ggml_backend_opencl_context::ggml_cl_i3x_planes * tyl_i3x_ensure_planes(
         int K, int M, int E);
 
 static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    // [dspark 2026-12-20 verify税山] 与 get_tensor 对称的 CPU->GPU 上传计时（同 env
+    // GGML_CL_SYNC_DEBUG，每 256 次 ERROR 一条）。
+    static const bool sync_dbg_st = [] { const char * e = getenv("GGML_CL_SYNC_DEBUG"); return e && e[0] == '1'; }();
+    static int64_t stc_cnt = 0, stc_us = 0;
+    const int64_t t_st0 = sync_dbg_st ? ggml_time_us() : 0;
+    struct st_guard {
+        int64_t t0; int64_t * pc; int64_t * pu;
+        ~st_guard() {
+            if (t0 && pc && pu) {
+                *pu += ggml_time_us() - t0;
+                if (++(*pc) % 256 == 0) {
+                    GGML_LOG_ERROR("[cl-sync] set_tensor n=%lld cum=%.1fms\n", (long long)*pc, *pu / 1000.0);
+                }
+            }
+        }
+    } st_guard_{ sync_dbg_st ? t_st0 : 0, sync_dbg_st ? &stc_cnt : nullptr, sync_dbg_st ? &stc_us : nullptr };
+
     // [dspark 2026-10-18] CPU->GPU write probe: catch every sched input_cpy /
     // tensor_set destination (cl_mem + offset). Correlates with [watch] to
     // prove which copy lands on a live activation slot.
@@ -21534,6 +21578,24 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
 static void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     GGML_ASSERT(tensor->extra);
 
+    // [dspark 2026-12-20 verify税山] env GGML_CL_SYNC_DEBUG=1：CPU 岛搬运（GPU->CPU 读回）
+    // 计数+累计墙钟，每 256 次报一条 ERROR 级。verify 915ms vs GPU 核时 ~100ms，若读回
+    // 次数×单次 ms 级 ≈ 差额，税即钉在岛同步。
+    static const bool sync_dbg = [] { const char * e = getenv("GGML_CL_SYNC_DEBUG"); return e && e[0] == '1'; }();
+    static int64_t gt_cnt = 0, gt_us = 0;
+    const int64_t t_gt0 = sync_dbg ? ggml_time_us() : 0;
+    struct gt_guard {
+        int64_t t0; int64_t * pc; int64_t * pu;
+        ~gt_guard() {
+            if (t0 && pc && pu) {
+                *pu += ggml_time_us() - t0;
+                if (++(*pc) % 256 == 0) {
+                    GGML_LOG_ERROR("[cl-sync] get_tensor n=%lld cum=%.1fms\n", (long long)*pc, *pu / 1000.0);
+                }
+            }
+        }
+    } gt_guard_{ sync_dbg ? t_gt0 : 0, sync_dbg ? &gt_cnt : nullptr, sync_dbg ? &gt_us : nullptr };
+
     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
     ggml_backend_opencl_context *backend_ctx = dev_ctx->backend_ctx;
 
@@ -25129,9 +25191,17 @@ static void ggml_cl_set_rows(ggml_backend_t backend, const ggml_tensor * src0, c
                             : backend_ctx->kernel_set_rows_f32_i32;
                 break;
             case GGML_TYPE_F16:
-                kernel = (src1->type == GGML_TYPE_I64)
-                            ? backend_ctx->kernel_set_rows_f16_i64
-                            : backend_ctx->kernel_set_rows_f16_i32;
+                // [dspark verify税山 C案] 值=F16 走 half-in 内核（位拷贝）；值=F32
+                // 维持上游 float-读内核。src0=值张量（call site 52191 语义）。
+                if (src0->type == GGML_TYPE_F16) {
+                    kernel = (src1->type == GGML_TYPE_I64)
+                                ? backend_ctx->kernel_set_rows_f16h_i64
+                                : backend_ctx->kernel_set_rows_f16h_i32;
+                } else {
+                    kernel = (src1->type == GGML_TYPE_I64)
+                                ? backend_ctx->kernel_set_rows_f16_i64
+                                : backend_ctx->kernel_set_rows_f16_i32;
+                }
                 break;
             case GGML_TYPE_Q8_0:
                 kernel = (src1->type == GGML_TYPE_I64)
