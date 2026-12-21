@@ -220,8 +220,10 @@ __kernel void flash_attn_pre_rows_gather_f16(
     const ulong src_nb2,
     const global void * rows_void, ulong rows_offset
 ) {
-    const int k    = get_group_id(0) * FA_VT_TILE;
-    const int d0   = get_group_id(1) * FA_VT_TILE;
+    // 与 flash_attn_v_transpose_f16 同惯例：dim0=d（local 32），dim1=KV 行（local 8 ×
+    // FA_VT_ROWS=4 = 32 行/组），host gws={ceil(d/32)*32, ceil(n_rows/32)*8, head}。
+    const int d0   = get_group_id(0) * FA_VT_TILE;
+    const int k    = get_group_id(1) * FA_VT_TILE;
     const int head = get_group_id(2);
 
     const int lx = get_local_id(0);

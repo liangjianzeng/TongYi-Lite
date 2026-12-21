@@ -1537,6 +1537,28 @@ void llama_context::layer_inp_dev_alloc() {
     ggml_set_name(layer_inp_dev, "layer_inp_dev");
 
     layer_inp_dev_dev = model.dev_output();
+    // [TongYi-Lite dspark 2026-12-21] dev_output 落 CPU 时（app logits 回读策略，K30
+    // 实锤 "layer_inp_dev_alloc: CPU layer input buffer" 而日志却报 device buffer），
+    // dspark 注入 feature 被钉 CPU 缓冲：每步 inject_src->synchronize() 全量同步 +
+    // host copy = 隐藏 δ 税主体。layer_inp 语义即注入层输入激活，应与该层权重同设备；
+    // 取首个 enabled 注入层的 dev_layer 设备，CPU/拿不到则维持 dev_output 原样。
+    // 逃生口：conf 写 TONGYILITE_LAYER_INP_CPU=1 强制回旧行为（AB 对照用）。
+    if (layer_inp_dev_dev
+            && ggml_backend_dev_type(layer_inp_dev_dev) == GGML_BACKEND_DEVICE_TYPE_CPU
+            && !getenv("TONGYILITE_LAYER_INP_CPU")) {
+        for (size_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+            if (!cparams.embeddings_layer_inp[il]) {
+                continue;
+            }
+            ggml_backend_dev_t d = model.dev_layer((int) il);
+            if (d && ggml_backend_dev_type(d) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                layer_inp_dev_dev = d;
+                LLAMA_LOG_INFO("%s: layer input buffer pinned to injection-layer device '%s'\n",
+                               __func__, ggml_backend_dev_name(d));
+            }
+            break;
+        }
+    }
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
     buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
