@@ -235,14 +235,15 @@ __kernel void flash_attn_pre_rows_gather_f16(
     for (int r = 0; r < FA_VT_TILE; r += FA_VT_ROWS) {
         const int kk = k + ly + r;
         const int dd = d0 + lx;
-        half val = (half) 0.0f;
+        // 越界（gws 补齐到 32 的倍数）必须整写跳过：scratch 按精确 n_head*n_rows*d
+        // 分配无余量，无 guard 写 = 写穿 buffer（静态审抓出的越界写弹，第二轮）。
         if (kk < n_rows && dd < d) {
             const ulong phys = (ulong) rows[kk];
-            val = ((const global half *) (src_head + phys * src_nb1))[dd];
+            // 行主序 [d, n_rows, head]（与 KV cache 同 layout，decompose packed-K gate
+            // 只放行 nb[1]=d*n_head*2B 的 K）——head 在最内层跨步。
+            dst[((ulong) kk * n_head + head) * d + dd] =
+                ((const global half *) (src_head + phys * src_nb1))[dd];
         }
-        // 行主序 [d, n_rows, head]（与 KV cache 同 layout，decompose packed-K gate 只放行
-        // nb[1]=d*n_head*2B 的 K）——head 在最内层跨步。
-        dst[((ulong) kk * n_head + head) * d + dd] = val;
     }
 }
 
