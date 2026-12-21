@@ -142,6 +142,10 @@ __kernel void FA_TILE_NAME(
     const ulong mask_pad_nb1,
     const ulong mask_pad_nb2,
     const ulong mask_pad_nb3
+#ifdef FA_ROWS_IDX
+    , const global void* rows_void
+    , const ulong rows_off
+#endif
 ) {
     const int tid = get_local_id(0);
     const int block_q_idx = get_group_id(0);
@@ -275,8 +279,14 @@ __kernel void FA_TILE_NAME(
         for (int i = tid; i < BLOCK_N * DK_VEC; i += WG_SIZE) {
             const int row = i / DK_VEC;
             const int col = i % DK_VEC;
+#ifdef FA_ROWS_IDX
+            const int k_src_row = k_tile_start + row;
+            const long k_row_idx = ((const global int *)((const global char*)rows_void + rows_off))[k_src_row];
+            if (use_kv_pad || k_src_row < n_kv) {
+#else
             const int k_row_idx = k_tile_start + row;
             if (use_kv_pad || k_row_idx < n_kv) {
+#endif
 #ifdef FA_K_IMG
                 if (use_kv_pad) {
                     const ulong k_row_offset = batch_idx * k_tile_nb3 + head_kv_idx * k_tile_nb2 + k_row_idx * k_nb1;
@@ -296,8 +306,14 @@ __kernel void FA_TILE_NAME(
         for (int i = tid; i < BLOCK_N * DV_VEC; i += WG_SIZE) {
             const int row = i / DV_VEC;
             const int col = i % DV_VEC;
+#ifdef FA_ROWS_IDX
+            const int v_src_row = k_tile_start + row;
+            const long v_row_idx = ((const global int *)((const global char*)rows_void + rows_off))[v_src_row];
+            if (use_kv_pad || v_src_row < n_kv) {
+#else
             const int v_row_idx = k_tile_start + row;
             if (use_kv_pad || v_row_idx < n_kv) {
+#endif
                 const ulong v_row_offset = batch_idx * v_tile_nb3 + head_kv_idx * v_tile_nb2 + v_row_idx * v_nb1;
                 l_v[row][col] = ((__global KV_DATA_TYPE4*)(v_tile_base + v_row_offset))[col];
             } else {
@@ -696,6 +712,10 @@ __kernel void flash_attn_f32_f16_q1(
     const int mask_ne3,
     const global void* sinks_void,
     const ulong sinks_offset
+#ifdef FA_ROWS_IDX
+    , const global void* rows_void
+    , const ulong rows_off
+#endif
 ) {
     const int tid = get_local_id(0);
     const int head_batch_idx = get_global_id(1);
@@ -740,7 +760,12 @@ __kernel void flash_attn_f32_f16_q1(
 
     ACC_TYPE m_i = (sinks_ptr != NULL) ? sinks_ptr[head_idx] : FA_M_INIT;
     for (int k_idx = tid; k_idx < n_kv; k_idx += Q1_WG_SIZE) {
+#ifdef FA_ROWS_IDX
+        const long k_phys = ((const global int *)((const global char*)rows_void + rows_off))[k_idx];
+        const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + (ulong)k_phys * k_nb1;
+#else
         const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + k_idx * k_nb1;
+#endif
         const global KV_DATA_TYPE4* k_ptr = (const global KV_DATA_TYPE4*)(k_base + k_row_offset);
         ACC_TYPE4 dot_acc = (ACC_TYPE4)(0.0f);
         FA_UNROLL
@@ -766,8 +791,17 @@ __kernel void flash_attn_f32_f16_q1(
     ACC_TYPE l_i = 0.0f;
 
     for (int k_idx = tid; k_idx < n_kv; k_idx += Q1_WG_SIZE) {
+#ifdef FA_ROWS_IDX
+        const long k_phys = ((const global int *)((const global char*)rows_void + rows_off))[k_idx];
+        const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + (ulong)k_phys * k_nb1;
+#else
         const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + k_idx * k_nb1;
+#endif
+#ifdef FA_ROWS_IDX
+        const ulong v_row_offset = batch_idx * v_nb3 + head_kv_idx * v_nb2 + (ulong)k_phys * v_nb1;  // rows: 同 k_phys
+#else
         const ulong v_row_offset = batch_idx * v_nb3 + head_kv_idx * v_nb2 + k_idx * v_nb1;
+#endif
         const global KV_DATA_TYPE4* k_ptr = (const global KV_DATA_TYPE4*)(k_base + k_row_offset);
         const global KV_DATA_TYPE4* v_ptr = (const global KV_DATA_TYPE4*)(v_base + v_row_offset);
         ACC_TYPE4 dot_acc = (ACC_TYPE4)(0.0f);
@@ -2569,6 +2603,10 @@ __kernel void flash_attn_f32_f16_q1_split(
     global float * partial_void,
     const int n_splits,
     const int kv_per_split
+#ifdef FA_ROWS_IDX
+    , const global void* rows_void
+    , const ulong rows_off
+#endif
 ) {
     const int tid              = get_local_id(0);
     const int head_batch_idx   = get_global_id(1);
@@ -2625,7 +2663,12 @@ __kernel void flash_attn_f32_f16_q1_split(
     // pass 1a — split-local max.
     ACC_TYPE m_i = FA_M_INIT;
     for (int k_idx = kv_start + tid; k_idx < kv_end; k_idx += Q1_WG_SIZE) {
+#ifdef FA_ROWS_IDX
+        const long k_phys = ((const global int *)((const global char*)rows_void + rows_off))[k_idx];
+        const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + (ulong)k_phys * k_nb1;
+#else
         const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + k_idx * k_nb1;
+#endif
         const global KV_DATA_TYPE4 * k_ptr = (const global KV_DATA_TYPE4 *) (k_base + k_row_offset);
         ACC_TYPE4 dot_acc = (ACC_TYPE4)(0.0f);
         #pragma unroll
@@ -2652,8 +2695,17 @@ __kernel void flash_attn_f32_f16_q1_split(
     ACC_TYPE l_i = 0.0f;
 
     for (int k_idx = kv_start + tid; k_idx < kv_end; k_idx += Q1_WG_SIZE) {
+#ifdef FA_ROWS_IDX
+        const long k_phys = ((const global int *)((const global char*)rows_void + rows_off))[k_idx];
+        const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + (ulong)k_phys * k_nb1;
+#else
         const ulong k_row_offset = batch_idx * k_nb3 + head_kv_idx * k_nb2 + k_idx * k_nb1;
+#endif
+#ifdef FA_ROWS_IDX
+        const ulong v_row_offset = batch_idx * v_nb3 + head_kv_idx * v_nb2 + (ulong)k_phys * v_nb1;  // rows: 同 k_phys
+#else
         const ulong v_row_offset = batch_idx * v_nb3 + head_kv_idx * v_nb2 + k_idx * v_nb1;
+#endif
         const global KV_DATA_TYPE4 * k_ptr = (const global KV_DATA_TYPE4 *) (k_base + k_row_offset);
         const global KV_DATA_TYPE4 * v_ptr = (const global KV_DATA_TYPE4 *) (v_base + v_row_offset);
         ACC_TYPE4 dot_acc = (ACC_TYPE4)(0.0f);
