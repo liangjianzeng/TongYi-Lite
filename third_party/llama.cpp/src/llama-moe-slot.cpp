@@ -6,6 +6,20 @@
 #include "llama-model.h"
 #include "llama-moe-experts.h"
 
+#ifndef GGML_USE_OPENCL
+// 主机链接空桩（2026-12-20 host 判卷 build）：这些 OpenCL 专有 MOE staging/SVM
+// 钩子的调用点在 GPU bank/SVM 路径（buft_is_svm 恒 false、svm_upload_mode 恒
+// 非 SVM 档到不了），CPU 后端仅为过链接器。语义=no-op 与真机 CPU 路径行为一致。
+extern "C" void ggml_cl_moe_q3k_ensure_planes(ggml_tensor *) {}
+extern "C" void ggml_cl_moe_q3k_stage_wait(void **, int) {}
+extern "C" void ggml_cl_moe_q3k_pack_slot(ggml_tensor *, int, const void *) {}
+extern "C" void ggml_cl_moe_q3k_stage_pack(ggml_tensor *, int, const void *) {}
+extern "C" void ggml_cl_moe_q3k_stage_pack_async(ggml_tensor *, int, const void *, void **) {}
+extern "C" ggml_backend_buffer_type_t ggml_backend_opencl_svm_buft(ggml_backend_dev_t) { return nullptr; }
+extern "C" bool ggml_backend_opencl_buft_is_svm(ggml_backend_buffer_type_t) { return false; }
+extern "C" int ggml_cl_svm_upload_mode(void) { return 0; }
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstdarg>
