@@ -11353,6 +11353,15 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
     CL_CHECK(clGetDeviceInfo(dev_ctx->device, CL_DEVICE_EXTENSIONS, ext_str_size, ext_buffer.data(), NULL));
     ext_buffer[ext_str_size] = '\0';
 
+    // [TongYi-Lite 2026-12-22 ②立项前置] 一次性打印 command-buffer 类扩展支持——
+    // verify 图 capture-replay 若走 cl_khr_command_buffer 路线，驱动没戏直接换方案。
+    {
+        const char * ext = ext_buffer.data();
+        GGML_LOG_INFO("ggml_opencl: cmdbuf probe: khr_command_buffer=%s ext_len=%u\n",
+                      strstr(ext, "cl_khr_command_buffer") ? "YES" : "no",
+                      (unsigned) ext_str_size);
+    }
+
     // Check if ext_buffer contains cl_khr_fp16
     bool fp16_support = strstr(ext_buffer.data(), "cl_khr_fp16") != NULL;
     if (!fp16_support) {
@@ -14098,6 +14107,45 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
     vkh_op_timer vkh_gt("GRAPH_TOTAL", nullptr);   // [vkh] whole graph_compute, host CPU
+
+    // [TongYi-Lite 2026-12-22 ②可行性探针] env GGML_OPENCL_GRAPH_REC=1 才启用（缺省零扰动）。
+    // 给每个 cgraph 算 64bit 指纹（决定 args 的全部输入：op/ne/nb/src 缓冲+view_offs/op_params）。
+    // seen>=2 = 同图再现 = capture-replay 可回放；若几乎全是 seen==1（KV view_offs 每步变→
+    // 指纹每步变），②直接判死（MobiInfer 的 100% miss 教训），省数天宿主工期。判卷轮白捡。
+    if ([] { static const bool v = [] { const char * e = getenv("GGML_OPENCL_GRAPH_REC"); return e && e[0] == '1'; }(); return v; }()) {
+        auto fnv = [](uint64_t h, uint64_t v) { h ^= v; h *= 0x100000001b3ULL; return h; };
+        uint64_t key = 0xcbf29ce484222325ULL ^ (uint64_t)(unsigned) cgraph->n_nodes;
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * t = cgraph->nodes[i];
+            key = fnv(key, (uint64_t)(unsigned) t->op);
+            for (int d = 0; d < GGML_MAX_DIMS; d++) { key = fnv(key, (uint64_t) t->ne[d]); key = fnv(key, (uint64_t) t->nb[d]); }
+            key = fnv(key, (uint64_t)(uintptr_t) t->data); key = fnv(key, (uint64_t) t->view_offs);
+            for (int s = 0; s < GGML_MAX_SRC; s++) {
+                const ggml_tensor * t0 = t->src[s];
+                if (!t0) { continue; }
+                key = fnv(key, (uint64_t)(uintptr_t) (t0->buffer ? (const char *) ggml_backend_buffer_get_base(t0->buffer) + t0->buffer->size : t0->data));
+                key = fnv(key, (uint64_t) t0->view_offs);
+            }
+            uint64_t pp = 0;
+            memcpy(&pp, t->op_params, sizeof(pp) < sizeof(t->op_params) ? sizeof(pp) : sizeof(t->op_params));
+            key = fnv(key, pp);
+        }
+        static std::unordered_map<uint64_t, std::pair<int, int>> g_seen;   // key -> {seen, n_nodes}
+        static long g_graphs = 0;
+        auto & ent = g_seen[key];
+        if (!ent.second) { ent.second = cgraph->n_nodes; }
+        ent.first++;
+        if (++g_graphs % 200 == 0) {
+            int replayable = 0, max_seen = 0; size_t distinct = g_seen.size();
+            for (const auto & kv : g_seen) {
+                if (kv.second.first >= 2) { replayable++; }
+                if (kv.second.first > max_seen) { max_seen = kv.second.first; }
+            }
+            GGML_LOG_INFO("[graph-rec] graphs=%ld distinct=%zu replayable(>=2)=%d max_seen=%d -> %s\n",
+                          g_graphs, distinct, replayable, max_seen,
+                          distinct && replayable * 4 >= (int) distinct ? "② GO：同图再现，回放可行" : "② NO：逐步图变（KV view_offs 主导），capture-replay 判死");
+        }
+    }
 
     // [tongyi 2026-10-25 host-timing] decode bottleneck adjudicator: process CPU time
     // of the submit loop (no sync waits) + kernel count. GGML_OPENCL_HOST_TIMING=1.

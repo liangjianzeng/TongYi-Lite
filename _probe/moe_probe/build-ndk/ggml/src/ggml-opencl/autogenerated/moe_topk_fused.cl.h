@@ -62,7 +62,11 @@ R"(//   dst[K*nt + row*K + k]       = (float)id[k] (plane 1)
 )"
 R"(//
 )"
-R"(// Launch: ONE workgroup per token row, local_size = 128 (one thread/expert).
+R"(// Launch: ONE workgroup per token row, local_size = ROUNDUP32(E)（一线程一专家；
+)"
+R"(// 派发侧形参化，R2'-prep 2026-12-18：E≤256/G≤16/gu≤8/K≤32 契约，upper bounds
+)"
+R"(// 与 dispatch GGML_ASSERT 同源——本表列 = 核内 __local 静态数组尺寸，扩容须两处同改）。
 )"
 R"(// Args (fork convention): base pointers + ulong offsets.
 )"
@@ -104,7 +108,15 @@ R"(        const float w_scale) {
 )"
 R"(    const int t = get_local_id(0);
 )"
-R"(    const int row = get_group_id(0);     // one workgroup per token
+R"(    // [tongyi R2'-fix 2026-12-18] 出生即坏案（R12 同族，probe tkf4 金标定罪）：
+)"
+R"(    // 派发 = global{lws0,nt,1}/local{lws0,1,1} → dim0 恒 1 workgroup，**token 在
+)"
+R"(    // dim1** —— 原 get_group_id(0) 恒 0 = nt>1 全部写 row0（nt1 侥幸对/nt8+全错/
+)"
+R"(    // Ling 形同错，真机零暴露 = 无 Ling 模型 + env 从未开）。
+)"
+R"(    const int row = get_group_id(1);   // one workgroup per token
 )"
 R"(
 )"
@@ -116,17 +128,17 @@ R"(    __global float * out = (__global float *)((__global char *) dst + offsetd
 )"
 R"(
 )"
-R"(    __local float p_sel[128];    // sigmoid + bias (selection score)
+R"(    __local float p_sel[256];    // sigmoid + bias (selection score)   [R2'-prep 128→256]
 )"
-R"(    __local float p_raw[128];    // sigmoid only (weight source)
+R"(    __local float p_raw[256];    // sigmoid only (weight source)       [R2'-prep]
 )"
-R"(    __local float gsum[8];       // per-group top-2 sum
+R"(    __local float gsum[16];      // per-group top-2 sum (G <= 16)      [R2'-prep 8→16]
 )"
-R"(    __local int   gsel[4];       // selected group ids (gu <= 4)
+R"(    __local int   gsel[8];       // selected group ids (gu <= 8)       [R2'-prep 4→8]
 )"
-R"(    __local float masked[128];
+R"(    __local float masked[256];   // group-masked selection scores     [R2'-prep 128→256]
 )"
-R"(    __local int   topk[8];
+R"(    __local int   topk[32];      // (K <= 32; MiniCPM5 K=16)           [R2'-prep 8→32]
 )"
 R"(
 )"

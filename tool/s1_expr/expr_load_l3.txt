@@ -1,0 +1,1 @@
+InferenceService().loadModel('/data/data/com.dgxspark.tongyilite/app_flutter/models/MiniCPM5-15B-A2.5B-IQ3_XXS.gguf', nCtx: 4096, enableGpu: false, gpuLayers: 0, gpuBackend: 'auto').then((ok) { debugPrint('LEG_LOAD_L3 {"ok":' + ok.toString() + '}'); })
