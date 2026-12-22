@@ -587,6 +587,21 @@ struct InferenceEngine {
     int  mtp_empty_streak = 0;
     bool mtp_spec_dead    = false;
 
+    // 收益门控（2026-12-22 止血件，宿主静态开发；正确性=USB 测试机，判卷=K90）。
+    // 自适应按 accept 档位收缩 n，但当前 γ（行价≈0.34×n）下 rate=0.366 仍是净亏
+    // （实测 4.3-5.8 vs no-spec 11.8）——门控用逐步 (n_draft, verify_ms) 最小二乘
+    // 回归截距估 no-spec 单步时长，对比 spec 实测吞吐；净亏 → 关草稿走空草稿
+    // fallback（n=0 普通解码，复用 mtp_spec_dead 同一条退化通路），周期重新探针。
+    // conf 开关 TONGYILITE_SPEC_REVENUE_GATE=1（缺省关=不改产品行为，供 AB）。
+    bool   rg_enabled    = false;
+    bool   rg_off        = false;   // 当前窗口关断：跳过草稿，直通普通解码
+    int    rg_off_steps  = 0;       // 关断期已跑步数（≥24 步重新探针）
+    int    rg_win_steps  = 0;       // 当前窗口步数（每 8 步裁决一次）
+    int    rg_n          = 0;       // 拟合样本数（含 n=0 直通步，恰为截距样本）
+    double rg_sx  = 0, rg_sxx = 0, rg_sy = 0, rg_sxy = 0; // Σn,Σn²,Σverify_ms,Σn·verify_ms
+    double rg_sz  = 0;              // Σsample_ms（直通步的 sample 相计入 plain 侧开销）
+    double rg_tok = 0, rg_step = 0; // Σ(accepted+1), Σstep_ms（窗口内）
+
     // Cross-turn KV incremental prefill. Instead of wiping the whole KV and
     // re-prefilling the entire conversation every turn, we keep the common prefix
     // of the previous turn's prompt and only prefill the newly-added suffix.
@@ -3126,6 +3141,11 @@ struct InferenceEngine {
                 mtp_accept_sum   = 0;
                 mtp_draft_sum    = 0;
                 mtp_adaptive_max = n_draft_max;
+                // 收益门：每 completion 全新评估（域不同结论不同）；仅 dspark 路启用
+                // （MTP 恒 n_draft_max=1 无门控空间）。
+                rg_enabled   = !mtp_enabled && getenv("TONGYILITE_SPEC_REVENUE_GATE") != nullptr;
+                rg_off = false; rg_off_steps = 0; rg_win_steps = 0;
+                rg_n = 0; rg_sx = rg_sxx = rg_sy = rg_sxy = rg_sz = rg_tok = rg_step = 0;
                 // Draft context that must be kept in sync with the target batch:
                 // the MTP head ctx, or the independent dspark draft ctx.
                 llama_context * dft_ctx = mtp_enabled ? mtp_ctx : dspark_ctx;
@@ -3152,7 +3172,7 @@ struct InferenceEngine {
                     // 1) generate a fresh draft from the MTP head
                     // （mtp_spec_dead：草稿引擎连续空产已被判死，跳过整个
                     // draft+seq_rm 段，verify 退化为 n_draft=0 的普通解码。）
-                    if (draft.empty() && !mtp_spec_dead) {
+                    if (draft.empty() && !mtp_spec_dead && !rg_off) {
                         // Adaptive draft budget: shrink n_draft when the head's recent
                         // acceptance is low so the target verify batch stays small and
                         // we stop paying for drafts that get rejected. Restore the full
@@ -3295,6 +3315,48 @@ struct InferenceEngine {
                     common_speculative_accept(mtp_spec, seq_id, (uint16_t)(ids.size() - 1));
                     LOGI("[%s] accepted %zu/%zu draft tokens", driver_tag, ids.size() - 1, draft.size());
                     reportSpecLog("[%s] accepted %zu/%zu draft tokens", driver_tag, ids.size() - 1, draft.size());
+
+                    // 收益门评估（2026-12-22 止血件）：拟合 verify_ms = b1 + s·n（最小二乘），
+                    // 截距 b1≈no-spec 单步 verify 成本；spec 窗口吞吐净亏于 plain 估速即关断，
+                    // 关断期走空草稿 fallback（普通解码），每 24 步重新探针开窗。
+                    if (rg_enabled) {
+                        const double draft_ms  = std::chrono::duration_cast<std::chrono::microseconds>(t_ph1 - t_ph0).count() / 1000.0;
+                        const double verify_ms = std::chrono::duration_cast<std::chrono::microseconds>(t_ph2 - t_ph1).count() / 1000.0;
+                        const double sample_ms = std::chrono::duration_cast<std::chrono::microseconds>(t_ph3 - t_ph2).count() / 1000.0;
+                        const double step_ms   = std::chrono::duration_cast<std::chrono::microseconds>(t_ph3 - t_start).count() / 1000.0;
+                        const double ni = (double) draft.size();
+                        (void) draft_ms; // 拟合只取 (n, verify_ms)：draft 相波动经 tok/step 计入吞吐侧
+                        rg_n++; rg_sx += ni; rg_sxx += ni * ni; rg_sy += verify_ms; rg_sxy += ni * verify_ms; rg_sz += sample_ms;
+                        rg_tok += (double) ids.size(); rg_step += step_ms;
+                        if (++rg_win_steps >= 8) {
+                            double b1 = -1.0;
+                            if (rg_n >= 4) {
+                                const double den = (double) rg_n * rg_sxx - rg_sx * rg_sx;
+                                if (den > 1e-9) {
+                                    b1 = (rg_sy * rg_sxx - rg_sx * rg_sxy) / den;
+                                    if (b1 < 1.0) b1 = -1.0;                    // 拟合不可信（斜率病态）
+                                } else if (rg_sx == 0) {
+                                    b1 = rg_sy / rg_n;                           // 关断期全是 n=0 步：均值即截距
+                                }
+                            }
+                            if (rg_off) {                                        // 关断必须可退出（自审：防锁死）
+                                if (++rg_off_steps >= 24) {
+                                    rg_off = false; rg_off_steps = 0;
+                                    LOGI("[%s] revenue-gate: re-probe open (b1=%.1fms)", driver_tag, b1);
+                                }
+                            } else if (b1 > 0 && rg_step > 0) {
+                                const double tps_spec  = 1000.0 * rg_tok / rg_step;
+                                const double tps_plain = 1000.0 / (b1 + rg_sz / rg_n);
+                                if (tps_spec < 0.95 * tps_plain) {
+                                    rg_off = true; rg_off_steps = 0;
+                                    LOGI("[%s] revenue-gate: OFF spec=%.2f < 0.95*plain_est=%.2f (b1=%.1fms n=%d) -> plain steps",
+                                         driver_tag, tps_spec, tps_plain, b1, rg_n);
+                                    reportSpecLog("[%s] revenue-gate OFF spec=%.2f plain_est=%.2f", driver_tag, tps_spec, tps_plain);
+                                }
+                            }
+                            rg_win_steps = 0; rg_n = 0; rg_sx = rg_sxx = rg_sy = rg_sxy = rg_sz = rg_tok = rg_step = 0;
+                        }
+                    }
 
                     // Feed the running acceptance window (draft.size() is captured
                     // here before the vector is cleared below).
