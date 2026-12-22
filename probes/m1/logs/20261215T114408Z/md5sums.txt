@@ -1,0 +1,10 @@
+f58a86712a6cf585e08063b74941a193  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/cl_cmdbuf_probe
+fe8abefbb2d37dbbaeb8110f659c0c37  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/cl_subgroup_probe
+d3f0bdd97a9525e5eee489ae0fe9eaa2  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/MD5SUMS.txt
+507532914f494df730e20b5e175dfcac  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/P1_gpu_bw
+7015d71a32e046edd57d30d8a6f427a7  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/P1_gpu_bw_write
+5f7f84782ec4ef8d2591db82a2ae3259  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/P2_multiblock
+056ceae9b895376eeeabf5bde691e827  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/P3_caps
+21f9489bf11689ec25d96c70e3edf79f  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/P6_ufs_slab
+91077d3316eb147697e28ccf56b70513  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/P8_rss_holder
+833d1b8f4eafe95195d0f150ef3e1f24  /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/dist/T0_skeleton

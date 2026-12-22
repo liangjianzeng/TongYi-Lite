@@ -1,0 +1,3 @@
+_selftest/
+__pycache__/
+*.pyc

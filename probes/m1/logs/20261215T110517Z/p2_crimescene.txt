@@ -1,0 +1,12 @@
+== P2 rc/log ==
+__RC__=137
+Killed 
+== 全部文件 ==
+P1_gpu_bw.log
+P1_gpu_bw.rc
+P1_gpu_bw_write.log
+P1_gpu_bw_write.rc
+P2_multiblock.log
+P2_multiblock.rc
+== 活体进程 ==
+== dmesg/lmk 痕迹 ==
