@@ -1,0 +1,141 @@
+== M1 预检 ==
+PREFLIGHT serial=<redacted-tailscale-830>:5555 state=device
+PREFLIGHT device: M332BF 17 Enforcing aarch64 2000
+PREFLIGHT opencl: -rw-r--r-- 1 root root 87504 2009-01-01 08:00 /vendor/lib64/libOpenCL.so
+PREFLIGHT meminfo: MemFree:         2130272 kB
+PREFLIGHT meminfo: MemAvailable:    8248720 kB
+sed: -e 表达式 #1, 字符 16: “s”的未知选项↵
+PREFLIGHT gpu: 31200
+PREFLIGHT gpu: 36300
+PREFLIGHT gpu: 37000
+M1_OCL target='/vendor/lib64/libOpenCL.so'
+== push 产物 → /data/local/tmp/m1 ==
+pushed=9 个二进制；md5 → /home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z/md5sums.txt
+---- P3_caps (rc=0) 日志：/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z/P3_caps.log ----
+    CMDBUF_FN name=clFinalizeCommandBufferKHR resolvable=0
+    CMDBUF_FN name=clRetainCommandBufferKHR resolvable=0
+    CMDBUF_FN name=clReleaseCommandBufferKHR resolvable=0
+    CMDBUF_FN name=clEnqueueCommandBufferKHR resolvable=0
+    CMDBUF_FN name=clCommandBarrierWithWaitListKHR resolvable=0
+    CMDBUF_FN name=clCommandCopyBufferKHR resolvable=0
+    CMDBUF_FN name=clCommandNDRangeKernelKHR resolvable=0
+    CMDBUF_FN name=clCommandFillBufferKHR resolvable=0
+    CAP kernel_sgb build_ok=1 build_opts="-cl-std=CL3.0"
+    CAP kernel_max_sub_group_size_for_ndrange rc=-30
+    CAP kernel_sub_group_count_for_ndrange rc=-30
+    CAP kernel_sub_group_info_MAX_SUB_GROUP_SIZE rc=-30
+    CAP kernel_sub_group_info_MAX_NUM_SUB_GROUPS rc=-30
+    CAP kernel_sgb_infoKHR present=1 probe_rc=-30 need=0
+    CAP kernel_sgb launch_err=0
+    MAP_SMOKE_BEGIN bytes=4194304 check=4194304
+    MAP_SMOKE case=map_write_then_readback unmap_err=0
+    MAP_SMOKE case=map_write_then_readback read_err=0 mismatch=0 first_idx=0 consistent=1
+    MAP_SMOKE case=write_then_map_read write_err=0
+    MAP_SMOKE case=write_then_map_read mismatch=0 first_idx=0 consistent=1
+    MAP_SMOKE case=write_then_map_read unmap_err=0
+    MAP_SMOKE case=rw_map_writeback unmap_err=0 read_err=0 mismatch=0 first_idx=0 consistent=1
+    MAP_SMOKE_END
+    P3_RESULT machine_readable=1 (P3 判据＝出机读结论即达标，正本见 README 预注册表 P3 行)
+    P3_DONE
+---- P3b_cl_subgroup_probe (rc=0) 日志：/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z/P3b_cl_subgroup_probe.log ----
+    [probe] clGetPlatformIDs rc=0 n=1
+    [probe] platform[0] name='QUALCOMM Snapdragon(TM)'
+    [probe] clGetDeviceIDs rc=0 n=1
+    
+    ===== device[0] =====
+      name             rc=0 'QUALCOMM Adreno(TM) 830'
+      vendor           rc=0 'QUALCOMM'
+      device_version   rc=0 'OpenCL 3.0 Adreno(TM) 830'
+      driver_version   rc=0 'OpenCL 3.0 QUALCOMM build: 0800.75.1 Compiler E031.47.18.56'
+      profile          rc=0 'FULL_PROFILE'
+      extensions       rc=0 bytes=1584
+      extensions = cl_ext_image_from_buffer cl_ext_image_requirements_info cl_khr_3d_image_writes cl_khr_byte_addressable_store cl_khr_depth_images cl_khr_egl_event cl_khr_egl_image cl_khr_extended_bit_ops cl_khr_external_memory cl_khr_external_memory_dma_buf cl_khr_external_memory_opaque_fd cl_khr_external_semaphore cl_khr_external_semaphore_sync_fd cl_khr_fp16 cl_khr_gl_sharing cl_khr_global_int32_base_atomics cl_khr_global_int32_extended_atomics cl_khr_image2d_from_buffer cl_khr_integer_dot_product cl_khr_kernel_clock cl_khr_local_int32_base_atomics cl_khr_local_int32_extended_atomics cl_khr_mipmap_image cl_khr_semaphore cl_khr_srgb_image_writes cl_khr_subgroups cl_khr_subgroup_ballot cl_khr_subgroup_extended_types cl_khr_subgroup_non_uniform_arithmetic cl_khr_subgroup_non_uniform_vote cl_khr_subgroup_rotate cl_khr_subgroup_shuffle cl_khr_subgroup_shuffle_relative cl_khr_suggested_local_work_size cl_qcom_accelerated_image_ops cl_qcom_android_ahardwarebuffer_host_ptr cl_qcom_android_native_buffer_host_ptr cl_qcom_bfloat16_product cl_qcom_bitreverse cl_qcom_compressed_image cl_qcom_create_buffer_from_image cl_qcom_dmabuf_host_ptr cl_qcom_dot_product8 cl_qcom_ext_host_ptr cl_qcom_ext_host_ptr_iocoherent cl_qcom_extended_query_image_info cl_qcom_extract_image_plane cl_qcom_filter_bicubic cl_qcom_ml_ops cl_qcom_other_image cl_qcom_perf_hint cl_qcom_priority_hint cl_qcom_protected_context cl_qcom_recordable_queues cl_qcom_subgroup_shuffle cl_qcom_vector_image_ops cl_qcom_onchip_global_memory cl_qcom_large_buffer cl_qcom_ahardwarebuffer_direct_import cl_qcom_local_memory_control 
+      [判定A] 扩展串: cl_khr_subgroups=YES  cl_khr_subgroup_extended_types=YES  cl_intel_subgroups=no  cl_qcom_subgroup_shuffle=YES
+      [判定A] SUB_GROUP_INDEPENDENT_FORWARD_PROGRESS rc=0 val=1 ()
+      [判定B] SUB_GROUP_SIZES_INTEL rc=-30 bytes=4 值=0 
+      [判定B] MAX_NUM_SUB_GROUPS rc=0 val=16
+      [判定B] PREFERRED_WORK_GROUP_SIZE_MULTIPLE rc=0 val=8
+      [小结] A(串被藏)=不成立（串在，问题不在扩展表）  B(caps 无值)=不成立（caps 有值）
+    
+    读法：A 成立 + IFP=0 ⇒ 两行补丁（api/device.rs:314 报 true + core/device.rs:770 打开 add_ext）
+          A 成立 + caps 也无值 ⇒ 先修 fork winsys 的 threadsize_base→caps->subgroup_sizes
+          A 不成立 ⇒ ggml 的探测条件本身有问题，回到 ggml-opencl 侧查
+---- P3c_cl_cmdbuf_probe (rc=0) 日志：/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z/P3c_cl_cmdbuf_probe.log ----
+    == cl_cmdbuf_probe（S0 线① A6b）==
+    device : OpenCL 3.0 Adreno(TM) 830
+    ocl    : OpenCL 3.0 Adreno(TM) 830
+    lib    : /vendor/lib64/libOpenCL.so
+    [cap] cl_khr_command_buffer                : NO
+    [cap] cl_khr_command_buffer_mutable_dispatch: NO
+    [base] 逐条提交 1024 次: host 6.99 ms → 6.82 µs/launch；含完成 11.01 µs/launch
+    [BENCH] mode=probe stack=S-VOCL model=tiny dev=740 la=auto thermal=warm ngl=na kv=na ubatch=1024 build=cl_cmdbuf_probe prompt=na leg=1/1 tok=1024 metric=submit us_per_launch=6.82 us_per_replay_of_1024=-1.000 cmdbuf=0
+---- T0_skeleton (rc=0) 日志：/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z/T0_skeleton.log ----
+        const float4 v = a[i & mask];
+        if (v.x + v.y + v.z + v.w == 1.2345e38f) sink[0] = v.x;
+    }
+    T0_KERNEL_END
+    T0_HIST size=32:161 size=64:140 size=128:155 size=256:138 size=512:137 size=1024:150 size=2048:139 size=4096:150 (counts over 1170 launches)
+    T0_TOKEN regime=sync tok=1 ms=196.663
+    T0_TOKEN regime=sync tok=2 ms=192.897
+    T0_TOKEN regime=sync tok=3 ms=199.658
+    T0_TOKEN regime=sync tok=4 ms=190.450
+    T0_TOKEN regime=sync tok=5 ms=197.174
+    T0_TOKEN regime=sync tok=6 ms=188.566
+    T0_TOKEN regime=sync tok=7 ms=188.502
+    T0_TOKEN regime=sync tok=8 ms=190.947
+    T0_TOKEN regime=batched tok=1 ms=9.069
+    T0_TOKEN regime=batched tok=2 ms=8.692
+    T0_TOKEN regime=batched tok=3 ms=8.357
+    T0_TOKEN regime=batched tok=4 ms=8.303
+    T0_TOKEN regime=batched tok=5 ms=7.830
+    T0_TOKEN regime=batched tok=6 ms=8.430
+    T0_TOKEN regime=batched tok=7 ms=7.550
+    T0_TOKEN regime=batched tok=8 ms=7.846
+    SKELETON sync_ms=191.922 batched_ms=8.330 per_launch_sync_us=164.04 per_launch_batched_us=7.12
+    SKELETON_EXTRA launches=1170 tokens=8 warm=1 empty_token_ms=0.000 spectrum=default seed=20261215 lws_mode=64 reset_args=0
+    SKELETON_VERDICT batched=green green_ms=20.0 yellow_ms=40.0 (判据正本＝README 预注册表 T0 行)
+    T0_DONE
+---- P6_ufs_slab (rc=0) 日志：/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z/P6_ufs_slab.log ----
+    P6_NOTE action=build path=/data/local/tmp/m1/p6_slab.bin bytes=268435456 reason=missing
+    P6_CFG path=/data/local/tmp/m1/p6_slab.bin file_mib=256 slab_bytes=1638400 slots=163 reads=320 seed=20261215 align=4096 threshold_source=README_P6_row
+    P6_CFG offset_plan=slot_aligned_random_with_replacement adjacent_dup=2
+    P6_NOTE drop_caches=skipped (Permission denied)
+    P6_PASS mode=direct threads=1 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=201.4 GB/s=2.604 p50_ms=0.606 p95_ms=0.818 median_ms=0.606
+    P6_PASS mode=direct threads=4 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=118.3 GB/s=4.430 p50_ms=1.447 p95_ms=1.626 median_ms=1.447
+    P6_PASS mode=cold_buffered threads=1 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=557.0 GB/s=0.941 p50_ms=1.586 p95_ms=1.937 median_ms=1.586
+    P6_PASS mode=cold_buffered threads=4 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=181.0 GB/s=2.896 p50_ms=1.992 p95_ms=2.651 median_ms=1.992
+    P6_RESULT reads=320 slab_bytes=1638400 total_bytes=524288000 (判据＝GB/s 与 p95，正本见 README 预注册表 P6 行)
+    P6_DONE
+
+================ M1 SUMMARY（判据正本＝README.md 预注册表 ← 性能计划 §4.1） ================
+探针 读数项                  读数         预注册阈值                判定
+P1     GPU DRAM 读带宽(GB/s)   无数据      绿≥40 黄25-40 红<25       无数据
+P1w    GPU DRAM 写带宽(GB/s)   无数据      （计划未预注册，仅档案） —
+T0     批量体/token(ms)        8.330          绿≤20 黄20-40 红>40       绿
+T0     逐发同步/token(ms)     191.922        （地板对照，不判据） —
+P2     并存块数/总 MiB       ?/?块/MiB     绿 全成功 黄 >4GiB 触顶 红 并存失败 无数据
+P3     机读结论               已出         出机读结论即达标       绿
+P6     UFS slab 随机 GB/s｜p95ms 2.604｜0.818  绿≥0.9且p95<3 黄0.5-0.9 红<0.5 绿
+P8     killed｜max RSS MiB       未跑（--p8 才跑） 绿 无kill 黄 可缓解 红 必死 —
+
+原始读数行（照抄，便于裁决会核对）：
+  SKELETON sync_ms=191.922 batched_ms=8.330 per_launch_sync_us=164.04 per_launch_batched_us=7.12
+  SKELETON_VERDICT batched=green green_ms=20.0 yellow_ms=40.0 (判据正本＝README 预注册表 T0 行)
+  P6_PASS mode=direct threads=1 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=201.4 GB/s=2.604 p50_ms=0.606 p95_ms=0.818 median_ms=0.606
+  P6_PASS mode=direct threads=4 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=118.3 GB/s=4.430 p50_ms=1.447 p95_ms=1.626 median_ms=1.447
+  P6_PASS mode=cold_buffered threads=1 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=557.0 GB/s=0.941 p50_ms=1.586 p95_ms=1.937 median_ms=1.586
+  P3_RESULT machine_readable=1 (P3 判据＝出机读结论即达标，正本见 README 预注册表 P3 行)
+  P6_PASS mode=direct threads=4 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=118.3 GB/s=4.430 p50_ms=1.447 p95_ms=1.626 median_ms=1.447
+  P6_PASS mode=cold_buffered threads=1 reads=320 ok=320 err=0 short=0 errno=0 slab_bytes=1638400 total_bytes=524288000 wall_ms=557.0 GB/s=0.941 p50_ms=1.586 p95_ms=1.937 median_ms=1.586
+
+日志目录（repo 内，禁 /tmp 单链）：/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z
+  总计 68
+  -rw-r--r-- 1 jianzengliang jianzengliang  1132 12月 15 19:44 md5sums.txt
+  -rw-r--r-- 1 jianzengliang jianzengliang  2800 12月 15 19:44 P3b_cl_subgroup_probe.log
+  -rw-r--r-- 1 jianzengliang jianzengliang 14301 12月 15 19:44 P3_caps.log
+  -rw-r--r-- 1 jianzengliang jianzengliang   552 12月 15 19:44 P3c_cl_cmdbuf_probe.log
+  -rw-r--r-- 1 jianzengliang jianzengliang  1212 12月 15 19:44 P6_ufs_slab.log
+  -rw-r--r-- 1 jianzengliang jianzengliang   348 12月 15 19:44 preflight.log
+  -rw------- 1 jianzengliang jianzengliang 26441 12月 15 19:44 README.snapshot.md
+  -rw-r--r-- 1 jianzengliang jianzengliang  1639 12月 15 19:44 T0_skeleton.log
+M1_DONE logdir=/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite/probes/m1/logs/20261215T114408Z
