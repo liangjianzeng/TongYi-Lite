@@ -131,7 +131,7 @@ static const char * htp_power_mode_to_str(int mode) {
 }
 
 size_t opt_mbuf_dyn    = 512ul * 1024 * 1024;      // max dynamic (compute) buffer size
-size_t opt_mbuf_static = 1ul * 1024 * 1024 * 1024; // max static (weight/KV) buffer size
+size_t opt_mbuf_static = 256ul * 1024 * 1024; // max static (weight/KV) buffer size — M1: lowered from 1 GiB (864 MB grouped weight buffer hit the fastrpc_mmap AEE_EFAILED wall on Android 16 CDSP)
 size_t opt_mbuf_total  = 0;                        // total buffer space limit (0 = unconstrained)
 
 int    opt_mm_select     = 3; // 3 = W8A8 INT HMX -> FP16 HMX -> HVX -> CPU (default), 2 = FP16 HMX -> HVX -> CPU, 1 = HVX -> CPU, 0 = CPU
@@ -331,6 +331,12 @@ struct ggml_hexagon_session {
     uint32_t n_hmx       = 0;
     uint64_t vtcm_size   = 0;
     size_t   max_vmem    = 0;
+    // M1 r5: currently-mapped accounting (up in mmap(), down in unmap()). The
+    // r4 wall is suspected to be a cumulative fastrpc_mmap ceiling (~3 GiB on
+    // this unsigned PD), not a per-buffer size limit — these counters make the
+    // wall position directly readable from logcat.
+    size_t   mapped_bytes_now = 0;
+    uint32_t mapped_count_now = 0;
     uint32_t fence_seq   = 0;
 
     std::atomic<uint64_t> batch_req_seq{0};
@@ -481,31 +487,72 @@ struct ggml_hexagon_shared_buffer {
 
         GGML_ASSERT(!this->pinned || !this->extended);
 
-        fastrpc_map_flags flags = this->pinned ? FASTRPC_MAP_FD : (this->extended ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_DELAYED);
+        // Primary mapping mode: preserves the original pinned/delayed intent.
+        //   pinned  -> FASTRPC_MAP_FD                       (immediate; control/shm buffers)
+        //   weights -> FASTRPC_MAP_FD_DELAYED[_EXTENDED]    (lazy; pre-map optimization)
+        fastrpc_map_flags primary = this->pinned
+                ? FASTRPC_MAP_FD
+                : (this->extended ? FASTRPC_MAP_FD_DELAYED_EXTENDED : FASTRPC_MAP_FD_DELAYED);
 
-        int err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
-        if (err != 0) {
-            if (this->extended) {
-                flags = FASTRPC_MAP_FD_EXTENDED;
+        // Fallback ladder. On some targets the delayed/extended modes are not
+        // accepted by fastrpc_mmap even though the immediate mode works
+        // (observed on Android 16 CDSP: fastrpc returns AEE_EFAILED for the
+        // delayed mode while the pinned FASTRPC_MAP_FD buffer maps fine).
+        // Probe the remaining modes so the buffer can still be mapped, and log
+        // which mode the target actually accepts. AEE_EALREADY counts as success.
+        const fastrpc_map_flags fallbacks[] = {
+            FASTRPC_MAP_FD,
+            FASTRPC_MAP_FD_DELAYED_EXTENDED,
+            FASTRPC_MAP_FD_EXTENDED,
+            // M1 r5: last-resort rungs, never tried on this target before.
+            // If the wall is resource exhaustion (cumulative IOVA) these fail
+            // too; if FASTRPC_MAP_STATIC maps from a pre-reserved region it
+            // may succeed past the wall. Either outcome is diagnostic.
+            FASTRPC_MAP_STATIC,
+            FASTRPC_MAP_RESERVED,
+        };
+
+        int err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), primary);
+        if (err != 0 && err != AEE_EALREADY) {
+            GGML_LOG_WARN("ggml-hex: %s mmap primary mode %d rejected (err 0x%08x) size %zu fd %d - probing fallbacks\n",
+                    sess->c_name(), (int) primary, (unsigned) err, size(), fd());
+            for (fastrpc_map_flags fb : fallbacks) {
+                if ((int) fb == (int) primary) continue;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), fb);
+                if (err == 0 || err == AEE_EALREADY) {
+                    GGML_LOG_WARN("ggml-hex: %s buffer mapped via fallback mode %d (size %zu fd %d)\n",
+                            sess->c_name(), (int) fb, size(), fd());
+                    primary = fb;
+                    break;
+                }
+                GGML_LOG_WARN("ggml-hex: %s fallback mode %d rejected (err 0x%08x)\n",
+                        sess->c_name(), (int) fb, (unsigned) err);
             }
-            HEX_VERBOSE("ggml-hex: %s mmap failed (err 0x%08x), retrying in 100ms...\n", sess->c_name(), (unsigned) err);
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            err = fastrpc_mmap(sess->domain_id, fd(), (void *) base(), 0, size(), flags);
         }
 
-        if (err != 0) {
-            GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x\n", sess->c_name(),
-                    sess->domain_id, size(), fd(), (unsigned) err);
+        if (err != 0 && err != AEE_EALREADY) {
+            GGML_LOG_ERROR("ggml-hex: %s buffer mapping failed : domain_id %d size %zu fd %d error 0x%08x (all modes exhausted)\n",
+                    sess->c_name(), sess->domain_id, size(), fd(), (unsigned) err);
             if (!this->pinned) {
-                GGML_LOG_ERROR("ggml-hex: %s possibly out of IOVA space, try --no-host\n", sess->c_name());
+                GGML_LOG_ERROR("ggml-hex: %s possibly out of IOVA space or buffer too large to map; try --no-host / smaller GGML_HEXAGON_MBUF\n", sess->c_name());
             }
             throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
         }
 
-        HEX_VERBOSE("ggml-hex: %s mapped buffer: base %p size %zu fd %d pinned %u extended %u\n",
-                sess->c_name(), (void *) base(), size(), fd(), pinned, extended);
+        HEX_VERBOSE("ggml-hex: %s mapped buffer: base %p size %zu fd %d pinned %u extended %u mode %d\n",
+                sess->c_name(), (void *) base(), size(), fd(), pinned, extended, (int) primary);
 
         this->mapped = true;
+
+        // M1 r5: every successful mapping is now visible at INFO together with
+        // the session-level currently-mapped totals — r4's silent successes
+        // left the log undecidable about where the cumulative wall sits.
+        sess->mapped_bytes_now += size();
+        sess->mapped_count_now += 1;
+        GGML_LOG_INFO("ggml-hex: %s mapped buffer: size %zu MiB fd %d mode %d pinned %d extended %d | mapped now: %u bufs %zu MiB\n",
+                sess->c_name(), size() / (1024 * 1024), fd(), (int) primary, (int) pinned, (int) extended,
+                sess->mapped_count_now, sess->mapped_bytes_now / (1024 * 1024));
     }
 
     void unmap() {
@@ -523,6 +570,12 @@ struct ggml_hexagon_shared_buffer {
         HEX_VERBOSE("ggml-hex: %s unmapped buffer: base %p size %zu fd %d\n", sess->c_name(),
                 (void *) base(), size(), fd());
 
+        // M1 r5: keep the currently-mapped accounting in sync.
+        sess->mapped_bytes_now -= size();
+        if (sess->mapped_count_now > 0) {
+            sess->mapped_count_now -= 1;
+        }
+
         this->mapped = false;
     }
 
@@ -531,6 +584,12 @@ struct ggml_hexagon_shared_buffer {
 
         this->mem = std::make_shared<ggml_hexagon_rpcmem_block>(size);
 
+        // M1 diagnostic: surface large (weight/KV-group) buffer sizes so the
+        // fastrpc_mmap chunking effect is visible in logcat.
+        if (this->size() > (64ul * 1024 * 1024)) {
+            GGML_LOG_INFO("ggml-hex: %s alloc large buffer: size %zu MiB fd %d pinned %d extended %d\n",
+                    sess->c_name(), this->size() / (1024 * 1024), fd(), (int) pinned, (int) extended);
+        }
         HEX_VERBOSE("ggml-hex: %s allocated buffer: base %p size %zu fd %d pinned %d\n", sess->c_name(),
                     (void *) base(), this->size(), fd(), (int) pinned);
         if (this->pinned) {
@@ -2111,7 +2170,21 @@ void ggml_hexagon_session::enqueue_allreduce(
     this->enqueue_op(ar_node, /*fusable=*/ true);
 }
 
+// M1 r5: system-property gate, no header dependency. Set before launch with
+// `adb shell setprop debug.ggmlhex.noskbulk 1` to skip host-side fastrpc_mmap
+// for non-pinned buffers — tests whether the skel-side HAP_mmap (prep-bufs)
+// alone suffices. If it does, the cumulative fastrpc_mmap ceiling stops
+// binding the weight footprint (the actual 治本, if it works).
+extern "C" int __system_property_get(const char * name, char * value);
+
 void ggml_hexagon_session::mmap_buffers() {
+    // M1 r5 gate: see the __system_property_get note above.
+    static const int skip_host_bulk = [] {
+        char v[8] = {0};
+        __system_property_get("debug.ggmlhex.noskbulk", v);
+        return v[0] == '1' ? 1 : 0;
+    }();
+
     auto collect_session = [](ggml_hexagon_session * sess, std::unordered_set<ggml_hexagon_shared_buffer *> & unmapped) {
         for (auto * sbuf : sess->buffers) {
             if (!sbuf->mapped) {
@@ -2142,8 +2215,18 @@ void ggml_hexagon_session::mmap_buffers() {
             }
             return a->sess->domain_id < b->sess->domain_id;
         });
+        size_t skipped = 0;
         for (auto * sbuf : sorted) {
+            if (skip_host_bulk && !sbuf->pinned) {
+                ++skipped;
+                continue;
+            }
             sbuf->mmap();
+        }
+        if (skip_host_bulk) {
+            GGML_LOG_WARN("ggml-hex: %s noskbulk=1 — mmap_buffers: %zu non-pinned skipped, %zu mapped; mapped now: %u bufs %zu MiB\n",
+                    name.c_str(), skipped, sorted.size() - skipped, mapped_count_now,
+                    mapped_bytes_now / (1024 * 1024));
         }
     }
 }
@@ -2476,6 +2559,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     }
     const size_t shm_size = this->shm_buf->size();
     this->max_vmem = (opt_vmem > shm_size) ? (opt_vmem - shm_size) : opt_vmem;
+    // M1 r5: MiB-readable probe result + the mapping budget the skel receives
+    // via htp_iface_start below. The r4 wall hypothesis (H_cum) says the
+    // cumulative fastrpc_mmap ceiling sits near this number.
+    GGML_LOG_INFO("ggml-hex: %s vmem budget: probe %zu MiB, shm %zu MiB, max_vmem %zu MiB (handed to skel via htp_iface_start)\n",
+            this->c_name(), opt_vmem / (1024 * 1024), shm_size / (1024 * 1024),
+            this->max_vmem / (1024 * 1024));
 
     this->op_batch = new ggml_hexagon_opbatch(this, opt_opbatch, this->max_vmem);
 

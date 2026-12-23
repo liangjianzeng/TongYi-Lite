@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/model_info.dart';
 import '../models/model_catalog.dart';
 import '../services/inference_service.dart';
-import '../services/measure_cmd.dart' show measureContextSizeOverride;
+import '../services/measure_cmd.dart' show measureContextSizeOverride, measureGpuLayersOverride;
 import '../services/model_storage_service.dart';
 import 'settings_provider.dart';
 import 'shared_providers.dart' show inferenceServiceProvider;
@@ -535,7 +535,7 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       final ok = await _inference.loadModel(
         path,
         enableGpu: gpu.enableGpu,
-        gpuLayers: gpu.gpuLayers,
+        gpuLayers: measureGpuLayersOverride ?? gpu.gpuLayers,
         gpuBackend: gpuBackendOverride ?? gpu.gpuBackend,
         nCtx: measureContextSizeOverride ?? gpu.contextSize,
         enableMtp: mtp,
