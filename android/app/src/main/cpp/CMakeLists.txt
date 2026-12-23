@@ -302,6 +302,50 @@ if(DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "arm64-v8a")
 endif()
 
 # --------------------------------------------------------------------------
+# Hexagon NPU backend (A-line ggml-hexagon) -- M1 R1, 2026-12-23
+# --------------------------------------------------------------------------
+# [R1 更正，见 docs/NPU新线方案_2026-12-21.md 🛑R1 块 + npu-restart/m1/M1_prereg.md
+# 修订 R1 + 账本 M1-SETUP-001] M1 载体 = 本 APK 内置 vendored ggml-hexagon
+# （GGML_HEXAGON=ON）。MobiInfer APK 降级为三用途：① M0 探针载体 ② 参照侧
+# ③ 预构 skel 供体。D1 配对腿的后端控制在本 App 的 JNI/env，不在 MobiInfer。
+#
+# 工具链分割（宿主 = x64 Windows；SDK 的 qaic/hexagon-clang 是 Linux ELF）：
+# 独立 Hexagon SDK 6.7.0.0 在仓库外 E:\MyLLM\hexagon\6.7.0.0（机器本地路径，
+# 与上面 Vulkan SDK 同模式；环境变量 HEXAGON_SDK_ROOT 可覆盖）。IDL 产物由
+# WSL 预生成入 ggml-hexagon/htp/（htp_iface.h/_stub.c/_skel.c，随仓提交）；
+# HTP skel（libggml-htp-vXX.so）由 WSL 预构后入 jniLibs/arm64-v8a/
+# （Android FastRPC 从 app 解包 lib 目录加载；DSPRPC_CONTROL_UNSIGNED_MODULE
+# ⇒ 无需签名）。GGML_HEXAGON_HOST_PREBUILT 正是接进
+# ggml-hexagon/CMakeLists.txt 的这套开关。
+# 首机构建即 SELinux 域墙实测（11-13 判例打在 QNN 路径；A-line FastRPC-direct
+# 在普通 App 域已被 MobiInfer M0 011/019/020/024 证明可走）——不预判。
+option(GGML_HEXAGON "ggml: use Hexagon NPU" OFF)
+if(DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "arm64-v8a")
+    set(_hex_sdk_default "E:/MyLLM/hexagon/6.7.0.0")
+    set(_hex_sdk "")
+    if(DEFINED ENV{HEXAGON_SDK_ROOT} AND IS_DIRECTORY "$ENV{HEXAGON_SDK_ROOT}")
+        set(_hex_sdk "$ENV{HEXAGON_SDK_ROOT}")
+    elseif(IS_DIRECTORY "${_hex_sdk_default}")
+        set(_hex_sdk "${_hex_sdk_default}")
+    endif()
+    if(_hex_sdk
+       AND EXISTS "${_hex_sdk}/hexagon_sdk.json"
+       AND EXISTS "${_hex_sdk}/build/cmake/hexagon_fun.cmake"
+       AND EXISTS "${_hex_sdk}/incs/rpcmem.h"
+       AND EXISTS "${PROJECT_ROOT_DIR}/third_party/llama.cpp/ggml/src/ggml-hexagon/htp/htp_iface_stub.c")
+        set(GGML_HEXAGON ON CACHE BOOL "" FORCE)
+        set(GGML_HEXAGON_HOST_PREBUILT ON CACHE BOOL "" FORCE)
+        set(HEXAGON_SDK_ROOT "${_hex_sdk}" CACHE PATH "Hexagon SDK (HLOS-side headers)" FORCE)
+        # HEXAGON_TOOLS_ROOT: ggml-hexagon/CMakeLists.txt auto-derives it from
+        # hexagon_sdk.json when unset; unused in host-prebuilt mode anyway.
+        message(STATUS "Hexagon ENABLED (NPU backend, host-prebuilt mode) for arm64-v8a; SDK=${_hex_sdk}")
+    else()
+        set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
+        message(WARNING "Hexagon SDK / pre-generated IDL not found (tried HEXAGON_SDK_ROOT env + ${_hex_sdk_default}); Hexagon NPU backend skipped; OpenCL + CPU remain")
+    endif()
+endif()
+
+# --------------------------------------------------------------------------
 # llmlib: static library from llama.cpp
 # --------------------------------------------------------------------------
 # Build the `common` utils library too. It carries the official speculative
