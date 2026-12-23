@@ -82,6 +82,12 @@ int _nowMs() => DateTime.now().millisecondsSinceEpoch;
 /// model_provider 加载路由消费（null=跟随设置）。每轮命令重设，无跨轮残留。
 int? measureContextSizeOverride;
 
+/// [M1 r5 2026-12-23] gpuLayers 覆盖位：measure_cmd 解析写入，
+/// model_provider 加载路由消费（null=跟随设置）。每轮命令重设，无跨轮残留。
+/// NPU 足迹杠杆：4B 全卸 ≈4.0GiB 缓冲超 fastrpc_mmap 累计上限
+/// （≈2.9-3.0GiB，M1-SETUP-003 H_cum）；降卸载层数权重缓冲随之缩小。
+int? measureGpuLayersOverride;
+
 class MeasureCmdProbe extends ConsumerStatefulWidget {
   const MeasureCmdProbe({super.key});
 
@@ -243,6 +249,13 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     final ctxOverride = ctxParsed != null && ctxParsed >= 512;
     measureContextSizeOverride = ctxOverride ? ctxParsed : null;
     if (ctxOverride) debugPrint('[measure] contextSize override=$ctxParsed');
+    // [M1 r5 2026-12-23] gpuLayers=N 显式覆盖卸载层数（NPU 足迹杠杆：权重缓冲
+    // 随层数缩；0=全 CPU）。消费点 = model_provider 加载路由。
+    // 缺省 = 旧行为逐字节不变。
+    final glParsed = int.tryParse((cmd['gpuLayers'] ?? '').toString().trim());
+    final glOverride = glParsed != null && glParsed >= 0;
+    measureGpuLayersOverride = glOverride ? glParsed : null;
+    if (glOverride) debugPrint('[measure] gpuLayers override=$glParsed');
     if (dsparkOverride || smartMoeOverride || ctxOverride) {
       // flushForTest 标注 @visibleForTesting；测量口非测试代码，显式忽略该 lint。
       // ignore: invalid_use_of_visible_for_testing_member
@@ -280,7 +293,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         final loaded =
             await _loadModel(modelId, deadline,
                 backendOverride: backendOverride,
-                forceReload: dsparkOverride || smartMoeOverride || ctxOverride);
+                forceReload: dsparkOverride || smartMoeOverride || ctxOverride || glOverride);
         if (loaded == null) {
           error = 'load_timeout';
         } else if (!loaded) {

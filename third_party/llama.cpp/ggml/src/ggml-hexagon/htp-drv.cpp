@@ -41,6 +41,7 @@ extern int opt_verbose;
 // Driver API types
 //
 
+typedef void   (*rpcmem_init_pfn_t)(void);
 typedef void * (*rpcmem_alloc_pfn_t)(int heapid, uint32_t flags, int size);
 typedef void * (*rpcmem_alloc2_pfn_t)(int heapid, uint32_t flags, size_t size);
 typedef void   (*rpcmem_free_pfn_t)(void * po);
@@ -88,6 +89,7 @@ typedef int (*remote_system_request_pfn_t)(system_req_payload * req);
 // Driver API pfns
 //
 
+rpcmem_init_pfn_t   rpcmem_init_pfn   = nullptr;
 rpcmem_alloc_pfn_t  rpcmem_alloc_pfn  = nullptr;
 rpcmem_alloc2_pfn_t rpcmem_alloc2_pfn = nullptr;
 rpcmem_free_pfn_t   rpcmem_free_pfn   = nullptr;
@@ -369,6 +371,7 @@ int htpdrv_init() {
         }                                                                   \
     } while (0)
 
+    dlsym(handle.get(), rpcmem_init_pfn_t, rpcmem_init_pfn, rpcmem_init, true);
     dlsym(handle.get(), rpcmem_alloc_pfn_t, rpcmem_alloc_pfn, rpcmem_alloc, false);
     dlsym(handle.get(), rpcmem_alloc2_pfn_t, rpcmem_alloc2_pfn, rpcmem_alloc2, true);
     dlsym(handle.get(), rpcmem_free_pfn_t, rpcmem_free_pfn, rpcmem_free, false);
@@ -388,6 +391,15 @@ int htpdrv_init() {
     dlsym(handle.get(), remote_session_control_pfn_t, remote_session_control_pfn, remote_session_control, false);
     dlsym(handle.get(), remote_handle64_close_pfn_t, remote_handle64_close_pfn, remote_handle64_close, false);
     dlsym(handle.get(), remote_system_request_pfn_t, remote_system_request_pfn, remote_system_request, true);
+
+    // Initialize the RPCMEM / DMA-BUF heap machinery once, before any allocation.
+    // No-op where the target sets the heap table up implicitly; required on some
+    // Android targets (e.g. Android 16 CDSP) where rpcmem_alloc alone yields a
+    // buffer whose fd fastrpc_mmap rejects.
+    if (rpcmem_init_pfn) {
+        GGML_LOG_INFO("ggml-hex: rpcmem_init\n");
+        rpcmem_init_pfn();
+    }
 
     lib_cdsp_rpc_handle = std::move(handle);
     initialized         = true;
