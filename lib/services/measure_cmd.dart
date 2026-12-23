@@ -48,9 +48,11 @@ const String kMeasureDir = '/storage/emulated/0/TongYiLite';
 
 /// 宿主机写入的命令文件：
 /// `{"modelId":"<catalog id>","prompt":"<文本>","tag":"<标识>","timeoutMs":600000,
-///   "backend":"auto|opencl|cpu|gpu","nonce":"<随机串>"}`
+///   "backend":"auto|opencl|cpu|gpu|hexagon","nonce":"<随机串>"}`
 /// [backend] 可选（G1 回归闸 2026-11-29）：本次加载的后端覆盖，只影响本条命令
-/// 的加载，不读写用户设置。`gpu` 是 `auto` 的别名（产品默认 GPU 路）；给定
+/// 的加载，不读写用户设置。`gpu` 是 `auto` 的别名（产品默认 GPU 路）；
+/// `hexagon` 是 M1 NPU 腿（2026-12-23，需 GGML_HEXAGON=ON 的构建；后端不可用
+/// 时 JNI 回落 CPU 并在 ack/日志明示）。给定
 /// backend 时先卸载当前模型再加载（loadModel 同模型短路会绕过后端切换）。
 /// [nonce] 可选（同日抗重放闸）：App 原样回填 ack；宿主机只认 nonce 匹配的 ack——
 /// sdcardfs 对 adb push 与 App 读是两个缓存视图，残留同名 tag 文件会被 App
@@ -187,6 +189,11 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
       'opencl' => 'opencl',
       'vulkan' => 'vulkan',
       'cpu' => 'cpu',
+      // [M1 R1 修订2 2026-12-23] hexagon 入闸——此前只改了本文件头部注释、漏改
+      // 这个 switch，'hexagon' 会落 _ => 'invalid' 被 bad_backend 拒掉（D1 NPU 腿
+      // 首跑前发现）。下游直通无白名单：model_provider:539 → inference_service:117
+      // → JNI tongyilite_jni.cpp "hexagon" 分支（M1 R1 已加）。
+      'hexagon' => 'hexagon',
       _ => 'invalid',
     };
     // [测量口 2026-12-20 dspark 点火] dspark='1'/'0' 显式覆盖双开关（全局总闸 +

@@ -112,6 +112,18 @@ android {
             // (MediaTek) drivers at dispatch-table access (fault addr 0x0 in
             // vulkan::api::QueueSubmit). Flutter/Impeller doesn't need it either.
             excludes += "lib/arm64-v8a/libVkLayer_khronos_validation.so"
+            // [M1 R1 修订2 2026-12-23] DSP skel 免 strip：libggml-htp-vXX.so 是
+            // hexagon-clang 在 WSL 预构的 DSP 侧 ELF，NDK llvm-strip 不是为它设计的——
+            // 首机构建实测 strip 改了字节（1,883,848 -> 1,805,988，
+            // sha256 179C40D3.. -> 3040D5C6..），破坏与 jniLibs 源件的逐字节同一性
+            // （README/台账 sha256 口径）。
+            //
+            // 坑录（AGP 8.7.0 字节码核实）：顶层 `packaging { doNotStrip += ... }`
+            // 不被 StripDebugSymbolsTask 读取——该任务只消费 jniLibs.keepDebugSymbols
+            // （SetProperty），pattern 按 java.nio glob 编译（不是 regex），匹配 merged
+            // 目录内文件的归一化路径（如 arm64-v8a/libggml-htp-v73.so）。
+            // 故必须：glob 语法 + **/ 前缀 + 放在 jniLibs 块内。
+            keepDebugSymbols += "**/libggml-htp-*.so"
         }
     }
 
