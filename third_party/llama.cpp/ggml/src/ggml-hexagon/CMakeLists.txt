@@ -19,6 +19,22 @@ endif()
 
 message(STATUS "hexagon: using ${HEXAGON_SDK_ROOT} and ${HEXAGON_TOOLS_ROOT} for building libggml-htp skels")
 
+# [TongYi-Lite M1 R1 2026-12-23] hexagon_fun.cmake L99-106 runs
+# `string(FIND ${PREBUILT_LIB_DIR} "toolv8x" ...)` UNQUOTED at include time;
+# an empty value expands to a 2-argument call -> "requires 3 or 4 parameters".
+# Default mirrors the upstream CMakePresetsHLOS.json values for this ABI
+# (android -> android_aarch64; 32-bit -> android); the value also feeds
+# hexagon_fun.cmake L61-78 remote/rtld ship include dirs, which carry libs
+# only (remote.h/rpcmem.h live in ${HEXAGON_SDK_ROOT}/incs/, always included).
+# Real skel builds (WSL, wsl_build_skel.sh) pass toolv21_vXX explicitly.
+if(NOT PREBUILT_LIB_DIR)
+    if(ANDROID_ABI STREQUAL "arm64-v8a" OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
+        set(PREBUILT_LIB_DIR "android_aarch64")
+    else()
+        set(PREBUILT_LIB_DIR "android")
+    endif()
+endif()
+
 include(${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake)
 include(ExternalProject)
 

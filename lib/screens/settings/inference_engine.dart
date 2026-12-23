@@ -55,6 +55,13 @@ class InferenceEngineSettingsBody extends ConsumerWidget {
                         value: 'vulkan',
                         label: Text('Vulkan', style: TextStyle(fontSize: 12)),
                       ),
+                      // [M1 R1 2026-12-23] Hexagon NPU 实验段：仅显式选择，
+                      // auto 仍 OpenCL 优先；不可用时 JNI 回落 CPU 并明示。
+                      ButtonSegment(
+                        value: 'hexagon',
+                        label: Text('NPU', style: TextStyle(fontSize: 12)),
+                        enabled: !isDimensity,
+                      ),
                     ],
                     selected: {gpuSettings.gpuBackend},
                     onSelectionChanged: gpuSettings.enableGpu
@@ -773,6 +780,8 @@ class InferenceEngineSettingsBody extends ConsumerWidget {
         return 'OpenCL：推荐后端';
       case 'vulkan':
         return 'Vulkan';
+      case 'hexagon':
+        return 'Hexagon NPU：实验后端（M1），不可用时回落 CPU';
       case 'cpu':
         return 'CPU：纯 CPU 后端';
       default:

@@ -799,6 +799,10 @@ struct InferenceEngine {
         // [kvfa-opencl 2026-11-10] 选中后端是否 OpenCL（KV 策反判据用，见 type_k 段）。
         bool opencl_selected = false;
         ggml_backend_dev_t vulkan_dev = nullptr, opencl_dev = nullptr;
+        // [M1 R1 2026-12-23] A 线 ggml-hexagon：显式后端 "hexagon" 才选中；
+        // auto 仍 OpenCL 优先（产品默认不变，待 M1 出口裁决再议）。
+        bool hexagon_ok = false;
+        ggml_backend_dev_t hexagon_dev = nullptr;
         if (enable_gpu) {
             // Probe the registry for backend devices of each type.
             const size_t n_dev = ggml_backend_dev_count();
@@ -823,6 +827,13 @@ struct InferenceEngine {
                     dn.find("CL") != std::string::npos) {
                     opencl_ok = true;
                     if (opencl_dev == nullptr) opencl_dev = dev;
+                }
+                // [M1 R1 2026-12-23] ggml-hexagon 设备名 = "HTP<n>"（device
+                // get_name -> c_name()，type=GPU，能过上面的类型过滤）。
+                if (dn.find("HTP") != std::string::npos ||
+                    dn.find("Hexagon") != std::string::npos) {
+                    hexagon_ok = true;
+                    if (hexagon_dev == nullptr) hexagon_dev = dev;
                 }
             }
 
@@ -852,6 +863,16 @@ struct InferenceEngine {
                 } else {
                     LOGW("OpenCL backend requested but not available -> CPU");
                     reportLoadingLog("OpenCL 不可用，回落 CPU");
+                }
+            } else if (backend == "hexagon") {
+                // [M1 R1 2026-12-23] NPU 腿：显式选择。不可用回落 CPU 并明示。
+                if (hexagon_ok) {
+                    LOGI("Hexagon NPU selected");
+                    reportLoadingLog("已选择 Hexagon NPU 后端");
+                    effective_gpu_layers = gpu_layers;
+                } else {
+                    LOGW("Hexagon backend requested but not available -> CPU");
+                    reportLoadingLog("Hexagon NPU 不可用，回落 CPU");
                 }
             } else { // auto: prefer OpenCL (well-optimized on Adreno; Vulkan equivalent)
                 if (opencl_ok) {
@@ -923,6 +944,9 @@ struct InferenceEngine {
                 chosen_dev = vulkan_dev;
             } else if (backend == "opencl") {
                 chosen_dev = opencl_dev;
+            } else if (backend == "hexagon") {
+                // [M1 R1 2026-12-23] NPU 钉设备，同 vulkan/opencl 语义。
+                chosen_dev = hexagon_dev;
             } else { // auto: prefer OpenCL (well-optimized on Adreno)
                 chosen_dev = (opencl_dev != nullptr) ? opencl_dev : vulkan_dev;
             }

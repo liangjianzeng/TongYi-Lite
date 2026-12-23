@@ -53,6 +53,16 @@
             android:name="libOpenCL.so"
             android:required="false" />
 
+        <!-- Hexagon NPU 后端（A 线 ggml-hexagon，M1 R1 2026-12-23）：htp-drv 运行期
+             dlopen("libcdsprpc.so")（FastRPC 客户端库），系统件在 /vendor/lib64/ 且
+             已列 vendor public.libraries。MobiInfer M0（v0.5.10 manifest line=83）
+             同款声明；缺失不影响安装/运行（required=false），后端无设备回落 CPU。
+             无此声明时 App 命名空间看不到 vendor 件：首机构建实测
+             "ggml-hex: failed to load libcdsprpc.so: dlopen failed: not found"。 -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
