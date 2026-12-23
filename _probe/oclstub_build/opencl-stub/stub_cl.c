@@ -42,4 +42,7 @@ void clReleaseEvent(void){}
 void clReleaseKernel(void){}
 void clReleaseMemObject(void){}
 void clReleaseProgram(void){}
+// [M0 2026-12-23] 内核行价线：现树 ggml-opencl 引用 clRetainMemObject（②句柄续命同款），
+// 极简 stub 缺符号链接失败——照 clReleaseMemObject 样式补空壳（runtime 由设备 kit 提供真件）。
+void clRetainMemObject(void){}
 void clWaitForEvents(void){}
