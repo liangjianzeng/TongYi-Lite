@@ -16,6 +16,29 @@
 - **更新方法**: 从上游替换本文件后，务必更新本 README 的来源版本与 SHA256。
   替换属驱动行为变更，需真机跑 MUL_MAT/HADAMARD tbo + e2e 回归再合入。
 
+## libggml-htp-v73.so — HTP 骨架（Hexagon DSP 侧 skel），M1 NPU 线
+
+- **来源**: 本仓 A-line ggml-hexagon `htp/` 源码树在 WSL（Ubuntu-22.04）预构：
+  Hexagon SDK 6.7.0.0（amd64-lnx，E:\MyLLM\hexagon\6.7.0.0，HEXAGON_Tools 21.0.04），
+  `-DDSP_VERSION=v73 -DCMAKE_BUILD_TYPE=Release`，构建脚本
+  `npu-restart/m1/wsl_build_skel.sh`（qairt 之外独立下载的 Qualcomm 社区版 SDK）。
+  非 MobiInfer 预构拷贝（供体只作参照对照）。
+- **SHA256**: `179C40D3FE31F909F0A8CB0E562EFF018459394E0D0E2AB796B69DC68D559F99`
+  （1,883,848 B，ELF 32-bit QUALCOMM DSP6，SWIV 段已加）。
+- **为什么入库**: Android FastRPC 运行时从 app 解包 lib 目录加载 skel
+  （`htp_lib_dir()`：GGML_HEXAGON_LIBHTP_DIR → 模块目录 → ../lib；gradle
+  `useLegacyPackaging=true` 把 jniLibs 解包到 `/data/app/<pkg>/lib/`）。
+  HLOS 侧 `libggml-hexagon.so` 链接不需要 libcdsprpc（htp-drv.cpp 内 16B
+  wrapper + dlsym `*_pfn` 运行时解析，MobiInfer APK 的 .so 已验证该模式）；
+  skel 无签名要求（`DSPRPC_CONTROL_UNSIGNED_MODULE`）。
+- **v73 = 哪台机器**: HTP 架构 v73 = Snapdragon 8 Gen 2（SM8550）一代，
+  对应小米13 `<redacted-serial>`。运行时按设备 capability 字节选 skel 文件名
+  （ggml-hexagon.cpp `opt_arch`）；车队其他机器（K40/k90）若解出别的 arch
+  需另构 v75/v79/v81/v85 补入本目录。
+- **再生成**: `wsl -d Ubuntu-22.04 -- bash /mnt/e/DTXY/npu-restart/m1/wsl_build_skel.sh v73`
+  （同脚本会顺带用 qaic 再生成 `htp/htp_iface.{h,_stub.c,_skel.c}`——
+  那三个文件随 llama.cpp 子模块入库，host-prebuilt 构建模式依赖它们）。
+
 ## libhardware.so — app 命名空间 libhardware 存根（配套 turnip 依赖）
 
 - **为什么存在**: turnip 的 DT_NEEDED 含 `libhardware.so`（Android HAL 库），而
