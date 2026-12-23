@@ -460,7 +460,10 @@ static void populateProfilingInfo(
         ProfilingInfo& info, cl_event evt, cl_kernel kernel, cl_uint work_dim,
         size_t global_size[3], size_t local_size[3],
         const ggml_tensor * tensor) {
-    info.op_name     = tensor->name;
+    // [TongYi-Lite 2026-12-23 ② replay null-tensor] 重放路径（replay_do）以 tensor=nullptr 调中央发射点；
+    // app 构建 GGML_OPENCL_PROFILING=ON → profiling 分支调本函数。std::string 赋值触发 strlen(tensor->name)，
+    // tensor=NULL 时 &name = 0x100（offsetof(ggml_tensor,name)=256）→ strlen(0x100) SIGSEGV（740 实证 tombstone_10）。
+    info.op_name     = tensor ? tensor->name : "?";
     info.kernel      = kernel;
     info.evt         = evt;
 
@@ -483,10 +486,14 @@ static void populateProfilingInfo(
         info.global_size[i] = global_size[i];
     }
 
-    info.output_size[0] = tensor->ne[0];
-    info.output_size[1] = tensor->ne[1];
-    info.output_size[2] = tensor->ne[2];
-    info.output_size[3] = tensor->ne[3];
+    if (tensor) {
+        info.output_size[0] = tensor->ne[0];
+        info.output_size[1] = tensor->ne[1];
+        info.output_size[2] = tensor->ne[2];
+        info.output_size[3] = tensor->ne[3];
+    } else {
+        info.output_size[0] = info.output_size[1] = info.output_size[2] = info.output_size[3] = 0;
+    }
 }
 
 struct ggml_backend_opencl_context;
@@ -706,6 +713,110 @@ struct ggml_cl_adreno_xmem_attn_state {
 #include <dlfcn.h>
 #include <vector>
 #include <cstring>
+#include <utility>
+// [TongYi-Lite 2026-12-23 ②capture-replay] env 总闸 GGML_OPENCL_REPLAY=1（缺省关 = 逐字节零扰动）。
+// 设计: docs/设计_verify图capture-replay_②实现落码_20261223.md。状态机（per 图指纹 key）:
+//   gen1 RECORDING: 全 dispatch + 旁录 gen1（kernel,work_dim,gws,lws）+发射序+arg 快照
+//   gen2 DISCOVER: 全 dispatch + 旁录 gen2；与 gen1 逐 launch/arg 结构比对 + 逐槽字节 diff:
+//        全部变化槽整数参数化（size∈{4,8}、|Δ|有界）→ patch 表 base+k·Δ → 待验；否则 demote
+//   gen3 VERIFY: 全 dispatch + 旁录 gen3；影子对账: 非 patch 槽 == gen1、patch 槽 == base+(gen−1)·Δ
+//        全中 → replay；任一不中 → demote（线性模型 v(N)=v1+(N−1)·Δ 在升格点被真值检验一次）
+//   gen≥4 REPLAY: 跳过节点循环逐记录重放；patch 槽按 base+k·Δ 重设，其余槽走 arg-cache 幂等去重；
+//        enqueue 走中央 choke point（零网格早退/统计保留）。
+// 安全: 指纹命中但未知变化槽 → 该 key 永久降级全 dispatch；LRU ≤MAXKEYS、字节预算 ≤MAXMB。
+inline bool tyl_replay_en() {
+    static const bool v = [] { const char * e = getenv("GGML_OPENCL_REPLAY"); return e && e[0] == '1'; }();
+    return v;
+}
+// owned = 该槽在 blob 中实际占有的字节数（旁录 s.bytes.size()）；0 = __local/NULL 槽（size 即值、无字节载荷，
+// 如 softmax sum[] 按原生 subgroup 尺寸分配可达 256B）。字节 diff/影子对账/重放一律按 owned==0 判空槽，
+// 不可用 size==0（__local 的 size 非 0）。[TongYi-Lite 2026-12-23 ② false-DEMOTE 修复]
+struct ReplayArgRef { cl_kernel kernel; cl_uint idx; cl_uint size; cl_uint owned; cl_uint blob_off; int is_patch; int is_handle; long long base; long long delta; };
+struct ReplayLaunch {
+    cl_kernel kernel; cl_uint work_dim;
+    size_t gws[3]; size_t lws[3];
+    cl_uint arg_first; cl_uint arg_n;   // → ReplayRecord::args[arg_first .. arg_first+arg_n)
+    int zero_grid;                       // gws 有 0 维（重放再走同一早退）
+};
+struct ReplayRecord {
+    int state = 0;            // 0=new 1=recorded 2=待gen3验证 3=replay 4=demoted（永久全dispatch）
+    int gen = 0;              // 本 key 全 dispatch 次数
+    std::vector<uint8_t> blob;                  // gen1 arg 字节池
+    std::vector<ReplayArgRef> args;             // 逐槽元数据（与 launches 平行）
+    std::vector<ReplayLaunch> launches;         // gen1 发射序（重放源）
+    std::vector<cl_mem> retained;               // [② 句柄续命] gen1 冻结句柄的 clRetainMemObject 清单；LRU 逐出时逐个 clReleaseMemObject（与录制对称）
+    size_t bytes = 0;
+    long long replays = 0;
+    int warn_unarg = 0;         // 无 arg 快照的发射数
+    long last_use = 0;          // LRU 时钟
+};
+// 旁录 staging：录制期所有 clSetKernelArg 入池（不论去重命中与否——快照 = 本次发射实际生效值）。
+struct ReplayStagedArg { cl_kernel kernel; cl_uint idx; cl_uint size; std::vector<uint8_t> bytes; };
+static bool g_replay_stage_on = false;
+static std::vector<ReplayStagedArg> g_replay_stage;
+static ReplayRecord * g_replay_cur = nullptr;   // 非空 = 当前图正在旁录
+// 第二代槽（gen2 发现 diff / gen3 影子对账；与 gen1 快照同构）。
+static bool g_replay_into2 = false;
+static std::vector<uint8_t> g_replay_blob2;
+static std::vector<ReplayArgRef> g_replay_args2;
+static std::vector<ReplayLaunch> g_replay_launches2;
+// 周期统计（replay_enter/replay_finalize 共用）。
+static long g_replay_graphs = 0, g_replay_demotes = 0, g_replay_promotes = 0, g_replay_replay_hits = 0;
+
+// [TongYi-Lite 2026-12-23 ②capture-replay] 中央发射点旁录钩子（enqueue_ndrange_kernel 调用）。
+// 把本 kernel 的 staged args 移入当前代快照 + 追加发射记录。关时单指针判断 = 零扰动。
+static void replay_note_enqueue(cl_kernel kernel, cl_uint work_dim, size_t * global_work_size, size_t * local_work_size) {
+    if (!g_replay_cur || !g_replay_stage_on) { return; }
+    ReplayRecord & rec = *g_replay_cur;
+    std::vector<ReplayStagedArg> take;
+    for (size_t i = 0; i < g_replay_stage.size(); ) {
+        if (g_replay_stage[i].kernel == kernel) {
+            take.push_back(std::move(g_replay_stage[i]));
+            g_replay_stage.erase(g_replay_stage.begin() + (long)i);
+        } else { ++i; }
+    }
+    std::vector<uint8_t> & blob     = g_replay_into2 ? g_replay_blob2     : rec.blob;
+    std::vector<ReplayArgRef> & args = g_replay_into2 ? g_replay_args2    : rec.args;
+    std::vector<ReplayLaunch> & launches = g_replay_into2 ? g_replay_launches2 : rec.launches;
+    ReplayLaunch L;
+    L.kernel = kernel; L.work_dim = work_dim; L.zero_grid = 0;
+    for (int d = 0; d < 3; d++) {
+        L.gws[d] = (d < (int)work_dim) ? global_work_size[d] : 1;
+        L.lws[d] = (local_work_size && d < (int)work_dim) ? local_work_size[d] : 0;
+        if (d < (int)work_dim && global_work_size[d] == 0) { L.zero_grid = 1; }
+    }
+    L.arg_first = (cl_uint)args.size();
+    L.arg_n = (cl_uint)take.size();
+    for (ReplayStagedArg & s : take) {
+        ReplayArgRef ar;
+        ar.kernel = s.kernel; ar.idx = s.idx; ar.size = s.size; ar.owned = (cl_uint)s.bytes.size(); ar.blob_off = (cl_uint)blob.size();
+        ar.is_patch = 0; ar.is_handle = 0; ar.base = 0; ar.delta = 0;
+        // [TongYi-Lite 2026-12-23 ② transient-handle 修复] 8B 槽值 ≥2^40 = 驱动对象句柄（cl_mem/cl_image 指针 ~10^19 量级），
+        // 非标量参数。sub-buffer/image 每发射新建后释放（设计档 §4.1），句柄逐代发散（740 实测 kernel_transpose_32_16
+        // idx=0 呈 P/P−669024/P+472512 非线性）→ 线性模型必然失配 → 全部热 key 降级、replay 不触发。剔除出线性模型：
+        // gen2 不据此降级、gen3 不对账、replay 冻结重发 gen1 句柄。阈值 2^40：cl_ulong/size/int64 标量槽均 <2^32（缓冲字节偏移），
+        // 与句柄干净分离。正确性兜底 = 四步验证 temp0 逐 token 比对。
+        if (s.size == 8 && ar.owned == 8) {
+            unsigned long long uval; memcpy(&uval, s.bytes.data(), 8);
+            if (uval >= (1ULL << 40)) {
+                ar.is_handle = 1;
+                // [TongYi-Lite 2026-12-23 ② 句柄续命] 冻结句柄 = replay 重发 gen1 值；但 sub-buffer/image 在 graph_compute
+                // 末即被释放（transpose 等点），gen4+ 重放发已释放句柄 → 驱动 use-after-free（740 实测 libCB SIGSEGV fault 0x0）。
+                // clRetainMemObject 续命至 LRU 逐出。仅 gen1（!into2）——gen2/3 句柄不入记录本体。去重：同句柄多次录只续一次。
+                if (!g_replay_into2) {
+                    cl_mem h = (cl_mem)uval;
+                    bool dup = false;
+                    for (cl_mem r : rec.retained) { if (r == h) { dup = true; break; } }
+                    if (!dup) { clRetainMemObject(h); rec.retained.push_back(h); }
+                }
+            }
+        }
+        blob.insert(blob.end(), s.bytes.begin(), s.bytes.end());
+        args.push_back(ar);
+    }
+    launches.push_back(L);
+    if (L.arg_n == 0) { rec.warn_unarg++; }
+}
 static long g_arg_sets = 0, g_arg_skips = 0;
 static long g_add4_fired = 0;
 long g_addchain_dbg_cnt = 0;
@@ -715,6 +826,14 @@ long g_cnt_alladd = 0, g_rej_subgraph = 0, g_rej_dtype = 0, g_rej_conn = 0, g_re
 static cl_int ht_cl_set_kernel_arg(cl_kernel kernel, cl_uint arg_index, size_t arg_size, const void * arg_value);
 #define clSetKernelArg ht_cl_set_kernel_arg
 static cl_int ht_cl_set_kernel_arg(cl_kernel kernel, cl_uint arg_index, size_t arg_size, const void * arg_value) {
+    // [TongYi-Lite 2026-12-23 ②capture-replay] 旁录快照：录制期所有 setarg 入池（不论去重命中与否——
+    // 快照 = 本次发射实际生效值；字节即时拷贝，调用方栈可能活不到重放）。
+    if (g_replay_stage_on) {
+        ReplayStagedArg s;
+        s.kernel = kernel; s.idx = arg_index; s.size = (cl_uint)arg_size;
+        if (arg_value && arg_size) { s.bytes.assign((const uint8_t *)arg_value, (const uint8_t *)arg_value + arg_size); }
+        g_replay_stage.push_back(std::move(s));
+    }
     struct HtKey {
         uintptr_t k; cl_uint i;
         bool operator==(const HtKey & o) const { return k == o.k && i == o.i; }
@@ -1859,6 +1978,9 @@ struct ggml_backend_opencl_context {
             tyl_tax_enq_t0 = tyl_now_us();
             tyl_tax_in_enq = true;
         }
+        // [TongYi-Lite 2026-12-23 ②capture-replay] 中央发射点旁录（env 门控；关时单指针判断 = 零扰动）。
+        // 置于零网格早退之前：零网格发射照录（重放再走同一早退，语义忠实）。
+        replay_note_enqueue(kernel, work_dim, global_work_size, local_work_size);
         // [vkh R-159] E2E_KERNEL_PROBE: kernel-path probe at the launch throat.
         // env unset/0 = zero perturbation. env=1 = one log line per MUL_MAT* launch:
         // kernel name + grid + operand — catches the "trivial-success empty launch"
@@ -14104,35 +14226,292 @@ static void ggml_opencl_op_rms_norm_mul_add_fused(ggml_backend_t backend, ggml_t
     backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
 }
 
+// ================================ [TongYi-Lite 2026-12-23 ②capture-replay] 状态机 + 重放执行器 ================================
+// 设计: docs/设计_verify图capture-replay_②实现落码_20261223.md。全部 env 门控（tyl_replay_en），缺省关 = 不被调用。
+// 指纹与 GRAPH_REC 探针共用 helper（逐字节同算）。
+static uint64_t replay_graph_fingerprint(const ggml_cgraph * cgraph) {
+    auto fnv = [](uint64_t h, uint64_t v) { h ^= v; h *= 0x100000001b3ULL; return h; };
+    uint64_t key = 0xcbf29ce484222325ULL ^ (uint64_t)(unsigned) cgraph->n_nodes;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * t = cgraph->nodes[i];
+        key = fnv(key, (uint64_t)(unsigned) t->op);
+        for (int d = 0; d < GGML_MAX_DIMS; d++) { key = fnv(key, (uint64_t) t->ne[d]); key = fnv(key, (uint64_t) t->nb[d]); }
+        key = fnv(key, (uint64_t)(uintptr_t) t->data); key = fnv(key, (uint64_t) t->view_offs);
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            const ggml_tensor * t0 = t->src[s];
+            if (!t0) { continue; }
+            key = fnv(key, (uint64_t)(uintptr_t) (t0->buffer ? (const char *) ggml_backend_buffer_get_base(t0->buffer) + t0->buffer->size : t0->data));
+            key = fnv(key, (uint64_t) t0->view_offs);
+        }
+        uint64_t pp = 0;
+        memcpy(&pp, t->op_params, sizeof(pp) < sizeof(t->op_params) ? sizeof(pp) : sizeof(t->op_params));
+        key = fnv(key, pp);
+    }
+    return key;
+}
+
+// 结构比对：gen2/3 发射序 vs gen1（数量/kernel/work_dim/gws/lws/arg_n/idx/size）。
+// 返回 nullptr = 全同；否则首个差异原因（调用方打日志）。
+static const char * replay_struct_diff(const ReplayRecord & rec,
+                                       const std::vector<ReplayLaunch> & l2,
+                                       const std::vector<ReplayArgRef> & a2) {
+    if (l2.size() != rec.launches.size()) { return "launch-count"; }
+    for (size_t i = 0; i < l2.size(); i++) {
+        const ReplayLaunch & A = rec.launches[i];
+        const ReplayLaunch & B = l2[i];
+        if (A.kernel != B.kernel) { return "kernel-ptr"; }
+        if (A.work_dim != B.work_dim) { return "work-dim"; }
+        if (memcmp(A.gws, B.gws, sizeof(A.gws)) != 0 || memcmp(A.lws, B.lws, sizeof(A.lws)) != 0) { return "gws/lws"; }
+        if (A.arg_n != B.arg_n) { return "arg-count"; }
+        for (cl_uint j = 0; j < A.arg_n; j++) {
+            const ReplayArgRef & ra = rec.args[A.arg_first + j];
+            const ReplayArgRef & rb = a2[B.arg_first + j];
+            if (ra.idx != rb.idx || ra.size != rb.size) { return "arg-idx/size"; }
+        }
+    }
+    return nullptr;
+}
+
+// 重放执行器：跳过节点循环，逐记录重发。patch 槽按 base+k·Δ 重设（k = 重放序号+2，
+// 与发现期线性模型 v(N)=v1+(N−1)·Δ 对齐）；其余槽走 arg-cache 幂等去重（同值免驱动往返）。
+// enqueue 走中央 choke point 原函数（tensor=nullptr：函数内全部 tensor 引用 null-safe），
+// 零网格早退/n_enqueues/launch-tax/vkh 全保留。排空镜像节点循环（smart 面每 16 launch
+// clFlush / 每 256 clFinish，按 launch 计数——节点循环按节点计数，融合多发射节点下为近似；
+// 排空本是启发式保险丝，R-065 GAP 无关）。
+static void replay_do(ggml_backend_t backend, ggml_backend_opencl_context * backend_ctx, ReplayRecord & rec) {
+    rec.replays++;
+    const long long k = rec.replays + 2;
+    sync_with_other_backends(backend);   // 节点循环每节点一次；重放每图一次（单设备面即早退）
+    static const bool opsync_en = [] { const char * e = getenv("GGML_OPENCL_OPSYNC"); return e && e[0] == '1'; }();
+    const bool smart = backend_ctx->drain_smart;
+    size_t n_flush = 0, n_finish = 0;
+    for (const ReplayLaunch & L : rec.launches) {
+        for (cl_uint j = 0; j < L.arg_n; j++) {
+            const ReplayArgRef & ar = rec.args[L.arg_first + j];
+            const uint8_t * val = rec.blob.data() + ar.blob_off;
+            const void * pv = (ar.owned == 0) ? nullptr : (const void *)val;   // __local/NULL 槽（owned==0）传 nullptr；size 即值
+            if (ar.is_patch && ar.size == 8) {
+                long long v = ar.base + k * ar.delta;
+                clSetKernelArg(ar.kernel, ar.idx, 8, &v);
+            } else if (ar.is_patch && ar.size == 4) {
+                int v = (int)(ar.base + k * ar.delta);
+                clSetKernelArg(ar.kernel, ar.idx, 4, &v);
+            } else {
+                clSetKernelArg(ar.kernel, ar.idx, ar.size, pv);   // arg-cache 幂等去重
+            }
+        }
+        size_t gws[3] = { L.gws[0], L.gws[1], L.gws[2] };
+        size_t lws[3] = { L.lws[0], L.lws[1], L.lws[2] };
+        backend_ctx->enqueue_ndrange_kernel(L.kernel, L.work_dim, gws, lws, nullptr);
+        if (opsync_en) { clFinish(backend_ctx->queue); }   // 调试面：逐发射 finish（节点循环逐节点，同语义）
+        if (smart && !opsync_en) {
+            if (++n_flush >= 16)   { vkh_op_timer vkh_df("DRAIN/FLUSH", nullptr, false); clFlush(backend_ctx->queue); n_flush = 0; }
+            if (++n_finish >= 256) { vkh_op_timer vkh_dk("DRAIN/FINISH", nullptr, false); clFinish(backend_ctx->queue); n_finish = 0; }
+        }
+    }
+}
+
+// 状态机入口：graph_compute（host-timing 取档之后）调用。state==3 → 重放并跳过节点循环；
+// 否则全 dispatch，gen1/2/3 旁录（staging 开）；demoted = 纯全 dispatch 不旁录。
+static void replay_enter(ggml_backend_t backend, ggml_backend_opencl_context * backend_ctx, uint64_t key, bool & replay_skipped) {
+    static std::unordered_map<uint64_t, ReplayRecord> g_replay_recs;
+    static long g_replay_lru = 0;
+    static const int replay_max_keys = [] { const char * e = getenv("GGML_OPENCL_REPLAY_MAXKEYS"); return e ? atoi(e) : 64; }();
+    static const size_t replay_max_mb = [] { const char * e = getenv("GGML_OPENCL_REPLAY_MAXMB"); return e ? (size_t)atoi(e) : (size_t)16; }();
+    static const size_t replay_max_bytes = replay_max_mb * 1024 * 1024;
+
+    auto it = g_replay_recs.find(key);
+    if (it == g_replay_recs.end()) {
+        while ((int)g_replay_recs.size() >= replay_max_keys) {   // LRU 逐出最旧
+            auto oldest = g_replay_recs.begin();
+            for (auto t = g_replay_recs.begin(); t != g_replay_recs.end(); ++t) {
+                if (t->second.last_use < oldest->second.last_use) { oldest = t; }
+            }
+            for (cl_mem h : oldest->second.retained) { clReleaseMemObject(h); }   // [② 句柄续命] 逐出释放续命句柄（与 gen1 clRetainMemObject 对称）
+            g_replay_recs.erase(oldest);
+        }
+        it = g_replay_recs.emplace(key, ReplayRecord()).first;
+    }
+    ReplayRecord & rec = it->second;
+    rec.last_use = ++g_replay_lru;
+
+    if (++g_replay_graphs % 200 == 0) {   // 周期汇总（镜像 [graph-rec]）
+        int n_rec = 0, n_replay = 0, n_demo = 0; size_t bytes = 0;
+        for (const auto & kv : g_replay_recs) {
+            if (kv.second.state == 3) { n_replay++; }
+            else if (kv.second.state == 4) { n_demo++; }
+            else if (kv.second.state >= 1) { n_rec++; }
+            bytes += kv.second.blob.size() + kv.second.args.size() * sizeof(ReplayArgRef) + kv.second.launches.size() * sizeof(ReplayLaunch);
+        }
+        GGML_LOG_INFO("[replay] graphs=%ld recs=%zu recorded=%d replaying=%d demoted=%d hits=%lld bytes~=%zu (maxkeys=%d maxmb=%zu)\n",
+                      g_replay_graphs, g_replay_recs.size(), n_rec, n_replay, n_demo,
+                      g_replay_replay_hits, bytes, replay_max_keys, replay_max_bytes >> 20);
+    }
+
+    if (rec.state == 3) {   // REPLAY：跳过节点循环
+        replay_do(backend, backend_ctx, rec);
+        g_replay_replay_hits++;
+        replay_skipped = true;
+        return;
+    }
+
+    rec.gen++;
+    if (rec.state == 4) {   // demoted：纯全 dispatch，不旁录
+        g_replay_cur = nullptr;
+        g_replay_stage_on = false;
+        return;
+    }
+    // 全 dispatch + 旁录：gen1 → 记录本体；gen2/3 → 第二代槽（发现 diff / 影子对账）。
+    g_replay_cur = &rec;
+    g_replay_stage_on = true;
+    g_replay_stage.clear();
+    g_replay_into2 = (rec.gen >= 2);
+    if (g_replay_into2) { g_replay_blob2.clear(); g_replay_args2.clear(); g_replay_launches2.clear(); }
+}
+
+// 旁录收口：gen1 登记 / gen2 结构比对+patch 发现 / gen3 影子对账。节点循环之后调用。
+static void replay_finalize(uint64_t key) {
+    ReplayRecord * rp = g_replay_cur;
+    g_replay_cur = nullptr;
+    g_replay_stage_on = false;
+    g_replay_into2 = false;
+    int leftover = (int)g_replay_stage.size();
+    g_replay_stage.clear();
+    if (!rp) { return; }
+    ReplayRecord & rec = *rp;
+
+    if (rec.gen == 1) {
+        rec.state = 1;
+        rec.bytes = rec.blob.size() + rec.args.size() * sizeof(ReplayArgRef) + rec.launches.size() * sizeof(ReplayLaunch);
+        GGML_LOG_INFO("[replay] key=%016llx gen1: recorded launches=%zu args=%zu bytes=%zu leftover=%d warn_unarg=%d\n",
+                      (unsigned long long)key, rec.launches.size(), rec.args.size(), rec.bytes, leftover, rec.warn_unarg);
+        return;
+    }
+
+    const char * sdiff = replay_struct_diff(rec, g_replay_launches2, g_replay_args2);
+    if (sdiff) {
+        rec.state = 4; g_replay_demotes++;
+        GGML_LOG_INFO("[replay] key=%016llx gen%d DEMOTE reason=struct(%s) launches %zu vs %zu\n",
+                      (unsigned long long)key, rec.gen, sdiff, rec.launches.size(), g_replay_launches2.size());
+        return;
+    }
+
+    if (rec.gen == 2) {
+        // patch 发现：逐发射位×槽字节 diff → 可参数化整数槽（base/delta 写回 gen1 arg ref）。
+        // 同 kernel 多发射位（36 层共用一 kernel）各自独立 base/Δ——重放逐位重设后各 enqueue 见自己的值。
+        long long n_patch = 0;
+        const char * ureason = nullptr;
+        char ubuf[128];
+        for (size_t i = 0; i < rec.launches.size() && !ureason; i++) {
+            const ReplayLaunch & A = rec.launches[i];
+            const ReplayLaunch & B = g_replay_launches2[i];
+            for (cl_uint j = 0; j < A.arg_n; j++) {
+                ReplayArgRef & ra = rec.args[A.arg_first + j];
+                const ReplayArgRef & rb = g_replay_args2[B.arg_first + j];
+                if (ra.owned == 0) { continue; }   // __local/NULL 槽无字节载荷（owned==0）；结构比对已保 size 一致
+                const uint8_t * va = rec.blob.data() + ra.blob_off;
+                const uint8_t * vb = g_replay_blob2.data() + rb.blob_off;
+                if (memcmp(va, vb, ra.size) == 0) { continue; }   // 不变槽
+                if (ra.is_handle) { continue; }   // [② transient-handle] 变化的句柄槽 → 冻结（replay 重发 gen1 句柄），不入线性模型
+                if (ra.size != 4 && ra.size != 8) {
+                    snprintf(ubuf, sizeof(ubuf), "non-int-slot k=%p idx=%u size=%u", (void *)ra.kernel, ra.idx, ra.size);
+                    ureason = ubuf; break;
+                }
+                long long v1 = 0, v2 = 0;
+                if (ra.size == 8) { memcpy(&v1, va, 8); memcpy(&v2, vb, 8); }
+                else { int t1 = 0, t2 = 0; memcpy(&t1, va, 4); memcpy(&t2, vb, 4); v1 = t1; v2 = t2; }
+                const long long delta = v2 - v1;
+                const long long lim = (ra.size == 8) ? (1LL << 30) : (1LL << 20);
+                if (delta > lim || delta < -lim) {
+                    snprintf(ubuf, sizeof(ubuf), "delta-out-of-range k=%p idx=%u delta=%lld", (void *)ra.kernel, ra.idx, delta);
+                    ureason = ubuf; break;
+                }
+                ra.is_patch = 1; ra.base = v1; ra.delta = delta;
+                n_patch++;
+            }
+        }
+        if (ureason) {
+            rec.state = 4; g_replay_demotes++;
+            GGML_LOG_INFO("[replay] key=%016llx gen2 DEMOTE reason=%s\n", (unsigned long long)key, ureason);
+        } else {
+            rec.state = 2;
+            GGML_LOG_INFO("[replay] key=%016llx gen2: patch-discovery launches=%zu patch_slots=%lld leftover=%d -> awaiting gen3 verify\n",
+                          (unsigned long long)key, rec.launches.size(), n_patch, leftover);
+        }
+        return;
+    }
+
+    // gen == 3：影子对账（k = gen−1 = 2）：非 patch 槽 == gen1；patch 槽 == base+2·Δ。
+    const long long k = (long long)rec.gen - 1;
+    const char * mm = nullptr;
+    char mmbuf[320];
+    for (size_t i = 0; i < rec.launches.size() && !mm; i++) {
+        const ReplayLaunch & A = rec.launches[i];
+        const ReplayLaunch & B = g_replay_launches2[i];
+        for (cl_uint j = 0; j < A.arg_n; j++) {
+            const ReplayArgRef & ra = rec.args[A.arg_first + j];
+            const ReplayArgRef & rb = g_replay_args2[B.arg_first + j];
+            if (ra.owned == 0 || ra.is_handle) { continue; }   // __local/NULL 槽（owned==0）+ 句柄槽（对象引用非标量）不参与对账
+            const uint8_t * va = rec.blob.data() + ra.blob_off;
+            const uint8_t * vb = g_replay_blob2.data() + rb.blob_off;
+            bool bad;
+            if (ra.is_patch) {
+                const long long pred = ra.base + k * ra.delta;
+                if (ra.size == 8) { long long av = 0; memcpy(&av, vb, 8); bad = (av != pred); }
+                else { int av = 0; memcpy(&av, vb, 4); bad = ((long long)av != pred); }
+            } else {
+                bad = (memcmp(va, vb, ra.size) != 0);
+            }
+            if (bad) {
+                // [TongYi-Lite 2026-12-23 ②诊断] 失配槽取证：actual(gen3真值)/expect(线性模型预测)/v1(gen1值)/base/delta + kernel 函数名。
+                long long av = 0, av1 = 0;
+                if (ra.size == 8) { memcpy(&av, vb, 8); memcpy(&av1, va, 8); }
+                else if (ra.size == 4) { int t3 = 0, t1 = 0; memcpy(&t3, vb, 4); memcpy(&t1, va, 4); av = t3; av1 = t1; }
+                const long long pred = ra.is_patch ? (ra.base + k * ra.delta) : av1;
+                char kname[64] = "?";
+                size_t knl = 0;
+                if (clGetKernelInfo(ra.kernel, CL_KERNEL_FUNCTION_NAME, 0, NULL, &knl) == CL_SUCCESS && knl > 0 && knl < sizeof(kname)) {
+                    if (clGetKernelInfo(ra.kernel, CL_KERNEL_FUNCTION_NAME, knl, kname, NULL) == CL_SUCCESS) { kname[sizeof(kname) - 1] = 0; }
+                }
+                snprintf(mmbuf, sizeof(mmbuf), "launch=%zu idx=%u size=%u kern='%s' k=%p %s actual=%lld expect=%lld v1=%lld base=%lld delta=%lld",
+                         i, ra.idx, ra.size, kname, (void *)ra.kernel, ra.is_patch ? "patch" : "frozen",
+                         av, pred, av1, (long long)ra.base, (long long)ra.delta);
+                mm = mmbuf; break;
+            }
+        }
+    }
+    if (mm) {
+        rec.state = 4; g_replay_demotes++;
+        GGML_LOG_INFO("[replay] key=%016llx gen3 DEMOTE reason=verify-mismatch %s\n", (unsigned long long)key, mm);
+    } else {
+        int n_patch = 0;
+        for (const auto & a : rec.args) { n_patch += a.is_patch; }
+        rec.state = 3; g_replay_promotes++;
+        GGML_LOG_INFO("[replay] key=%016llx gen3: VERIFY PASS launches=%zu patch_slots=%d -> REPLAY from gen4\n",
+                      (unsigned long long)key, rec.launches.size(), n_patch);
+    }
+}
+// ============================ [TongYi-Lite ②capture-replay] end ============================
+
 static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
     vkh_op_timer vkh_gt("GRAPH_TOTAL", nullptr);   // [vkh] whole graph_compute, host CPU
+
+    // [TongYi-Lite 2026-12-23 ②capture-replay] 图指纹：GRAPH_REC 探针 / REPLAY 状态机共用，
+    // 任一 env 开则算一次（全关 = 不算 = 逐字节零扰动）。
+    static const bool graph_rec_en = [] { const char * e = getenv("GGML_OPENCL_GRAPH_REC"); return e && e[0] == '1'; }();
+    const bool replay_en = tyl_replay_en();
+    uint64_t replay_key = 0;
+    if (graph_rec_en || replay_en) { replay_key = replay_graph_fingerprint(cgraph); }
 
     // [TongYi-Lite 2026-12-22 ②可行性探针] env GGML_OPENCL_GRAPH_REC=1 才启用（缺省零扰动）。
     // 给每个 cgraph 算 64bit 指纹（决定 args 的全部输入：op/ne/nb/src 缓冲+view_offs/op_params）。
     // seen>=2 = 同图再现 = capture-replay 可回放；若几乎全是 seen==1（KV view_offs 每步变→
     // 指纹每步变），②直接判死（MobiInfer 的 100% miss 教训），省数天宿主工期。判卷轮白捡。
-    if ([] { static const bool v = [] { const char * e = getenv("GGML_OPENCL_GRAPH_REC"); return e && e[0] == '1'; }(); return v; }()) {
-        auto fnv = [](uint64_t h, uint64_t v) { h ^= v; h *= 0x100000001b3ULL; return h; };
-        uint64_t key = 0xcbf29ce484222325ULL ^ (uint64_t)(unsigned) cgraph->n_nodes;
-        for (int i = 0; i < cgraph->n_nodes; i++) {
-            const ggml_tensor * t = cgraph->nodes[i];
-            key = fnv(key, (uint64_t)(unsigned) t->op);
-            for (int d = 0; d < GGML_MAX_DIMS; d++) { key = fnv(key, (uint64_t) t->ne[d]); key = fnv(key, (uint64_t) t->nb[d]); }
-            key = fnv(key, (uint64_t)(uintptr_t) t->data); key = fnv(key, (uint64_t) t->view_offs);
-            for (int s = 0; s < GGML_MAX_SRC; s++) {
-                const ggml_tensor * t0 = t->src[s];
-                if (!t0) { continue; }
-                key = fnv(key, (uint64_t)(uintptr_t) (t0->buffer ? (const char *) ggml_backend_buffer_get_base(t0->buffer) + t0->buffer->size : t0->data));
-                key = fnv(key, (uint64_t) t0->view_offs);
-            }
-            uint64_t pp = 0;
-            memcpy(&pp, t->op_params, sizeof(pp) < sizeof(t->op_params) ? sizeof(pp) : sizeof(t->op_params));
-            key = fnv(key, pp);
-        }
+    if (graph_rec_en) {
         static std::unordered_map<uint64_t, std::pair<int, int>> g_seen;   // key -> {seen, n_nodes}
         static long g_graphs = 0;
-        auto & ent = g_seen[key];
+        auto & ent = g_seen[replay_key];
         if (!ent.second) { ent.second = cgraph->n_nodes; }
         ent.first++;
         if (++g_graphs % 200 == 0) {
@@ -14156,7 +14535,12 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
     const double ht_wall0 = host_timing_en ? (double)clock() / CLOCKS_PER_SEC : 0;
     if (host_timing_en) { backend_ctx->n_enqueues = 0; backend_ctx->ht_sub_ms = 0; }
 
-    for (int i = 0; i < cgraph->n_nodes; i++) {
+    // [TongYi-Lite 2026-12-23 ②capture-replay] 状态机入口：REPLAY 态 → 逐记录重放并跳过节点循环；
+    // 否则全 dispatch + 旁录（gen1/2/3）或 demoted 纯全 dispatch。详见设计追加档。
+    bool replay_skipped = false;
+    if (replay_en) { replay_enter(backend, backend_ctx, replay_key, replay_skipped); }
+
+    for (int i = 0; !replay_skipped && i < cgraph->n_nodes; i++) {
         vkh_op_timer vkh_lt("LOOP_TOTAL", &backend_ctx->n_enqueues);   // [vkh] per-node iteration incl. continue paths
         vkh_op_timer vkh_dz("PRE_FORWARD", &backend_ctx->n_enqueues);  // [vkh P3] dark-zone label: enqueues here attribute to PRE_FORWARD via g_vkh_current_op
         ggml_tensor * node = cgraph->nodes[i];
@@ -14536,6 +14920,9 @@ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggm
             }
         }
     }
+
+    // [TongYi-Lite 2026-12-23 ②capture-replay] 旁录收口：gen1 登记 / gen2 patch 发现 / gen3 影子对账。
+    if (replay_en && !replay_skipped) { replay_finalize(replay_key); }
 
     if (host_timing_en) {
         const double wall_s = (double)clock() / CLOCKS_PER_SEC - ht_wall0;

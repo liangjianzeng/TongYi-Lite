@@ -39,6 +39,7 @@ typedef void *(*pfn_clCreateProgramWithIL)(void);
 typedef void *(*pfn_clGetProgramInfo)(void);
 typedef void *(*pfn_clReleaseProgram)(void);
 typedef void *(*pfn_clReleaseMemObject)(void);
+typedef void *(*pfn_clRetainMemObject)(void);
 typedef void *(*pfn_clReleaseCommandQueue)(void);
 typedef void *(*pfn_clReleaseContext)(void);
 typedef void *(*pfn_clReleaseKernel)(void);
@@ -203,6 +204,11 @@ cl_int clReleaseProgram(cl_program program) {
 }
 cl_int clReleaseMemObject(cl_mem memobj) {
     CL_FORWARD(clReleaseMemObject, (memobj));
+}
+// [TongYi-Lite 2026-12-23 ② 句柄续命] ggml-opencl replay 以 clRetainMemObject 续命 gen1 冻结句柄；
+// stub 原缺该符号 = android 交叉编 undefined symbol（host 链真 libOpenCL 故未露）。纯增量、不动既有符号。
+cl_int clRetainMemObject(cl_mem memobj) {
+    CL_FORWARD(clRetainMemObject, (memobj));
 }
 cl_int clReleaseCommandQueue(cl_command_queue command_queue) {
     CL_FORWARD(clReleaseCommandQueue, (command_queue));
