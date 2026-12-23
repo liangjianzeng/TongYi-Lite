@@ -160,7 +160,8 @@ static double bench_moe(ggml_backend_dev_t dev, ggml_type qt,
 // true shapes; MOE_PROBE_UNI=1 collapses all slots onto one expert (L2 best case)
 // — the ms ratio real/UNI bounds the L2-reuse headroom inside one graph.
 static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
-                      int K, int N, int E, int n_used, int n_tok, const char * label) {
+                      int K, int N, int E, int n_used, int n_tok, const char * label,
+                      int share = 0) {
     // [tongyi R11b] bench 组同受 MOE_PROBE_Q6K_ONLY 管辖（判例：漏网组 env 关直推
     // ocl = i2x 顶层契约 ABORT，Q6K_ONLY 轮 I3X-prefill-tok512 46049 案）。
     if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
@@ -246,6 +247,12 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
     for (int t = 0; t < n_tok; ++t)
         for (int j = 0; j < n_used; ++j)
             ids[(size_t)t * n_used + j] = uni ? 3 : (int)((j + t * 3) * 7 % E);
+    // [内核行价线 M1a 2026-12-23] share-bracket（L157 腿）：ids %= share 压
+    // distinct 专家数，量专家汇聚的共享地板。share=0 = 自然 ids 对照。
+    // 判据见 docs/立项_专家汇聚线_M1_20261223.md §2。
+    if (share > 0 && share < E) {
+        for (auto & v : ids) v %= share;
+    }
     double us = bench_moe(ocl, qt, K, N, E, n_used, n_tok, qdata, x, ids,
                           label, true, n_tok >= 64 ? 20 : 200);
     const double bytes = (double)N * E * K * ggml_type_size(qt) / ggml_blck_size(qt);
@@ -1341,6 +1348,65 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, "XL-gateup-tok512", false, 512);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 1024, 1024, 160, 16, "XL-square-tok512", false, 512);
         run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 1024, 160, 16, "XL-K512M1024-tok512", false, 512);
+        return 0;
+    }
+
+    // [内核行价线 M0 2026-12-23] MOE_PROBE_UNXN=1：(n,u) 缩放面——把 γ_8=4.7 分解为
+    // 行数项（n_tok）与 distinct 专家扩散项（n_used）。真形状（MiniCPM5-15B：
+    // gateup K2048/M512、down K512/M2048、E=160、top-k=16）；n∈{1,2,4,8}（verify 带），
+    // u∈{16,64,128}（top-k 标称→全扩散）。纯 timing（run_bench 契约，合成权重，
+    // timing 与权重值无关）；ids 模式 (j+3t)*7%E，7 与 160 互素 → distinct=|{j+3t}|
+    // = min(160, u+3(n-1))，与 [BENCH] 行配对打印 [UNXN] 行。
+    // 立项档 docs/立项_内核行价线_20261223.md §2 M0 GO/NO 判据的数据腿。
+    if (getenv("MOE_PROBE_UNXN")) {
+        const int ns[4] = { 1, 2, 4, 8 };
+        const int us[3] = { 16, 64, 128 };
+        for (int ui = 0; ui < 3; ++ui) {
+            for (int ni = 0; ni < 4; ++ni) {
+                const int n = ns[ni], u = us[ui];
+                const int distinct = (u + 3 * (n - 1) < 160) ? (u + 3 * (n - 1)) : 160;
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "M0-gateup-n%d-u%d", n, u);
+                printf("[UNXN] %s distinct=%d\n", lbl, distinct); fflush(stdout);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, u, n, lbl);
+                snprintf(lbl, sizeof(lbl), "M0-down-n%d-u%d", n, u);
+                printf("[UNXN] %s distinct=%d\n", lbl, distinct); fflush(stdout);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, u, n, lbl);
+            }
+        }
+        return 0;
+    }
+
+    // [内核行价线 M1a 2026-12-23] MOE_PROBE_M1=1：专家汇聚 share-bracket（L157 腿）。
+    // 固定 n=8 verify 批，ids %= S（S∈{1,4,16}）压 distinct：S16→distinct16/RPE8，
+    // S4→4/32，S1→1/128；对照＝自然 ids（spread，distinct=37）与 n=1 行价锚。
+    // X3：单程 5 轮、轮内配置交错，判卷取中位数+IQR。判据（测前锁定）见
+    // docs/立项_专家汇聚线_M1_20261223.md §2：r16≤0.58 GO / ≥0.80 NO / 其间上报。
+    if (getenv("MOE_PROBE_M1")) {
+        struct Cfg { const char * tag; int n; int share; int distinct; };
+        const Cfg cfgs[5] = {
+            { "n1",     1,  0, 16 },   // 行价锚：u16 自然 ids → 16 distinct
+            { "spread", 8,  0, 37 },   // 自然对照：distinct=|{j+3t}|=37（M0 拟合项）
+            { "S1",     8,  1,  1 },
+            { "S4",     8,  4,  4 },
+            { "S16",    8, 16, 16 },
+        };
+        for (int r = 0; r < 5; ++r) {
+            for (int ci = 0; ci < 5; ++ci) {
+                const Cfg & c = cfgs[ci];
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "M1-r%d-gateup-%s", r, c.tag);
+                printf("[M1] %s n=%d share=%d distinct=%d rpe=%.2f\n",
+                       lbl, c.n, c.share, c.distinct, 16.0 * c.n / c.distinct);
+                fflush(stdout);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, c.n, lbl, c.share);
+                snprintf(lbl, sizeof(lbl), "M1-r%d-down-%s", r, c.tag);
+                printf("[M1] %s n=%d share=%d distinct=%d rpe=%.2f\n",
+                       lbl, c.n, c.share, c.distinct, 16.0 * c.n / c.distinct);
+                fflush(stdout);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, c.n, lbl, c.share);
+            }
+        }
         return 0;
     }
 
