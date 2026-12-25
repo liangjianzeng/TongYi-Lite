@@ -283,6 +283,60 @@ class SplitMoeConfig {
   }
 }
 
+/// NPU（Hexagon）工作点管理配置 —— catalog `npu` 字段（M1-MOE-002）。
+///
+/// fastrpc 静态映射区墙 ≈2.4GiB（账本 M1-WALL-001）：NPU 后端只装得下
+/// trunk 权重 + HTP 侧 KV + 计算缓冲。[points] 是该模型在 hexagon 后端的
+/// 实测绿色工作点前沿（[gl, ctx] 对，按 ctx 升序）；加载路径在撞墙前按
+/// 前沿预钳制，模型管理页以徽标展示。[verified]=false 表示按体积推估、
+/// 未实测。
+class NpuConfig {
+  /// 实测工作点前沿：每项 [gl, ctx]，按 ctx 升序。
+  final List<List<int>> points;
+
+  /// true = 账本实测；false = 按体积推估、未实测。
+  final bool verified;
+
+  /// 工作点出处账本编号（如 M1-WALL-001）。
+  final String ledger;
+
+  /// 一句说明（KV 量化、专家流式形态等）。
+  final String note;
+
+  /// true = 该前沿的工作点以「智能 MoE 加载开启」为前提（专家走 CPU 槽 bank，
+  /// 不入 fastrpc 墙）。hexagon 后端下若此开关为关，加载路径单次强制开启
+  /// （不持久化，GPU 整包全载语义不受影响）。见 M1-MOE-002 NPU 场景规划。
+  final bool requiresSmartMoe;
+
+  const NpuConfig({
+    this.points = const [],
+    this.verified = true,
+    this.ledger = '',
+    this.note = '',
+    this.requiresSmartMoe = false,
+  });
+
+  String get summary {
+    final pts = points.map((p) => 'gl${p[0]}/ctx${p[1]}').join('、');
+    return 'NPU ${verified ? '实测' : '推估'}工作点 $pts'
+        '${ledger.isEmpty ? '' : '（$ledger）'}'
+        '${requiresSmartMoe ? '；需智能MoE开' : ''}'
+        '${note.isEmpty ? '' : '；$note'}';
+  }
+
+  factory NpuConfig.fromJson(Map<String, dynamic> json) {
+    return NpuConfig(
+      points: (json['points'] as List? ?? const [])
+          .map((e) => (e as List).map((v) => (v as num).toInt()).toList())
+          .toList(),
+      verified: json['verified'] as bool? ?? true,
+      ledger: json['ledger'] as String? ?? '',
+      note: json['note'] as String? ?? '',
+      requiresSmartMoe: json['requiresSmartMoe'] as bool? ?? false,
+    );
+  }
+}
+
 class ModelConfig {
   final String id;
   final String name;
@@ -307,6 +361,10 @@ class ModelConfig {
   /// 可选的拆分 MoE 专家包配置（超大 MoE 统一承载）。非空 → 主 gguf 为
   /// -les 形态（专家已剥离），专家分片 + manifest 下载到 `{id}.experts/`。
   final SplitMoeConfig? splitMoe;
+
+  /// 可选的 NPU（Hexagon）工作点管理配置。非空 ⇒ 模型管理页显示 NPU 徽标、
+  /// 加载路径在 hexagon 后端下按 [NpuConfig.points] 预钳制 gl/ctx。
+  final NpuConfig? npu;
 
   /// 模型族 id：同一基础模型的不同量化共用一个族 id，模型管理页折叠为一行、
   /// 走量化选择器（见 model_family.dart）。null = 独立条目，不参与归族。
@@ -337,6 +395,7 @@ class ModelConfig {
     this.mmproj,
     this.dspark,
     this.splitMoe,
+    this.npu,
     this.familyId,
     this.familyName,
     this.quantLabel,
@@ -388,6 +447,9 @@ class ModelConfig {
           : null,
       splitMoe: json['splitMoe'] != null
           ? SplitMoeConfig.fromJson(json['splitMoe'] as Map<String, dynamic>)
+          : null,
+      npu: json['npu'] != null
+          ? NpuConfig.fromJson(json['npu'] as Map<String, dynamic>)
           : null,
       familyId: json['familyId'] as String?,
       familyName: json['familyName'] as String?,

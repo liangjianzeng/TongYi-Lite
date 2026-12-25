@@ -316,6 +316,12 @@
     },
     {
       "id": "qwen3.5-4b-q4_k_m",
+      "npu": {
+        "points": [[14, 16384], [16, 4096], [18, 2048]],
+        "verified": true,
+        "ledger": "M1-WALL-001/002",
+        "note": "f16 KV；16k 时 q8_0 省约 2 层（gl16/q8_0 待腿确认）"
+      },
       "name": "Qwen3.5-4B (Q4_K_M MTP 视觉)",
       "type": "vision",
       "mirrors": [
@@ -453,6 +459,12 @@
     },
     {
       "id": "spark-x2.6-4b-q4_k_m",
+      "npu": {
+        "points": [[24, 1024]],
+        "verified": true,
+        "ledger": "M1-DIAG-001",
+        "note": "gl24/1024 f16 部分卸载出真文本"
+      },
       "name": "Spark-X2.6 4B (Q4_K_M 智能体)",
       "type": "text",
       "mirrors": [
@@ -712,6 +724,12 @@
     },
     {
       "id": "minicpm5-2b-q4_k_m",
+      "npu": {
+        "points": [[42, 8192], [42, 2048]],
+        "verified": true,
+        "ledger": "M1-FIX-006",
+        "note": "(42,16384) 红实测；KV 43008 B/tok f16"
+      },
       "familyId": "minicpm5-2b",
       "familyName": "MiniCPM5 2B",
       "quantLabel": "Q4_K_M",
@@ -759,6 +777,11 @@
     },
     {
       "id": "minicpm5-2b-q8_0",
+      "npu": {
+        "points": [[17, 2048]],
+        "verified": false,
+        "note": "体积推估：~2.9GB trunk 超墙需部分卸载；未实测"
+      },
       "familyId": "minicpm5-2b",
       "familyName": "MiniCPM5 2B",
       "quantLabel": "Q8_0",
@@ -805,6 +828,13 @@
     },
     {
       "id": "minicpm5-15b-a2.5b-iq3_xxs",
+      "npu": {
+        "points": [[28, 2048]],
+        "verified": true,
+        "ledger": "M1-MOE-001",
+        "requiresSmartMoe": true,
+        "note": "trunk≈1003MiB 入墙；专家走 CPU 槽 bank + UFS preadv 不入墙；ctx>2048 未测，KV≈28KiB/tok；smartMoe 关时整包 6.3GiB 不入墙（墙=fastrpc 映射窗，与 RAM 无关）"
+      },
       "familyId": "minicpm5-15b-a2.5b",
       "familyName": "MiniCPM5 15B-A2.5B",
       "quantLabel": "IQ3_XXS",
@@ -955,6 +985,12 @@
     },
     {
       "id": "minicpm5-15b-a2.5b-q4_k_m",
+      "npu": {
+        "points": [[14, 2048]],
+        "verified": false,
+        "requiresSmartMoe": true,
+        "note": "体积推估：trunk≈2.4GB 近墙需部分卸载；未实测"
+      },
       "familyId": "minicpm5-15b-a2.5b",
       "familyName": "MiniCPM5 15B-A2.5B",
       "quantLabel": "Q4_K_M",

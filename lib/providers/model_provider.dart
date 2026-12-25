@@ -360,9 +360,30 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       int moeResidentBytes = 0; // split-MoE 常驻（bank 槽 + decode 窗口），0=交回 JNI 旧公式
       int moeExpertsBytes = 0; // in-place 整包：gguf 内专家区字节（oom 预检扣减）
       String smartMoeLog = '';
+      String smartMoeForceLog = ''; // [M1-MOE-002] hexagon 强制开启提示（mtpLogs 建后追加；
+      // 此处 state.loadingLogs 可能是旧 state 的不可变表，直接 add 会炸）
       final sm = config?.splitMoe;
       if (sm != null) {
-        if (gpu.smartMoeEnabled) {
+        // [M1-MOE-002] NPU 场景规划：墙 = fastrpc 静态映射窗（≈2.4GiB/PD，
+        // M1-WALL 系列实测），与 RAM 大小无关——15B 整包 6.3GiB 无论多大内存
+        // 都不入墙；GPU（UMA）无此窗，故「GPU 整包全载 + NPU 全载」不能共用
+        // 一个开关语义。catalog npu.requiresSmartMoe 标记的模型，hexagon 后端
+        // 下单次强制开启智能 MoE（trunk 入墙 + 专家走 CPU 槽 bank，M1-MOE-001
+        // 实测工作点的前提）；不持久化，用户开关与 GPU 全载语义原样保留。
+        var smartMoeOn = gpu.smartMoeEnabled;
+        final effBackendMoe = gpuBackendOverride ?? gpu.gpuBackend;
+        if (effBackendMoe == 'hexagon' &&
+            config?.npu?.requiresSmartMoe == true &&
+            !smartMoeOn) {
+          smartMoeOn = true;
+          debugPrint('[ModelManager] NPU 规划: hexagon + npu.requiresSmartMoe '
+              '→ 智能 MoE 本次加载强制开启（单次，不持久化）');
+          smartMoeForceLog =
+              'NPU 规划：hexagon 后端 + 本模型需智能 MoE（fastrpc 墙 ≈2.4GiB '
+              '是映射窗，与 RAM 无关，整包不入墙）→ 本次自动开启智能 MoE，'
+              '专家走 CPU 槽 bank；你的开关设置不变（GPU 仍整包全载）';
+        }
+        if (smartMoeOn) {
           // 形态判定：inplaceFullGguf（方案 C）= 官方整包原地读，无分片子目录；
           // 否则为 packed-bins（MiniCPM 生产形态）= manifest + N 分片。
           final storage = ModelStorageService();
@@ -523,6 +544,9 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
           '（K ${gpu.kvCacheType == 'f16' ? 'F16' : '量化'} / V 为 ${gpu.flashAttn ? '同 K（FA 开）' : 'F16'}）');
       // flash attention（设置→推理引擎）：默认关。hybrid 架构原生层会强制关闭。
       await _inference.setFlashAttn(gpu.flashAttn);
+      if (smartMoeForceLog.isNotEmpty) {
+        mtpLogs.add(smartMoeForceLog);
+      }
       if (smartMoeLog.isNotEmpty) {
         mtpLogs.add(smartMoeLog);
       }
@@ -532,23 +556,54 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         modelName: displayName,
         loadingLogs: mtpLogs,
       );
-      final ok = await _inference.loadModel(
-        path,
-        enableGpu: gpu.enableGpu,
-        gpuLayers: measureGpuLayersOverride ?? gpu.gpuLayers,
-        gpuBackend: gpuBackendOverride ?? gpu.gpuBackend,
-        nCtx: measureContextSizeOverride ?? gpu.contextSize,
-        enableMtp: mtp,
-        mmprojPath: mmprojPath, // null = 单文件自包含 VL；两文件形态由原生 mtmd_init 加载
-        draftPath: draftPath,
-        nUbatch: gpu.gpuNUbatch, // 0=自动（统一512）；>0 拆小 prefill burst
-        vkNoSubgroup: gpu.vkNoSubgroup,
-        moeManifest: moeManifest,
-        moeBank: moeBank,
-        moeSlotBytes: moeSlotBytes,
-        moeExpertsBytes: moeExpertsBytes,
-        moeResidentBytes: moeResidentBytes,
-      );
+      // NPU 墙感知重试：hexagon 后端下 fastrpc 静态映射区上限 ≈ 2.4 GiB
+      //（账本 M1-LADDER-V3-001：q35-4b-q4_k_m 权重 2.64 GiB 单独越墙），
+      // 越墙配置 loadModel 返回 false。首撞墙不死路：按账本实测工作点
+      // 自动降层/降上下文重试一次（部分卸载），仍失败才报错。见 M1-FIX-006。
+      int glUsed = measureGpuLayersOverride ?? gpu.gpuLayers;
+      int ctxUsed = measureContextSizeOverride ?? gpu.contextSize;
+      // [M1-MOE-002] NPU 管理预钳制：hexagon 后端下先按 catalog npu 的实测
+      // 工作点前沿钳制 gl/ctx（别浪费一发撞墙的红 load）；未管理模型走下方
+      // 撞墙回退表。见模型管理页 NPU 徽标。
+      final effBackendPre = gpuBackendOverride ?? gpu.gpuBackend;
+      if (effBackendPre == 'hexagon' && config != null && config.npu != null) {
+        final cl = _clampToNpuFrontier(config.npu!, glUsed, ctxUsed);
+        if (cl != null) {
+          glUsed = cl[0];
+          ctxUsed = cl[1];
+          state.loadingLogs.add('NPU 管理：预钳制到实测工作点 '
+              'gl=$glUsed ctx=$ctxUsed ${config.npu!.summary}');
+        }
+      }
+      bool ok = false;
+      for (int attempt = 0; attempt < 2; attempt++) {
+        ok = await _inference.loadModel(
+          path,
+          enableGpu: gpu.enableGpu,
+          gpuLayers: glUsed,
+          gpuBackend: gpuBackendOverride ?? gpu.gpuBackend,
+          nCtx: ctxUsed,
+          enableMtp: mtp,
+          mmprojPath: mmprojPath, // null = 单文件自包含 VL；两文件形态由原生 mtmd_init 加载
+          draftPath: draftPath,
+          nUbatch: gpu.gpuNUbatch, // 0=自动（统一512）；>0 拆小 prefill burst
+          vkNoSubgroup: gpu.vkNoSubgroup,
+          moeManifest: moeManifest,
+          moeBank: moeBank,
+          moeSlotBytes: moeSlotBytes,
+          moeExpertsBytes: moeExpertsBytes,
+          moeResidentBytes: moeResidentBytes,
+        );
+        if (ok) break;
+        final effBackend = gpuBackendOverride ?? gpu.gpuBackend;
+        final fb = (attempt == 0 && effBackend == 'hexagon')
+            ? _npuWallFallback(modelId, glUsed, ctxUsed, config?.npu)
+            : null;
+        if (fb == null) break;
+        glUsed = fb[0];
+        ctxUsed = fb[1];
+        state.loadingLogs.add('NPU 墙命中（fastrpc 静态映射区 ≈2.4GiB）：自动降为 gl=$glUsed ctx=$ctxUsed 重试部分卸载');
+      }
 
       if (ok) {
         // Preserve loading logs so the log screen can still show them after load completes.
@@ -572,7 +627,11 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         String errorMsg = '模型加载失败（原生层返回 false）';
         // Provide a more helpful error for common failure modes.
         if (state.latestLog != null && state.latestLog!.contains('内存')) {
-          errorMsg = '内存不足，无法加载此模型。请关闭其他应用后重试，或选择更小的模型（如 Qwen3-0.6B）。';
+          final effBackend = gpuBackendOverride ?? gpu.gpuBackend;
+          errorMsg = effBackend == 'hexagon'
+              ? 'NPU 静态映射区不足（fastrpc 墙 ≈2.4GiB）：该模型权重超出墙高，需部分卸载才能驻留 NPU。'
+                  '已自动降为 gl=$glUsed/ctx=$ctxUsed 重试仍未装入——请继续下调卸载层数或上下文长度，或改用 CPU/GPU 后端。'
+              : '内存不足，无法加载此模型。请关闭其他应用后重试，或选择更小的模型（如 Qwen3-0.6B）。';
         } else if (config != null && config.type == ModelType.vision) {
           // 只有加载日志真的提到 mmproj 才归因投影器，否则别误导排查方向。
           final lastLog = state.latestLog ?? '';
@@ -611,6 +670,62 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         loadingLogs: List<String>.from(state.loadingLogs),
       );
     }
+  }
+
+  /// [M1-MOE-002] NPU 实测工作点前沿预钳制：取覆盖请求 ctx 的点中 gl 最小者，
+  /// gl 钳到它；无点覆盖 ctx 时取 ctx 最大点、ctx 钳到它。已在前沿内返回 null。
+  static List<int>? _clampToNpuFrontier(NpuConfig npu, int gl, int ctx) {
+    if (npu.points.isEmpty) return null;
+    final covering =
+        npu.points.where((p) => p[1] >= ctx).toList()
+          ..sort((a, b) => a[0].compareTo(b[0]));
+    final List<int> pick = covering.isNotEmpty
+        ? covering.first
+        : npu.points.reduce((a, b) => a[1] >= b[1] ? a : b);
+    final newGl = gl > pick[0] ? pick[0] : gl;
+    final newCtx = ctx > pick[1] ? pick[1] : ctx;
+    if (newGl >= gl && newCtx >= ctx) return null;
+    return List<int>.from([newGl, newCtx]);
+  }
+
+  /// NPU 墙回退工作点（账本 M1-D1-002/003 + M1-LADDER-V3-001 实测绿色配置）：
+  /// hexagon 全卸载撞 fastrpc 墙时按模型族降到的部分卸载配置。
+  /// 有 catalog npu 管理的模型：落到前沿上更低一档的工作点（ctx-aware，
+  /// M1-FIX-007）；未知模型：层数减半、上下文压到 ≤2048。
+  /// 请求配置已在回退点之下时返回 null。
+  static List<int>? _npuWallFallback(
+      String modelId, int gl, int ctx, NpuConfig? npu) {
+    if (npu != null && npu.points.isNotEmpty) {
+      final lower = npu.points
+          .where((p) => p[0] < gl || p[1] < ctx)
+          .toList()
+        ..sort((a, b) => b[1].compareTo(a[1]));
+      if (lower.isEmpty) return null;
+      final p = lower.first;
+      final newGl = p[0] < gl ? p[0] : gl;
+      final newCtx = p[1] < ctx ? p[1] : ctx;
+      if (newGl >= gl && newCtx >= ctx) return null;
+      return List<int>.from([newGl, newCtx]);
+    }
+    int fbGl;
+    int fbCtx;
+    if (modelId.contains('qwen3.5-4b')) {
+      fbGl = 18; // gl19/1024、gl18/2048、gl16/4096 绿；gl20 红（v3 阶梯）
+      fbCtx = 2048;
+    } else if (modelId.contains('spark')) {
+      fbGl = 24; // M1-DIAG-001：gl24/1024 f16 部分卸载出真文本
+      fbCtx = 1024;
+    } else if (modelId.contains('minicpm5')) {
+      fbGl = 42; // 42 层全卸载；(42,2048)/(42,8192) 绿，(42,16384) 红
+      fbCtx = 2048;
+    } else {
+      fbGl = gl ~/ 2;
+      fbCtx = ctx > 2048 ? 2048 : ctx;
+    }
+    final newGl = fbGl < gl ? fbGl : gl;
+    final newCtx = fbCtx < ctx ? fbCtx : ctx;
+    if (newGl >= gl && newCtx >= ctx) return null;
+    return List<int>.from([newGl, newCtx]);
   }
 
   /// Unload the currently loaded model from memory.

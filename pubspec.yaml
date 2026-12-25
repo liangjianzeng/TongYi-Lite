@@ -62,7 +62,7 @@ dependencies:
   # TTS 缓存 key（sha256，与 vendored edge_tts 同版本约束）
   crypto: ^3.0.0
   fast_gbk: ^1.0.0
-  video_player: ^2.10.1
+  video_player: ^2.10.0
 
 
 dependency_overrides:

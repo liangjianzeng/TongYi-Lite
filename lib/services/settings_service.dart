@@ -48,6 +48,7 @@ class InferenceSettings {
   final bool enableThinking;
 
   /// GPU 后端选择??cpu' / 'vulkan' / 'opencl' / 'auto'??
+  /// [M1-FIX-003] 'hexagon' = Hexagon NPU 实验后端（M1 R1 修订2 起，设置页可选）。
   /// 默认 'auto'：优??OpenCL（Adreno 825 ??OpenCL 驱动高度优化，与 Vulkan
   /// 实测吞吐几乎等价；两者均经真机验证可正常输出，无数值崩坏）。用户可切到
   /// Vulkan 对比。llama.rn ??Android 上即??OpenCL 后端，Adreno 700+ 可用??

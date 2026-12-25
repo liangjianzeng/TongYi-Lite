@@ -124,7 +124,11 @@ class SettingsNotifier extends StateNotifier<InferenceSettings> {
 
   /// 设置 GPU 后端??cpu' / 'vulkan' / 'opencl' / 'auto'）??
   Future<void> setGpuBackend(String value) async {
-    const allowed = {'cpu', 'vulkan', 'opencl', 'auto'};
+    // [M1-FIX-003 2026-12-24] M1 R1 修订2 漏改补完：'hexagon' 入白名单。
+    // 此前 UI 点 NPU 分段钮被这里静默拒掉（return 不落盘不回弹提示），
+    // D1 测量腿走 measure_cmd 直覆写绕过 notifier 才幸免——「设置里 NPU
+    // 根本没法选择」即此。与 inference_engine.dart NPU 段（2d1c3e10）配套。
+    const allowed = {'cpu', 'vulkan', 'opencl', 'auto', 'hexagon'};
     if (!allowed.contains(value)) return;
     state = state.copyWith(gpuBackend: value);
     await _persist();
