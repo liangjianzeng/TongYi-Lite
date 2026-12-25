@@ -45,7 +45,17 @@ static ggml_tensor * build_attn_inp_kq_mask(
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
     // flash attention and the lightning indexer require an f16 mask
-    const auto type = (cparams.flash_attn || force_f16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    // [tongyi F2 2026-12-23] R-278c 治本：build_attn_mha 在 KV 量化时无条件强制
+    // use_flash_attn=true（kv_quantized，本文件 L3527/L3532），即使 cparams.flash_attn 为关
+    // ——hybrid 架构（qwen3.5 GDN+attn）在 app 层被强制 FA-off（tongyilite_jni.cpp
+    // fa_hybrid_off）。ggml_flash_attn_ext_impl 随即断言 mask->type == F16
+    // （ggml.c L5780），而此处 F32 掩码仅以 cparams.flash_attn 为键 ⇒ 量化 KV 运行
+    // SIGABRT。改为同时以缓存自身 K/V 类型为键——与 build_attn_mha 的 kv_quantized
+    // 判据同源——量化 KV 必得 FA 路所需的 F16 掩码。rows 分支（build_attn_inp_attn_mask
+    // L155）本就硬编码 F16，一致。kv_quantized=false（f16 KV）时类型不变，零行为差异。
+    const bool kv_quantized =
+            ggml_is_quantized(mctx->type_k()) || ggml_is_quantized(mctx->type_v());
+    const auto type = (cparams.flash_attn || force_f16 || kv_quantized) ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
     ggml_set_input(res);

@@ -63,6 +63,22 @@ tyl_add_probe(moe_probe8)
 tyl_add_probe(moe_probe9)
 tyl_add_probe(svm_probe ${OpenCL_LIBRARY})
 tyl_add_probe(ssm_probe)
+# [腿C 2026-12-24] NPU↔GPU hop 税探针：需 hexagon+OpenCL 双后端经 sched 强制跨硅边。
+# 仅 GGML_HEXAGON=ON 的构建目录会真正用到 hexagon（见 build-legc）。
+tyl_add_probe(legc_fence ${OpenCL_LIBRARY})
+# [腿C 减hop重评 2026-12-24 · L181 预注册] B1 批量提交摊薄曲线 + B2 双线程并发诊断。
+tyl_add_probe(legc_batch ${OpenCL_LIBRARY})
+# [腿C′ 2026-12-24 · L185 预注册] verify 行桶化 GEMM V 计价：Q4_K 权重×f32 激活
+# mul_mat M∈{1,2,3,4,6}，NPU/GPU/CPU 三臂同形。需 hexagon+OpenCL 双后端（build-legc）。
+tyl_add_probe(legc_rowbucket ${OpenCL_LIBRARY})
+# [P-2 2026-12-24 · L189 预注册] M>1 全 trunk 链 HTP 覆盖：单层合成图
+# （L178 形状 + L175 op 族 + minicpm5-moe.cpp 真实链路），hexagon 直连后端
+# EXIT=0 门线 + NMSE 对拍。需 GGML_HEXAGON=ON 的构建目录（build-legc）。
+tyl_add_probe(legp2_graphcover ${OpenCL_LIBRARY})
+# [P-1 2026-12-24 · L189/L190 预注册] KV HTP 跨 buft 访问可行性＋成本结构：
+# set_rows(f16 KV 写，cpy_k 生产形态) + flash_attn_ext(f16 K/V 读)，k/v cache
+# 钉放 hex/ocl/cpu 三场景经 sched 跨硅边。需 GGML_HEXAGON=ON 的构建目录（build-legc）。
+tyl_add_probe(legp1_kvaccess ${OpenCL_LIBRARY})
 tyl_add_probe(graph_ops_export llama ggml)
 
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)

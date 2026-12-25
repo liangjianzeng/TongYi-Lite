@@ -156,6 +156,108 @@ static inline void hvx_quantize_row_q8_0_f16(void * restrict dst_ptr, const __fp
     }
 }
 
+// ---------------------------------------------------------------------------
+// q4_0 SET_ROWS dst kernels (q4_0 KV-cache writes on HTP; the fork's first
+// q4_0-KV run). Scalar by design: bit-exact vs quantize_row_q4_0_ref
+// (ggml-quants.c), the quantizer the host reference arm uses, so the
+// device/host delta stays pure KV-quantization noise:
+//   - per-32 block: amax = strict max |v| (first wins), max = its signed value
+//   - d = max / -8 (f32); id = d ? 1/d : 0 (f32)
+//   - d stored as fp16 via a copy of ggml_compute_fp32_to_fp16 (ggml-impl.h;
+//     the skel context does not include it) — same RNE bits as the host
+//   - xi = MIN(15, (int8_t)(x*id + 8.5f));  qs[j] = xi0 | (xi1 << 4)
+// n must be a multiple of QK4_0; htp_kparams_solve_set_rows rejects rows
+// < 32 and KV row widths are block multiples in practice (same contract as
+// the q8_0 kernels above, which also truncate at n / QK8_0).
+// ---------------------------------------------------------------------------
+
+static inline uint32_t hvx_fp32_to_bits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static inline float hvx_bits_to_fp32(uint32_t u) {
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+// copy of ggml_compute_fp32_to_fp16 (ggml-impl.h) — keeps device d bits
+// identical to the host GGML_FP32_TO_FP16 used by the reference quantizer.
+static inline uint16_t hvx_f32_to_fp16_bits(float f) {
+    const float scale_to_inf  = 0x1.0p+112f;
+    const float scale_to_zero = 0x1.0p-110f;
+    float base = (fabsf(f) * scale_to_inf) * scale_to_zero;
+
+    const uint32_t w      = hvx_fp32_to_bits(f);
+    const uint32_t shl1_w = w + w;
+    const uint32_t sign   = w & 0x80000000u;
+    uint32_t bias = shl1_w & 0xFF000000u;
+    if (bias < 0x71000000u) {
+        bias = 0x71000000u;
+    }
+
+    base = hvx_bits_to_fp32((bias >> 1) + 0x07800000u) + base;
+    const uint32_t bits          = hvx_fp32_to_bits(base);
+    const uint32_t exp_bits      = (bits >> 13) & 0x00007C00u;
+    const uint32_t mantissa_bits = bits & 0x00000FFFu;
+    const uint32_t nonsign       = exp_bits + mantissa_bits;
+    return (uint16_t) ((sign >> 16) | (shl1_w > 0xFF000000u ? 0x7E00u : nonsign));
+}
+
+static inline void hvx_quantize_q4_0_block(const float * restrict src, block_q4_0 * restrict dst) {
+    float amax = 0.0f; // absolute max
+    float max  = 0.0f;
+
+    for (int j = 0; j < QK4_0; j++) {
+        const float v = src[j];
+        if (amax < fabsf(v)) {
+            amax = fabsf(v);
+            max  = v;
+        }
+    }
+
+    const float d  = max / -8.0f;
+    const float id = d ? 1.0f / d : 0.0f;
+
+    dst->d = hvx_f32_to_fp16_bits(d);
+
+    for (int j = 0; j < QK4_0 / 2; ++j) {
+        const float x0 = src[j] * id;
+        const float x1 = src[j + QK4_0 / 2] * id;
+
+        const int xi0 = (int8_t) (x0 + 8.5f);
+        const int xi1 = (int8_t) (x1 + 8.5f);
+
+        dst->qs[j] = (uint8_t) ((xi0 < 15 ? xi0 : 15) | ((xi1 < 15 ? xi1 : 15) << 4));
+    }
+}
+
+static inline void hvx_quantize_row_q4_0_f32(void * restrict dst_ptr, const float * restrict src_ptr, int n) {
+    const int nb = n / QK4_0;
+    block_q4_0 * dst = (block_q4_0 *) dst_ptr;
+    for (int i = 0; i < nb; i++) {
+        hvx_quantize_q4_0_block(src_ptr + (size_t) i * QK4_0, &dst[i]);
+    }
+}
+
+static inline void hvx_quantize_row_q4_0_f16(void * restrict dst_ptr, const __fp16 * restrict src_ptr, int n) {
+    // defensive path only: cpy_k/cpy_v srcs are F32 (MUL_MAT output). Convert
+    // f16 -> f32 first so quantization stays bit-identical to the ref arm.
+    const int nb = n / QK4_0;
+    block_q4_0 * dst = (block_q4_0 *) dst_ptr;
+    float block[QK4_0];
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < QK4_0; j++) {
+            uint16_t hbits;
+            memcpy(&hbits, &src_ptr[(size_t) i * QK4_0 + j], sizeof(hbits));
+            block[j] = hvx_fp16_to_fp32(hbits);
+        }
+        hvx_quantize_q4_0_block(block, &dst[i]);
+    }
+}
+
 static inline void hvx_dequantize_row_flat_q8_0_f32(float * restrict dst_ptr, const void * restrict src_ptr, uint32_t n) {
     const int nb = n / QK8_0;
     const block_q8_0 * src = (const block_q8_0 *) src_ptr;

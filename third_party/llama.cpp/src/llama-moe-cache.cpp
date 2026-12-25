@@ -904,7 +904,7 @@ struct llama_moe_cache::impl {
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
-        ggml_backend_synchronize(backend);
+        GGML_SYNC_CENSUS_WRAP(GGML_SC_MOE_CACHE_SEL, ggml_backend_synchronize(backend));
 
         if (trace != nullptr) {
             write_trace(il, n_used);

@@ -440,6 +440,22 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
 
     std::vector<float> out = vendor_moe(ocl, qt, K, N, E, n_used, n_tok, qdata, x, ids,
                                         "blk.0.ffn_gate_exps.weight", broadcast);
+    // [线B P4d 2026-12-24] GPU 输出字节落盘：RAGFIX 0/1 两臂同配置 dump 逐字节
+    // 比对（验收三件套①数值对齐）。合成 frand 权重确定性（同 seed），bitwise
+    // 恒等与权重值无关 → 合成权重足够。label 入文件名。
+    if (const char * dd = getenv("MOE_PROBE_DST_DUMP")) {
+        char dpath[320];
+        snprintf(dpath, sizeof(dpath), "%s.%s.bin", dd, label);
+        FILE * df = fopen(dpath, "wb");
+        if (df) {
+            fwrite(out.data(), sizeof(float), out.size(), df);
+            fclose(df);
+            printf("[DST_DUMP] %s (%zu floats)\n", dpath, out.size());
+        } else {
+            printf("[DST_DUMP] FOPEN FAIL %s\n", dpath);
+        }
+        fflush(stdout);
+    }
     // sanity: CPU backend same op
     std::vector<float> cout_ = vendor_moe(cpu, qt, K, N, E, n_used, n_tok, qdata, x, ids,
                                           "blk.0.ffn_gate_exps.weight", broadcast);
@@ -1337,6 +1353,28 @@ int main() {
         if (strcmp(name, "CPU") == 0) cpu = d;
     }
     if (!ocl || !cpu) die("backend missing");
+    // [腿B 2026-12-24] GPU 专家腿 vs CPU 金标对拍（席位镜像）：base(n_tok=1)＋verify(n_tok=8)，
+    // n_used=16（真 top-k，L29 判例），gateup(2048x512)＋down(512x2048) 双形，IQ3_XXS。
+    // run_shape 双打 bench_moe(ocl)＋bench_moe(cpu)（:545/:547），打印 "bench: GPU/CPU/ratio GPU/CPU"。
+    // 门（预注册 §5.3 腿B）：us_cpu/us_gpu >= 1.5（即 ratio GPU/CPU <= 0.667）。
+    // X3 纪律：LEGB_ROUNDS 轮默认 5（N>=5 中位＋IQR），同轮交错（GPU＋CPU 相邻打）。
+    if (getenv("MOE_PROBE_LEGB")) {
+        const int rounds = getenv("MOE_PROBE_LEGB_ROUNDS") ? atoi(getenv("MOE_PROBE_LEGB_ROUNDS")) : 5;
+        printf("[LEGB] rounds=%d n_used=16 shapes={gateup2048x512,down512x2048} n_tok={1,8} gate=cpu/gpu>=1.5\n", rounds);
+        fflush(stdout);
+        char lb[64];
+        for (int r = 0; r < rounds; ++r) {
+            snprintf(lb, sizeof(lb), "LEGB-r%d-gateup-n1", r);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, lb, true, 1);
+            snprintf(lb, sizeof(lb), "LEGB-r%d-down-n1", r);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, lb, true, 1);
+            snprintf(lb, sizeof(lb), "LEGB-r%d-gateup-n8", r);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, lb, true, 8);
+            snprintf(lb, sizeof(lb), "LEGB-r%d-down-n8", r);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, lb, true, 8);
+        }
+        return 0;
+    }
     // [XL 判决弹 2026-12-19 一次性电池·前置版] app 规模（tok128/256/512×u16）down 形
     // 抽样金标。判例：放 main 尾部会被 BENCH_ONLY 组 I3S-up-tok512 在 gemm 臂下拖死
     // (35ms×200 迭代永不到此)——XL=1 即只跑 XL 并 return，零干扰。
@@ -1404,6 +1442,64 @@ int main() {
                 printf("[M1] %s n=%d share=%d distinct=%d rpe=%.2f\n",
                        lbl, c.n, c.share, c.distinct, 16.0 * c.n / c.distinct);
                 fflush(stdout);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, c.n, lbl, c.share);
+            }
+        }
+        return 0;
+    }
+
+    // [线B P4d 2026-12-24] 数值对齐腿（验收三件套①）：配 MOE_PROBE_DST_DUMP=<path>
+    // 跑本分支，GPU 输出逐配置落盘；宿主侧 RAGFIX=0/1 两臂各跑一遍，dump 逐字节
+    // 比对 + 两臂 NMSE 对拍（run_shape 自印）。期望：逐字节相同（ragfix 只砍
+    // 恒零洞列的 FMA，实列数值不变）。MOE_PROBE_UNI=1 = 全撞专家3 对照（n_active
+    // ≥8 两臂同路径，期望恒等）；MOE_PROBE_P4D_TOK8=1 加测 tok8 混合 ids（多 tile
+    // ragged 路径覆盖）。n8 自然 ids = 8 专家各 1 行 → 每 tile n_active=1 单列路径。
+    if (getenv("MOE_PROBE_P4D")) {
+        const char * utag = getenv("MOE_PROBE_UNI") ? "-uni" : "";
+        char lb[64];
+        snprintf(lb, sizeof(lb), "P4D-gateup-n1%s", utag);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, lb);
+        snprintf(lb, sizeof(lb), "P4D-down-n1%s", utag);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, lb);
+        snprintf(lb, sizeof(lb), "P4D-gateup-n8%s", utag);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, lb);
+        snprintf(lb, sizeof(lb), "P4D-down-n8%s", utag);
+        run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 8, lb);
+        if (getenv("MOE_PROBE_P4D_TOK8")) {
+            snprintf(lb, sizeof(lb), "P4D-gateup-tok8%s", utag);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 8, lb, true, 8);
+            snprintf(lb, sizeof(lb), "P4D-down-tok8%s", utag);
+            run_shape(ocl, cpu, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 8, lb, true, 8);
+        }
+        return 0;
+    }
+
+    // [线B P4e 2026-12-24] RAGFIX A/B 计时腿：臂 = 进程级 env
+    // （GGML_OPENCL_MOE_GEMM_RAGFIX 0/1），宿主 runner 逐轮交错起进程
+    // （轮内 MOE_PROBE_P4_ROUNDS=1，轮级交错，立项档 §2 X3 纪律）。
+    // 配置 n1/spread/S1 × 双形（gateup 2048×512 / down 512×2048，u16 标称）。
+    // S1 对照期望比值 ≈1.0（G_e≥8 不走 ragged 路径，sanity 闸）。
+    // 判据（测前锁定，立项档 §2 P4 验收线）：中位数+IQR，probe 收益 ≥15%
+    // 才值得进产品带；产品带复验只在 probe GO 后做。
+    if (getenv("MOE_PROBE_P4")) {
+        const char * arm = getenv("GGML_OPENCL_MOE_GEMM_RAGFIX");
+        const int rounds = getenv("MOE_PROBE_P4_ROUNDS") ? atoi(getenv("MOE_PROBE_P4_ROUNDS")) : 5;
+        printf("[P4] RAGFIX=%s rounds=%d configs={n1,spread,S1} shapes={gateup2048x512,down512x2048}\n",
+               arm ? arm : "0", rounds);
+        fflush(stdout);
+        struct Cfg { const char * tag; int n; int share; };
+        const Cfg cfgs[3] = {
+            { "n1",     1, 0 },   // n=1：ragfix 全收益面（每 tile n_active=1 单列路径）
+            { "spread", 8, 0 },   // 自然 ids 对照：8 专家各 1 行 → 同样走单列
+            { "S1",     8, 1 },   // 极端共享对照：8 行全撞专家 → G_e=1 tile n_active=8，两臂同
+        };
+        for (int r = 0; r < rounds; ++r) {
+            for (int ci = 0; ci < 3; ++ci) {
+                const Cfg & c = cfgs[ci];
+                char lbl[80];
+                snprintf(lbl, sizeof(lbl), "P4-r%d-gateup-%s", r, c.tag);
+                run_bench(ocl, GGML_TYPE_IQ3_XXS, 2048, 512, 160, 16, c.n, lbl, c.share);
+                snprintf(lbl, sizeof(lbl), "P4-r%d-down-%s", r, c.tag);
                 run_bench(ocl, GGML_TYPE_IQ3_XXS, 512, 2048, 160, 16, c.n, lbl, c.share);
             }
         }

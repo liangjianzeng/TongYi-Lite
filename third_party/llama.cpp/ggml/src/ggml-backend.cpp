@@ -466,7 +466,7 @@ void ggml_backend_tensor_set_async(ggml_backend_t backend, struct ggml_tensor * 
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor write out of bounds");
 
     if (backend->iface.set_tensor_async == NULL) {
-        ggml_backend_synchronize(backend);
+        GGML_SYNC_CENSUS_WRAP(GGML_SC_SET_ASYNC_FB, ggml_backend_synchronize(backend));
         ggml_backend_tensor_set(tensor, data, offset, size);
     } else {
         backend->iface.set_tensor_async(backend, tensor, data, offset, size);
@@ -480,7 +480,7 @@ void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_ten
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
 
     if (backend->iface.get_tensor_async == NULL) {
-        ggml_backend_synchronize(backend);
+        GGML_SYNC_CENSUS_WRAP(GGML_SC_GET_ASYNC_FB, ggml_backend_synchronize(backend));
         ggml_backend_tensor_get(tensor, data, offset, size);
     } else {
         backend->iface.get_tensor_async(backend, tensor, data, offset, size);
@@ -795,6 +795,111 @@ static void ggml_l0_dtor() {
     for (auto & s : ggml_l0_sites) fprintf(stderr, "[L0B] site=%s n=%lu\n", s.site, s.n);
 }
 
+// [dspark 2026-12-23 leg-2 census] per-caller sync census (GGML_SYNC_CENSUS=1).
+// Contract in ggml-backend.h tail: 17 mutually non-nesting sites on the decode
+// path; each times only its own ggml_backend_synchronize call. Per-step delta
+// dump is driven by llama_context (ggml_sync_census_step_dump). Default off =
+// zero perturbation (one cached-getenv branch per wrapped call).
+static const char * ggml_sync_census_names[GGML_SYNC_CENSUS_MAX] = {
+    "S01_set_async_fb",    "S02_get_async_fb",   "S03_graph_compute",  "S04_copy_src",
+    "S05_copy_dst",        "S06_realloc",        "S07_input_imm",      "S08_input_pre",
+    "S09_sync_copy_src",   "S10_sync_copy_dst",  "S11_split_boundary", "S12_host_read_pend",
+    "S13_force_split_sync","S14_callback_eval",  "S15_sched_sync",     "S16_split_moe_ids",
+    "S17_moe_cache_sel",
+};
+int       ggml_sync_census_cnt[GGML_SYNC_CENSUS_MAX] = {0};
+long long ggml_sync_census_us[GGML_SYNC_CENSUS_MAX]  = {0};
+static int       ggml_sync_census_prev_cnt[GGML_SYNC_CENSUS_MAX] = {0};
+static long long ggml_sync_census_prev_us[GGML_SYNC_CENSUS_MAX]  = {0};
+
+bool ggml_sync_census_on() {
+    static int v = -1;
+    if (v < 0) { const char * e = getenv("GGML_SYNC_CENSUS"); v = (e && e[0] == '1') ? 1 : 0; }
+    return v == 1;
+}
+
+void ggml_sync_census_note(int site, long long us) {
+    if (site < 0 || site >= GGML_SYNC_CENSUS_MAX) return;
+    __atomic_add_fetch(&ggml_sync_census_cnt[site], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ggml_sync_census_us[site],  us,  __ATOMIC_RELAXED);
+}
+
+void ggml_sync_census_step_dump(void) {
+    if (!ggml_sync_census_on()) return;
+    char buf[1024];
+    int  off = 0;
+    long long tot_n = 0, tot_us = 0;
+    for (int i = 0; i < GGML_SYNC_CENSUS_MAX; i++) {
+        int       c  = __atomic_load_n(&ggml_sync_census_cnt[i], __ATOMIC_RELAXED);
+        long long u  = __atomic_load_n(&ggml_sync_census_us[i],  __ATOMIC_RELAXED);
+        int       dc = c - ggml_sync_census_prev_cnt[i];
+        long long du = u - ggml_sync_census_prev_us[i];
+        ggml_sync_census_prev_cnt[i] = c;
+        ggml_sync_census_prev_us[i]  = u;
+        tot_n += dc;
+        tot_us += du;
+        if (dc != 0) {
+            off += snprintf(buf + off, sizeof(buf) - (size_t) off, " %s n=%d us=%lld",
+                            ggml_sync_census_names[i], dc, du);
+        }
+    }
+    if (tot_n != 0) {
+        GGML_LOG_ERROR("[census]%s TOTAL n=%lld us=%lld\n", buf, tot_n, tot_us);
+    }
+}
+
+// [dspark 2026-12-24 方向4 P1] per-token host-phase wall timer (GGML_HOSTPHASE=1).
+// Contract in ggml-backend.h tail: BUILD/PREP/SCHED_*/COPY/SUBMIT/SPLIT_SYNC phases +
+// REUSE/REBUILD count-only sites. Default off = zero perturbation (one cached-getenv
+// branch per wrapped call). Per-step delta dump driven by llama_context
+// (ggml_hostphase_step_dump), 1:1 with graph_compute steps like the census dump.
+static const char * ggml_hostphase_names[GGML_HOSTPHASE_MAX] = {
+    "BUILD", "PREP", "SCHED_RESET", "SCHED_ALLOC", "SCHED_SPLITS", "COPY", "SUBMIT",
+    "SPLIT_SYNC", "REUSE", "REBUILD", "BUILD_RSV",
+};
+int       ggml_hostphase_cnt[GGML_HOSTPHASE_MAX] = {0};
+long long ggml_hostphase_us[GGML_HOSTPHASE_MAX]  = {0};
+static int       ggml_hostphase_prev_cnt[GGML_HOSTPHASE_MAX] = {0};
+static long long ggml_hostphase_prev_us[GGML_HOSTPHASE_MAX]  = {0};
+
+bool ggml_hostphase_on() {
+    static int v = -1;
+    if (v < 0) { const char * e = getenv("GGML_HOSTPHASE"); v = (e && e[0] == '1') ? 1 : 0; }
+    return v == 1;
+}
+
+void ggml_hostphase_note(int site, long long us) {
+    // 门内检查：允许调用方无条件调用计数位（REUSE/REBUILD），关时扰动 = 一次分支。
+    if (!ggml_hostphase_on()) return;
+    if (site < 0 || site >= GGML_HOSTPHASE_MAX) return;
+    __atomic_add_fetch(&ggml_hostphase_cnt[site], 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&ggml_hostphase_us[site],  us,  __ATOMIC_RELAXED);
+}
+
+void ggml_hostphase_step_dump(void) {
+    if (!ggml_hostphase_on()) return;
+    char buf[1024];
+    int  off = 0;
+    long long tot_n = 0, tot_us = 0;
+    for (int i = 0; i < GGML_HOSTPHASE_MAX; i++) {
+        int       c  = __atomic_load_n(&ggml_hostphase_cnt[i], __ATOMIC_RELAXED);
+        long long u  = __atomic_load_n(&ggml_hostphase_us[i],  __ATOMIC_RELAXED);
+        int       dc = c - ggml_hostphase_prev_cnt[i];
+        long long du = u - ggml_hostphase_prev_us[i];
+        ggml_hostphase_prev_cnt[i] = c;
+        ggml_hostphase_prev_us[i]  = u;
+        tot_n += dc;
+        tot_us += du;
+        if (dc != 0) {
+            off += snprintf(buf + off, sizeof(buf) - (size_t) off, " %s n=%d us=%lld",
+                            ggml_hostphase_names[i], dc, du);
+        }
+    }
+    if (tot_n != 0) {
+        GGML_LOG_ERROR("[hostphase]%s TOTAL n=%lld us=%lld\n", buf, tot_n, tot_us);
+    }
+}
+
 void ggml_backend_synchronize(ggml_backend_t backend) {
     GGML_ASSERT(backend);
     if (backend->iface.synchronize == NULL) {
@@ -827,7 +932,7 @@ enum ggml_status ggml_backend_graph_plan_compute(ggml_backend_t backend, ggml_ba
 
 enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     enum ggml_status err = ggml_backend_graph_compute_async(backend, cgraph);
-    ggml_backend_synchronize(backend);
+    GGML_SYNC_CENSUS_WRAP(GGML_SC_GRAPH_COMPUTE, ggml_backend_synchronize(backend));
     return err;
 }
 
@@ -950,8 +1055,8 @@ void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t b
 
     // an async copy would normally happen after all the queued operations on both backends are completed
     // to simulate the same behavior, we need to synchronize both backends first, and do a blocking copy
-    ggml_backend_synchronize(backend_src);
-    ggml_backend_synchronize(backend_dst);
+    GGML_SYNC_CENSUS_WRAP(GGML_SC_COPY_SRC, ggml_backend_synchronize(backend_src));
+    GGML_SYNC_CENSUS_WRAP(GGML_SC_COPY_DST, ggml_backend_synchronize(backend_dst));
     ggml_backend_tensor_copy(src, dst);
 }
 
@@ -2227,7 +2332,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
         for (int i = 0; i < sched->n_backends; i++) {
             ggml_l0_note(0);
-            ggml_backend_synchronize(sched->backends[i]);
+            GGML_SYNC_CENSUS_WRAP(GGML_SC_REALLOC, ggml_backend_synchronize(sched->backends[i]));
         }
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
@@ -2291,7 +2396,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
             ggml_l0_note(1);
-            ggml_backend_synchronize(split_backend);
+            GGML_SYNC_CENSUS_WRAP(GGML_SC_INPUT_IMM, ggml_backend_synchronize(split_backend));
         }
         ggml_backend_tensor_copy(input, input_cpy);
         return false;
@@ -2302,7 +2407,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
         ggml_l0_note(2);
-        ggml_backend_synchronize(split_backend);
+        GGML_SYNC_CENSUS_WRAP(GGML_SC_INPUT_PRE, ggml_backend_synchronize(split_backend));
     }
 
     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
@@ -2315,12 +2420,12 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
         ggml_l0_note(3);
         ggml_l0_note(3);
-        ggml_backend_synchronize(input_backend);
+        GGML_SYNC_CENSUS_WRAP(GGML_SC_SYNC_COPY_SRC, ggml_backend_synchronize(input_backend));
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
             ggml_l0_note(4);
-            ggml_backend_synchronize(split_backend);
+            GGML_SYNC_CENSUS_WRAP(GGML_SC_SYNC_COPY_DST, ggml_backend_synchronize(split_backend));
         }
         ggml_backend_tensor_copy(input, input_cpy);
 
@@ -2423,38 +2528,65 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+            // [dspark 2026-12-24 方向4 P1] SPLIT_SYNC：跨 split 边界等前一 split 的 GPU 工作
+            // （判卷归 GPU 等待侧，非可收编）。
+            const bool hp_on_b    = ggml_hostphase_on();
+            const int64_t hp_t0_b = hp_on_b ? ggml_time_us() : 0;
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
                 ggml_l0_note(5);
-                ggml_backend_synchronize(sched->backends[prev_backend_id]);
+                GGML_SYNC_CENSUS_WRAP(GGML_SC_SPLIT_BOUNDARY, ggml_backend_synchronize(sched->backends[prev_backend_id]));
             }
+            if (hp_on_b) ggml_hostphase_note(GGML_HP_SPLIT_SYNC, ggml_time_us() - hp_t0_b);
         }
 
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id];
-            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+        {
+            // [dspark 2026-12-24 方向4 P1] COPY 第一段：非 host-weight 输入拷贝派发
+            const bool hp_on_c1    = ggml_hostphase_on();
+            const int64_t hp_t0_c1 = hp_on_c1 ? ggml_time_us() : 0;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
+                }
             }
+            if (hp_on_c1) ggml_hostphase_note(GGML_HP_COPY, ggml_time_us() - hp_t0_c1);
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
-            ggml_backend_synchronize(split_backend);
+            // [dspark 2026-12-24 方向4 P1] SPLIT_SYNC：host_read_pending 排空（GPU 等待侧）
+            const bool hp_on_h    = ggml_hostphase_on();
+            const int64_t hp_t0_h = hp_on_h ? ggml_time_us() : 0;
+            GGML_SYNC_CENSUS_WRAP(GGML_SC_HOST_READ_PEND, ggml_backend_synchronize(split_backend));
+            if (hp_on_h) ggml_hostphase_note(GGML_HP_SPLIT_SYNC, ggml_time_us() - hp_t0_h);
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
-        for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-            struct ggml_tensor * input = split->inputs[input_id];
-            if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                ggml_backend_sched_copy_input(sched, split, input);
+        {
+            // [dspark 2026-12-24 方向4 P1] COPY 第二段：host-weight 输入拷贝派发
+            const bool hp_on_c2    = ggml_hostphase_on();
+            const int64_t hp_t0_c2 = hp_on_c2 ? ggml_time_us() : 0;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    ggml_backend_sched_copy_input(sched, split, input);
+                }
             }
+            if (hp_on_c2) ggml_hostphase_note(GGML_HP_COPY, ggml_time_us() - hp_t0_c2);
         }
 
         if (!sched->callback_eval) {
+            // [dspark 2026-12-24 方向4 P1] SUBMIT：CPU 侧命令构建 + 队列提交
+            // （GPU 真算异步进行，墙时不在本段；判卷归不可收编）。
+            // callback_eval 比较路径（:2545 族）不插桩——生产路径只走这里。
+            const bool hp_on_s    = ggml_hostphase_on();
+            const int64_t hp_t0_s = hp_on_s ? ggml_time_us() : 0;
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (hp_on_s) ggml_hostphase_note(GGML_HP_SUBMIT, ggml_time_us() - hp_t0_s);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2469,7 +2601,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 return e && e[0] == '1';
             }();
             if (sched_force_sync) {
-                ggml_backend_synchronize(split_backend);
+                GGML_SYNC_CENSUS_WRAP(GGML_SC_FORCE_SPLIT_SYNC, ggml_backend_synchronize(split_backend));
             }
         } else {
             // similar to ggml_backend_compare_graph_backend
@@ -2495,7 +2627,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
-                ggml_backend_synchronize(split_backend);
+                GGML_SYNC_CENSUS_WRAP(GGML_SC_CALLBACK_EVAL, ggml_backend_synchronize(split_backend));
 
                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
                     break;
@@ -2763,17 +2895,24 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     GGML_ASSERT((int)sched->hash_set.size >= graph->n_nodes + graph->n_leafs);
     GGML_ASSERT(!sched->is_alloc);
 
+    // [dspark 2026-12-24 方向4 P1] SCHED_ALLOC = split 规划 + 分配计划全程
+    // （覆盖 process_ubatch 重建分支与 sched_graph_compute_async 两个调用点）。
+    const bool hp_on    = ggml_hostphase_on();
+    const int64_t hp_t0 = hp_on ? ggml_time_us() : 0;
+
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
     ggml_backend_sched_split_graph(sched, graph);
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
+        if (hp_on) ggml_hostphase_note(GGML_HP_SCHED_ALLOC, ggml_time_us() - hp_t0);
         return false;
     }
 
     sched->is_alloc = true;
 
+    if (hp_on) ggml_hostphase_note(GGML_HP_SCHED_ALLOC, ggml_time_us() - hp_t0);
     return true;
 }
 
@@ -2786,7 +2925,9 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     if (!sched->is_reset && !sched->is_alloc) {
-        ggml_backend_sched_reset(sched);
+        // [dspark 2026-12-24 方向4 P1] SCHED_RESET（decode 路径通常不触发：
+        // graph_reserve/重建分支已先 reset；触发即异常状态，计数说话）。
+        GGML_HOSTPHASE_WRAP(GGML_HP_SCHED_RESET, ggml_backend_sched_reset(sched));
     }
 
     if (!sched->is_alloc) {
@@ -2795,13 +2936,21 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
         }
     }
 
-    return ggml_backend_sched_compute_splits(sched);
+    // [dspark 2026-12-24 方向4 P1] SCHED_SPLITS 父相位（判卷防双计：
+    // SCHED_SPLITS ≈ COPY + SUBMIT + SPLIT_SYNC，解析脚本按名分类）。
+    const bool hp_on    = ggml_hostphase_on();
+    const int64_t hp_t0 = hp_on ? ggml_time_us() : 0;
+
+    enum ggml_status ec = ggml_backend_sched_compute_splits(sched);
+
+    if (hp_on) ggml_hostphase_note(GGML_HP_SCHED_SPLITS, ggml_time_us() - hp_t0);
+    return ec;
 }
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     for (int i = 0; i < sched->n_backends; i++) {
-        ggml_backend_synchronize(sched->backends[i]);
+        GGML_SYNC_CENSUS_WRAP(GGML_SC_SCHED_SYNCHRONIZE, ggml_backend_synchronize(sched->backends[i]));
     }
     if (!sched->is_alloc) {
         // if the graph is not already allocated, always use copy 0 after a synchronization

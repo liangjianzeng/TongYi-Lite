@@ -259,6 +259,30 @@ llama_context::llama_context(
             // used to read the target's layer input device buffer
             cparams.ctx_other = params.ctx_other;
         }
+    } else if (params.ctx_other != nullptr) {
+        // [seat-KV-share v3 2026-12-24] generic ctx_other forwarding — the
+        // "TODO: more generic" above, now realized. Upstream only copied
+        // params.ctx_other for GEMMA4_ASSISTANT/EAGLE3/DFLASH; every other
+        // arch silently dropped it here. That dropped the MiniCPM5-MoE verify
+        // seat (tongyilite_jni.cpp sets vctx_params.ctx_other = context):
+        // cparams.ctx_other stayed nullptr -> mem_other == nullptr in
+        // llama_model::create_memory -> share_kv never fired and the seat
+        // allocated its OWN KV cache (run3 logcat 22:16:24.090: seat 56 MiB
+        // self-alloc, zero "sharing with layer" warnings), so seat-side
+        // verify read zero-filled KV and never saw the product prefill.
+        // Fixes v1/v2 in llama-model.cpp could only ever reach the draft ctx.
+        // Consumer audit for newly-forwarded archs (all clear):
+        //   - FA-follow block below is GEMMA4-only;
+        //   - backend/device enumeration below is designed shared-KV behavior
+        //     and the DFLASH draft ctx already exercises it;
+        //   - supports_embd_row()/layer_inp_src paths are DFLASH-gated;
+        //   - speculative.cpp is_mem_shared is draft-only;
+        //   - MTP ctx is filter-excluded from share_kv when n_layer_nextn>0
+        //     and is same-model (device-list sharing no-op); this model has
+        //     n_layer_nextn == 0.
+        // GEMMA4 re-sets the same value here (no-op); archs whose caller
+        // leaves ctx_other null keep the upstream nullptr behavior.
+        cparams.ctx_other = params.ctx_other;
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
@@ -1890,6 +1914,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 (int) ubatch.n_tokens, (int) ubatch.n_seq_tokens, rs_pu_cnt);
         ++rs_pu_cnt;
     }
+    // [dspark 2026-12-24 方向4 P1] hostphase：本步 PREP 计时复位（防跨步残留；
+    // 必须在 mctx->apply() 之前——apply 内部可能走 kv-cache 的 graph_compute）。
+    hp_prep_t0 = -1;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1907,6 +1934,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
+        ggml_hostphase_note(GGML_HP_REUSE, 0);
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
@@ -1916,7 +1944,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
+        // [dspark 2026-12-24 方向4 P1] BUILD = decode 重建分支的建图墙时。
+        // （graph_reserve :3160 的建图另计 BUILD_RSV；本计数回答「每 tok 是否真重建」。）
+        ggml_hostphase_note(GGML_HP_REBUILD, 0);
+        const bool hp_on_b    = ggml_hostphase_on();
+        const int64_t hp_t0_b = hp_on_b ? ggml_time_us() : 0;
+
         gf = model.build_graph(gparams);
+
+        if (hp_on_b) ggml_hostphase_note(GGML_HP_BUILD, ggml_time_us() - hp_t0_b);
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1926,6 +1962,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        // alloc 计时在 ggml_backend_sched_alloc_graph 函数体内（SCHED_ALLOC，
+        // 同时覆盖 sched_graph_compute_async 的调用点）。
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -1934,6 +1972,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         gf_res_prev_active = res;
     }
+
+    // [dspark 2026-12-24 方向4 P1] PREP 起点：图分支结束 → graph_compute t_dd0
+    // 消耗（含 set_inputs + graph_compute 前段：线程池/后端线程数/expert 复位）。
+    if (ggml_hostphase_on()) hp_prep_t0 = ggml_time_us();
 
     // set the input data for the input tensors
     {
@@ -3157,7 +3199,14 @@ ggml_cgraph * llama_context::graph_reserve(
 
     res->reset();
 
+    // [dspark 2026-12-24 方向4 P1] BUILD_RSV：graph_reserve 路径建图
+    // （prefill/encode/memory-update，每窗少量次；与 decode BUILD 分位防混）。
+    const bool hp_on_r    = ggml_hostphase_on();
+    const int64_t hp_t0_r = hp_on_r ? ggml_time_us() : 0;
+
     auto * gf = model.build_graph(gparams);
+
+    if (hp_on_r) ggml_hostphase_note(GGML_HP_BUILD_RSV, ggml_time_us() - hp_t0_r);
 
     // verify transform coverage on the pristine graph: after scheduling,
     // cross-backend copies break the producer chain the check follows
@@ -3286,6 +3335,14 @@ ggml_status llama_context::graph_compute(
     static const bool ddt = [] { const char * e = getenv("TONGYILITE_DECODE_DEBUG"); return e && e[0] == '1'; }();
     const int64_t t_dd0 = ddt ? ggml_time_us() : 0;
 
+    // [dspark 2026-12-24 方向4 P1] PREP 消耗：process_ubatch 置位 → 此处（t_dd0 前）。
+    // ddbg 关时 t_dd0=0，用现时刻（PREP 终点只差一次 ggml_time_us 调用，可忽略）。
+    if (ggml_hostphase_on() && hp_prep_t0 >= 0) {
+        const int64_t hp_t_now = ddt ? t_dd0 : ggml_time_us();
+        ggml_hostphase_note(GGML_HP_PREP, hp_t_now - hp_prep_t0);
+        hp_prep_t0 = -1;
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -3305,6 +3362,15 @@ ggml_status llama_context::graph_compute(
                         (int) ggml_backend_sched_get_n_splits(sched.get()), (int) batched,
                         (long) (t_dd1 - t_dd0), (long) (t_dd2 - t_dd1), (long) (t_dd2 - t_dd0));
     }
+
+    // [dspark 2026-12-23 leg-2 census] per-step sync-delta dump (ERROR level,
+    // internal GGML_SYNC_CENSUS gate; zero perturbation when off).
+    ggml_sync_census_step_dump();
+
+    // [dspark 2026-12-24 方向4 P1] per-step host-phase delta dump (ERROR level,
+    // internal GGML_HOSTPHASE gate; zero perturbation when off). 与 [ddbg]/[census]
+    // 同址 1:1 配对；REUSE/REBUILD 为纯计数位（us=0）。
+    ggml_hostphase_step_dump();
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
@@ -3347,7 +3413,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
-        ggml_backend_synchronize(backend);
+        GGML_SYNC_CENSUS_WRAP(GGML_SC_SPLIT_MOE_IDS, ggml_backend_synchronize(backend));
 
         st.used.assign(n_expert, false);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
