@@ -323,6 +323,22 @@
 
 ---
 
+## [0.4.1] — 2026-12-13（versionCode 38）
+
+### Changed
+
+- **Strata 第二引擎 OpenCL 移植入主干**：third_party/strata 引擎拷贝入库＋opencl-stub
+  补 clGetContextInfo（android 交叉编 undefined symbol）；GDN 缓冲注册批 RUN H 生效
+  （state miss 全灭、gdn_step 66 核上腿）＋o.pos clreg＋SIGSEGV 三修归零＋F1 写同步
+  （Adreno 拷贝语义）。口径：任务范围 82 sites 46.3%／运行时加权 55.9%（1160/2074）；
+  交付 54%；三闸待（RUN I 新面／id=0+G6／首读归因）；APK 在制。
+- **版本号三处同步 0.4.0+37 → 0.4.1+38**：pubspec 单一真源（发版时已落）＋ About 页
+  `_appVersion` ＋插件宿主 `kPluginHostAppVersion`——发版时漏掉的两处此处补上
+  （version_consistency 钉住，漏同步=红）；JNI 横幅 `BUILD 20261209 V0.4.0` →
+  `BUILD 20261213 V0.4.1`（同为陈旧串，纯日志，0.4.0 批同判例）。
+
+---
+
 ## [0.4.0] — 2026-12-09（versionCode 37）
 
 ### Changed
