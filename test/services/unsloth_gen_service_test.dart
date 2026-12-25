@@ -582,7 +582,7 @@ void main() {
       expect(r.size, '1024x1024');
       expect(r.model, 'qwen-image-2.1-turbo-Q5_K_M');
       expect(r.ms, greaterThanOrEqualTo(0));
-      expect(RegExp(r'/img-\d+-7_1\.png$').hasMatch(r.paths.single), isTrue,
+      expect(RegExp(r'[/\\]img-\d+-7_1\.png$').hasMatch(r.paths.single), isTrue,
           reason: '命名口径 img-<ts>-<seed>_<i>.png，实际是 ${r.paths.single}');
       expect(File(r.paths.single).readAsBytesSync(), _pngBytes());
       expect(r.meta['endpoint'], '$_base/v1/images/generations');
@@ -871,8 +871,8 @@ void main() {
         onProgress: (v, max) => seen.add(v),
       );
       expect(r.kind, MediaKind.video);
-      expect(r.paths.single, contains('/video/'));
-      expect(RegExp(r'/vid-\d+-11\.mp4$').hasMatch(r.paths.single), isTrue,
+      expect(r.paths.single, contains('${Platform.pathSeparator}video${Platform.pathSeparator}'));
+      expect(RegExp(r'[/\\]vid-\d+-11\.mp4$').hasMatch(r.paths.single), isTrue,
           reason: '命名口径 vid-<ts>-<seed>.mp4，实际 ${r.paths.single}');
       expect(File(r.paths.single).readAsBytesSync(), _mp4Bytes());
       expect(r.fps, 24);
@@ -1037,7 +1037,7 @@ void main() {
           workflow: _workflow(MediaKind.video),
           prompt: 'x',
           seed: 5);
-      expect(RegExp(r'/vid-\d+-5\.mp4$').hasMatch(r.paths.single), isTrue);
+      expect(RegExp(r'[/\\]vid-\d+-5\.mp4$').hasMatch(r.paths.single), isTrue);
       expect(File(r.paths.single).readAsBytesSync(), _mp4Bytes());
       expect(r.meta['via'], contains('(下载)'));
       expect(ad.last('GET', '/files/v6.mp4').url, '$_base/files/v6.mp4',
@@ -1146,7 +1146,7 @@ void main() {
         seed: 21,
         durationSec: 30,
       );
-      expect(RegExp(r'/mus-\d+-21\.wav$').hasMatch(r.paths.single), isTrue,
+      expect(RegExp(r'[/\\]mus-\d+-21\.wav$').hasMatch(r.paths.single), isTrue,
           reason: '实际 ${r.paths.single}');
       expect(File(r.paths.single).readAsBytesSync(), _wavBytes());
       final body = ad.last('POST', '/v1/audio/run').body;
@@ -1424,10 +1424,14 @@ void main() {
           workflow: _workflow(MediaKind.video),
           prompt: 'x',
           seed: 1);
-      expect(img.paths.single, '${tmp.path}/image/$ymd/${img.paths.single.split('/').last}');
-      expect(mus.paths.single, startsWith('${tmp.path}/music/$ymd/mus-'));
-      expect(vid.paths.single, startsWith('${tmp.path}/video/$ymd/vid-'));
-      expect(Directory('${tmp.path}/image/$ymd').existsSync(), isTrue);
+      // 路径分隔符平台中立：Windows 落盘是反斜杠（服务侧 p.join 语义），
+      // 断言不得写死 POSIX 的 '/'（2026-12-25 质量门 5 红判例）。
+      final sep = Platform.pathSeparator;
+      String under(String kind) => '${tmp.path}$sep$kind$sep$ymd';
+      expect(img.paths.single, '${under('image')}$sep${img.paths.single.split(sep).last}');
+      expect(mus.paths.single, startsWith('${under('music')}$sep' 'mus-'));
+      expect(vid.paths.single, startsWith('${under('video')}$sep' 'vid-'));
+      expect(Directory(under('image')).existsSync(), isTrue);
     });
   });
 
