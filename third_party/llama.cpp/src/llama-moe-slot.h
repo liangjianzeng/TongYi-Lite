@@ -1,10 +1,22 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"   // fix(review#3): ggml_backend_buffer_type_t for llama_moe_slot_bank_buft
 
 #include <memory>
 
 struct llama_model;
+
+// fix(review#3, 问题3): expert slot bank buft 统一入口。四个 MoE 模型
+// （minicpm5-moe/qwen35moe/lfm2moe/clover-moe）的 LLAMA_MOE_BANK_GPU=1 分支与 jni
+// 可见化日志共用同一实现，消灭旧代码「只试 ggml_backend_dev_by_type(GPU) 第一台设备」的
+// 坑 —— 多 GPU/混注册表机器上第一台 GPU 无 FGSVM 时曾误降 CPU bank。语义：
+//   ① "OpenCL" registry 首设备的 FGSVM svm buft 非空 → 返回它（*out_on_gpu=true）；
+//   ② 否则遍历**全部** GPU 型设备逐个试 svm buft（修复点：不止第一台）；
+//   ③ 全部失败 → CPU buft（*out_on_gpu=false）+ LLAMA_LOG_WARN 明示降级，不静默。
+// 仅在连 CPU 设备都没有的病态注册表下返回 null —— 调用方既有「CPU 兜底 + GGML_ASSERT」
+// 语义保持不变（env 名与语义不变）。
+GGML_API ggml_backend_buffer_type_t llama_moe_slot_bank_buft(bool * out_on_gpu);
 
 class llama_moe_slot_runtime {
 public:

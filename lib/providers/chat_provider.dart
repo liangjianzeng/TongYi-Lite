@@ -565,9 +565,20 @@ class ChatNotifier extends StateNotifier<bool> {
     final manager = _ref.read(modelManagerProvider.notifier);
 
     if (manager.state.isLoaded && manager.currentModelId == modelId) {
-      debugPrint(
-          '[ChatNotifier] Model $modelId already loaded, skipping reload');
-      return true;
+      // [M1-FIX 2026-12-25 问题1] "已加载"不再等价于"形态正确"：改过后端/
+      // 层数/上下文/智能MoE 等重载项后，这条短路会把新配置无声吞掉。必须
+      // **签名相等**才跳过；漂移时照常走 loadModel（其内部会先卸载再按新
+      // 形态完整加载）。热项（enableThinking 等）不在签名里，不受影响。
+      final expected =
+          await manager.expectedSignatureForCurrentSettings(modelId);
+      if (expected == manager.state.loadSignature) {
+        debugPrint(
+            '[ChatNotifier] Model $modelId already loaded (形态签名一致), skipping reload');
+        return true;
+      }
+      debugPrint('[ChatNotifier] Model $modelId loaded but 加载形态漂移 '
+          '(在机=${manager.state.loadSignature} 期望=$expected)，'
+          '走 loadModel 重载');
     }
 
     debugPrint(

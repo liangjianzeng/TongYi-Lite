@@ -121,6 +121,12 @@ class InferenceEngine(private val context: Context) {
     private external fun nativeGetLastStats(): String
     private external fun nativeGetLastLoadingMessage(): String
 
+    // fix(review#5, 问题5): 结构化加载失败码（照 nativeGetLastLoadingMessage 声明模式）。
+    private external fun nativeGetLastLoadInfo(): String
+
+    // fix(review#6a, 问题6a): NPU 能力探测 —— ggml 注册表里是否存在 HTP/Hexagon 设备。
+    private external fun nativeHasHtpDevice(): Boolean
+
     /** Push OOM-guard settings from the UI (设置→推理引擎→内存守卫) into native env. */
     private external fun nativeSetOomGuardParams(enabled: Boolean, preHeadroomMb: Int, postHeadroomMb: Int)
     private external fun nativeSetKvCacheType(type: String)
@@ -390,6 +396,21 @@ class InferenceEngine(private val context: Context) {
 
     /** Returns JSON {n_gen, t_gen_ms, t_prompt_ms} for the last completed generation. */
     fun getLastStats(): String = nativeGetLastStats()
+
+    /**
+     * fix(review#5, 问题5): 最近一次 loadModel 的结构化结果 JSON ——
+     * `{"backend":"<effective 后端名>","gpuLayers":<int>,"reason":"<OK|UNKNOWN|HTP_UNAVAILABLE|OOM_PRE|OOM_POST|LOAD_FAIL|FASTRPC_WALL|WARMUP_FAIL>"}`。
+     * 在 loadModel 返回（尤其 false）之后读。native 未就绪时兜底 UNKNOWN，不外抛。
+     */
+    fun getLastLoadInfo(): String =
+        try { nativeGetLastLoadInfo() } catch (_: Throwable) { "{\"reason\":\"UNKNOWN\"}" }
+
+    /**
+     * fix(review#6a, 问题6a): ggml 后端注册表里是否有 HTP（Hexagon NPU）设备。
+     * 需在 [init] 之后调用才有真值；UnsatisfiedLinkError 等异常按「本机无 NPU」回 false。
+     */
+    fun hasHtpDevice(): Boolean =
+        try { nativeHasHtpDevice() } catch (_: Throwable) { false }
 
     /** Model weights size in bytes (0 if no model loaded). Useful for UI memory display. */
     fun getModelSizeBytes(): Long = nativeGetModelSizeBytes()

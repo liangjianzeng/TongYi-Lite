@@ -235,11 +235,13 @@ class _ModelManagementBodyState extends ConsumerState<ModelManagementBody> {
 
   /// NPU 管理徽标（M1-MOE-002）：图标 + tooltip 显示实测/推估工作点。
   /// 实测 = tertiary 色，推估 = outline 灰。无 npu 配置 = 不显示。
+  /// [M1-FIX 2026-12-25 问题4] 推估徽标必须自带"勿引 t/s"警示——推估点是
+  /// 按体积推算未实测的坐标，抄它的 t/s 进汇报等于引用不存在的实测数。
   Widget _npuBadge(ModelConfig model) {
     final npu = model.npu!;
     final scheme = Theme.of(context).colorScheme;
     return Tooltip(
-      message: npu.summary,
+      message: npu.verified ? npu.summary : '${npu.summary}（未实测，勿引 t/s）',
       child: Icon(Icons.memory_outlined,
           size: 14,
           color: npu.verified ? scheme.tertiary : scheme.outline),

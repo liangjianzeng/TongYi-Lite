@@ -3653,3 +3653,49 @@ void llama_moe_slot_runtime::process_deferred(int layer) {
     }
     list.clear();
 }
+
+// fix(review#3, 问题3): expert slot bank buft 统一入口 —— 语义与调用面见 llama-moe-slot.h 注释块。
+// ① 的「OpenCL registry 首设备」姿势照抄本文件 :3073-3075（wire_buf svm 取用，已证正确姿势）；
+// ② 的「遍历全部 GPU 型设备」即本修复点 —— 旧模型文件代码用 ggml_backend_dev_by_type(GPU)
+//   只拿第一台 GPU，第一台无 FGSVM（混注册表/多 GPU，如 HTP 与 Adreno 同报 GPU 型）时误降。
+// GGML_USE_OPENCL 未定义时 ggml_backend_opencl_svm_buft 走本文件头部 extern "C" 空桩
+// （恒 nullptr）→ 自然落到 ③ CPU 支，链接无 OpenCL/hexagon 依赖。
+GGML_API ggml_backend_buffer_type_t llama_moe_slot_bank_buft(bool * out_on_gpu) {
+    if (out_on_gpu) {
+        *out_on_gpu = false;
+    }
+
+    // ① "OpenCL" registry 首设备的 FGSVM svm buft。
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("OpenCL");
+    if (reg != nullptr) {
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
+        ggml_backend_buffer_type_t buft = dev ? ggml_backend_opencl_svm_buft(dev) : nullptr;
+        if (buft != nullptr) {
+            if (out_on_gpu) {
+                *out_on_gpu = true;
+            }
+            return buft;
+        }
+    }
+
+    // ② 退路：遍历全部 GPU 型设备逐个试 svm buft —— 不止第一台（fix(review#3) 修复点）。
+    const size_t n_dev = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_dev; i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_opencl_svm_buft(dev);
+        if (buft != nullptr) {
+            if (out_on_gpu) {
+                *out_on_gpu = true;
+            }
+            return buft;
+        }
+    }
+
+    // ③ 全失败 → CPU buft，响亮声明降级（不静默）。
+    LLAMA_LOG_WARN("%s: expert slot bank = CPU (no FGSVM OpenCL device)\n", __func__);
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    return cpu_dev ? ggml_backend_dev_buffer_type(cpu_dev) : nullptr;
+}

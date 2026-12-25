@@ -4,6 +4,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-opencl.h"   // ggml_backend_opencl_svm_buft (GPU slot bank)
+#include "llama-moe-slot.h"   // fix(review#3): llama_moe_slot_bank_buft 统一入口
 #include "llama-moe-experts.h"
 
 void llama_model_lfm2moe::load_arch_hparams(llama_model_loader & ml) {
@@ -41,14 +42,14 @@ void llama_model_lfm2moe::load_arch_tensors(llama_model_loader & ml) {
             return e && e[0] == '1';
         }();
         if (bank_gpu) {
-            ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
-            if (gpu_dev) {
-                moe_slot_buft = ggml_backend_opencl_svm_buft(gpu_dev);
-            }
-            if (moe_slot_buft) {
+            // fix(review#3, 问题3): 改调统一入口 llama_moe_slot_bank_buft —— 旧代码
+            // ggml_backend_dev_by_type(GPU) 只试第一台 GPU，多 GPU/混注册表机器上第一台无
+            // FGSVM 时误降 CPU bank；helper 还会遍历其余全部 GPU 型设备，CPU 兜底时自带
+            // LLAMA_LOG_WARN（见 llama-moe-slot.cpp）。env 名与「CPU 兜底」语义不变。
+            bool bank_on_gpu = false;
+            moe_slot_buft = llama_moe_slot_bank_buft(&bank_on_gpu);
+            if (bank_on_gpu) {
                 LLAMA_LOG_INFO("%s: split-moe slot bank on GPU FGSVM (LLAMA_MOE_BANK_GPU=1)\n", __func__);
-            } else {
-                LLAMA_LOG_WARN("%s: LLAMA_MOE_BANK_GPU=1 but no FGSVM-capable OpenCL device - falling back to CPU bank\n", __func__);
             }
         }
         if (!moe_slot_buft) {

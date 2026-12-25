@@ -9,6 +9,7 @@ import '../models/model_catalog.dart';
 import '../services/inference_service.dart';
 import '../services/measure_cmd.dart' show measureContextSizeOverride, measureGpuLayersOverride;
 import '../services/model_storage_service.dart';
+import '../services/settings_service.dart' show InferenceSettings;
 import 'settings_provider.dart';
 import 'shared_providers.dart' show inferenceServiceProvider;
 
@@ -27,13 +28,45 @@ class ModelState {
   /// Each entry is a human-readable log line describing the current step.
   final List<String> loadingLogs;
 
+  /// 加载形态签名（[M1-FIX 2026-12-25 问题1]）：本次加载**实际生效**的
+  /// 后端/卸载层数/上下文/智能MoE/MTP/dspark/KV 等"重载才生效"项的指纹
+  /// （见 [_expectedLoadSignature]）。同模型二次 loadModel / chat 短路只在
+  /// 期望签名与之相等时才早退——否则这些项的修改会被"already loaded"
+  /// 无声吞掉（静态审查问题1）。加载失败/卸载时复位 null。
+  final String? loadSignature;
+
   const ModelState({
     this.phase = ModelLifecyclePhase.idle,
     this.modelId,
     this.modelName,
     this.errorMessage,
     this.loadingLogs = const [],
+    this.loadSignature,
   });
+
+  /// 复制当前状态并覆盖指定字段（log 追加 / _isBusy 重建等路径统一走这里，
+  /// 避免新增字段时漏拷——loadSignature 就曾差点被 finally 重建抹掉）。
+  ModelState copyWith({
+    ModelLifecyclePhase? phase,
+    String? modelId,
+    String? modelName,
+    String? errorMessage,
+    List<String>? loadingLogs,
+    String? loadSignature,
+    bool clearSignature = false,
+    bool clearErrorMessage = false,
+  }) {
+    return ModelState(
+      phase: phase ?? this.phase,
+      modelId: modelId ?? this.modelId,
+      modelName: modelName ?? this.modelName,
+      errorMessage:
+          clearErrorMessage ? null : (errorMessage ?? this.errorMessage),
+      loadingLogs: loadingLogs ?? this.loadingLogs,
+      loadSignature:
+          clearSignature ? null : (loadSignature ?? this.loadSignature),
+    );
+  }
 
   // ---- convenience factories ----
   static const idle = ModelState(phase: ModelLifecyclePhase.idle);
@@ -109,7 +142,7 @@ class ModelState {
 
   @override
   String toString() =>
-      'ModelState(phase: $phase, modelId: $modelId, modelName: $modelName, logs: ${loadingLogs.length})';
+      'ModelState(phase: $phase, modelId: $modelId, modelName: $modelName, logs: ${loadingLogs.length}, sig: $loadSignature)';
 }
 
 class ModelManagerNotifier extends StateNotifier<ModelState> {
@@ -123,13 +156,7 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       if (state.isLoading && message != null) {
         final currentLogs = List<String>.from(state.loadingLogs);
         currentLogs.add(message);
-        state = ModelState(
-          phase: state.phase,
-          modelId: state.modelId,
-          modelName: state.modelName,
-          errorMessage: state.errorMessage,
-          loadingLogs: currentLogs,
-        );
+        state = state.copyWith(loadingLogs: currentLogs);
       }
     };
   }
@@ -156,26 +183,14 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
   void appendInferenceLog(String message) {
     final currentLogs = List<String>.from(state.loadingLogs);
     currentLogs.add(message);
-    state = ModelState(
-      phase: state.phase,
-      modelId: state.modelId,
-      modelName: state.modelName,
-      errorMessage: state.errorMessage,
-      loadingLogs: currentLogs,
-    );
+    state = state.copyWith(loadingLogs: currentLogs);
   }
 
   /// 清空推理日志列表（仅清展示层；原生后续日志仍会继续追加）。
   /// 注意：不要用 ref.invalidate(modelManagerProvider) 来"刷新"——那会重建
   /// notifier 并把状态复位为 idle，让已加载模型在 UI 上显示成"未加载"。
   void clearLogs() {
-    state = ModelState(
-      phase: state.phase,
-      modelId: state.modelId,
-      modelName: state.modelName,
-      errorMessage: state.errorMessage,
-      loadingLogs: const [],
-    );
+    state = state.copyWith(loadingLogs: const []);
   }
 
   /// ID of the currently loaded model, or null if idle/error. (alias for convenience)
@@ -213,6 +228,64 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
 
   static List<ModelConfig> loadModelCatalogSync() => _syncCache ?? [];
 
+  // ------------------------------------------------------------------
+  // 加载形态签名（[M1-FIX 2026-12-25 问题1]）
+  // ------------------------------------------------------------------
+
+  /// 「按当前设置应当以什么形态加载」的签名——loadModel 的早退判定与
+  /// chat_provider 的 `already loaded, skipping reload` 短路共用这一个事实源。
+  /// 每次现读设置文件（与 loadModel 内部同一读法），保证 UI 改完设置后
+  /// 期望值立刻反映新配置。
+  Future<String> expectedSignatureForCurrentSettings(
+    String modelId, {
+    String? gpuBackendOverride,
+  }) async {
+    final settings = await _ref.read(settingsServiceProvider).load();
+    await ModelManagerNotifier.ensureSyncCache();
+    return _expectedLoadSignature(
+      settings,
+      modelId,
+      _lookupModelConfig(modelId),
+      gpuBackendOverride: gpuBackendOverride,
+    );
+  }
+
+  /// 加载形态签名：只含**重载才生效**的项——后端 / GPU 开关 / 卸载层数 /
+  /// 上下文 / 智能 MoE / MTP / dspark / KV 精度 / flash-attn。
+  /// 必须取 **override 之后的生效值**：测量口的 gpuBackendOverride 与
+  /// measureGpuLayersOverride / measureContextSizeOverride 一并参与，否则
+  /// 测量口单发加载会被常规路径误判成漂移而反复重载（反之亦然）。
+  /// 热项（如 enableThinking，inference_engine 标"无需重载"的项）**永不**
+  /// 入签名——被拉进需重载集合 = 每次发消息都白白烧一发完整加载。
+  static String _expectedLoadSignature(
+    InferenceSettings s,
+    String modelId,
+    ModelConfig? config, {
+    String? gpuBackendOverride,
+  }) {
+    final effBackend = gpuBackendOverride ?? s.gpuBackend;
+    final glUsed = measureGpuLayersOverride ?? s.gpuLayers;
+    final ctxUsed = measureContextSizeOverride ?? s.contextSize;
+    // 智能 MoE 生效值：与 loadModel 的 [M1-MOE-002] hexagon 单次强制开启
+    // 同口径（仅 splitMoe 声明的模型会被强制），保证签名==实际下发形态。
+    var smartMoeOn = s.smartMoeEnabled;
+    if (config?.splitMoe != null &&
+        effBackend == 'hexagon' &&
+        config?.npu?.requiresSmartMoe == true) {
+      smartMoeOn = true;
+    }
+    final mtpOn = s.enableMtpFeature && s.mtpEnabled(modelId);
+    // dspark 生效值按目录声明 + 两级开关（文件完整性检查留在加载路径，
+    // 不入签名——文件被清理属于资源缺失，不是"设置改了"）。
+    final dspOn = !mtpOn &&
+        config?.dspark != null &&
+        s.enableDsparkFeature &&
+        s.dsparkEnabled(modelId);
+    return 'be=$effBackend|gpu=${s.enableGpu}|gl=$glUsed|ctx=$ctxUsed'
+        '|moe=$smartMoeOn|mtp=$mtpOn|dsp=$dspOn|kv=${s.kvCacheType}'
+        '|fa=${s.flashAttn}';
+  }
+
   /// Load a model into memory. If another model is currently loaded it will
   /// be unloaded first automatically (single-model constraint).
   /// [gpuBackendOverride] 非空时本次加载用它替代设置里的 gpuBackend
@@ -225,9 +298,31 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       return false;
     }
 
-    // Check if the same model is already loaded → no-op success.
+    // Check if the same model is already loaded → no-op success **only when
+    // the load-form signature matches**（[M1-FIX 2026-12-25 问题1]）.
+    // 此前 `cur==modelId && isLoaded` 无条件短路，把一切"重载才生效"项的
+    // 修改（后端/gl/ctx/智能MoE/KV/FA…）无声吞掉——用户改完设置再点加载，
+    // 跑的还是旧形态。签名漂移 → 先真卸载（复用 unloadModel 既有路径），
+    // 再走下方完整加载。热项（enableThinking 等"无需重载"项）不在签名内，
+    // 不会因此触发重载。
     final cur = state.modelId;
-    if (cur == modelId && state.isLoaded) return true;
+    if (cur == modelId && state.isLoaded) {
+      final expected = await expectedSignatureForCurrentSettings(
+        modelId,
+        gpuBackendOverride: gpuBackendOverride,
+      );
+      if (expected == state.loadSignature) {
+        debugPrint('[ModelManager] loadModel($modelId) 早退：'
+            '加载形态签名一致（$expected）');
+        return true;
+      }
+      debugPrint('[ModelManager] loadModel($modelId) 加载形态漂移：'
+          '在机=$state.loadSignature 期望=$expected → 先卸载再重载');
+      // 必须在 _isBusy 置位**之前**卸载：unloadModel 入口对 _isBusy 拒入
+      // （放在 try 内那处同模型卸载实际是 no-op），「重载」要的是原生侧
+      // 真正清一次实例。
+      await unloadModel();
+    }
 
     _isBusy = true;
     try {
@@ -567,14 +662,31 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       // 撞墙回退表。见模型管理页 NPU 徽标。
       final effBackendPre = gpuBackendOverride ?? gpu.gpuBackend;
       if (effBackendPre == 'hexagon' && config != null && config.npu != null) {
-        final cl = _clampToNpuFrontier(config.npu!, glUsed, ctxUsed);
+        final npuCfg = config.npu!;
+        final cl = _clampToNpuFrontier(npuCfg, glUsed, ctxUsed);
         if (cl != null) {
           glUsed = cl[0];
           ctxUsed = cl[1];
-          state.loadingLogs.add('NPU 管理：预钳制到实测工作点 '
-              'gl=$glUsed ctx=$ctxUsed ${config.npu!.summary}');
+          // 组合是否逐对命中 catalog points（前沿钳出来的对天然实测；保留
+          // 逐对核对是防 catalog 手改漂移——预钳日志必须说真话）。
+          final pairInCatalog =
+              npuCfg.points.any((pt) => pt[0] == glUsed && pt[1] == ctxUsed);
+          state.loadingLogs.add('NPU 管理：预钳制到${npuCfg.verified ? '实测' : '推估'}工作点 '
+              'gl=$glUsed ctx=$ctxUsed（组合本身${pairInCatalog ? '已实测' : '未实测'}）'
+              ' ${npuCfg.summary}');
+        } else if (!npuCfg.verified && npuCfg.points.isNotEmpty) {
+          // [M1-FIX 2026-12-25 问题4] 推估点（未实测）不再参与预钳——预钳是
+          // "白烧一发红 load"的那条调用路径，未验证的前沿不配上机。原样下发
+          // 并留痕，让「推理日志」页能看出这次没钳、为什么没钳。
+          state.loadingLogs.add('NPU 管理：catalog 仅有推估工作点（未实测），'
+              '本次不预钳制，按设置原样加载 gl=$glUsed ctx=$ctxUsed '
+              '${npuCfg.summary}');
         }
       }
+      // 结构化失败码（native getLastLoadInfo，契约固定）：驱动墙回退决策与
+      // 报错归类。null = 旧 native 无此通道 → 全程回退既有关键字启发，行为
+      // 不劣化（[M1-FIX 2026-12-25 问题5 Dart 侧消费]）。
+      String? loadReason;
       bool ok = false;
       for (int attempt = 0; attempt < 2; attempt++) {
         ok = await _inference.loadModel(
@@ -595,10 +707,27 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
           moeResidentBytes: moeResidentBytes,
         );
         if (ok) break;
+        if (attempt > 0) break;
         final effBackend = gpuBackendOverride ?? gpu.gpuBackend;
-        final fb = (attempt == 0 && effBackend == 'hexagon')
-            ? _npuWallFallback(modelId, glUsed, ctxUsed, config?.npu)
-            : null;
+        if (effBackend != 'hexagon') break;
+        // ---- 墙回退先问结构化原因，不再"hexagon 首败一律降档" ----
+        final loadInfo = await _inference.getLastLoadInfo();
+        loadReason = loadInfo?['reason']?.toString();
+        if (loadReason == 'HTP_UNAVAILABLE') {
+          // HTP 缺席时 native 已自行回落 CPU：这不是墙，降档重试毫无意义。
+          state.loadingLogs.add('Hexagon 不可用，已回落 CPU；本次按 CPU 形态加载'
+              '（NPU 预钳不适用）');
+          break;
+        }
+        final structured = loadReason == 'FASTRPC_WALL' ||
+            loadReason == 'OOM_PRE' ||
+            loadReason == 'OOM_POST';
+        // 有结构化信息时**只有** FASTRPC_WALL 才允许墙回退：OOM 拒载不降级
+        // 重试——那是内存守卫在救整机，绕开它重试等于拆安全带；LOAD_FAIL /
+        // WARMUP_FAIL / UNKNOWN / null（旧 native）维持旧行为：hexagon 首败
+        // 即尝试降档 + 关键字启发文案，兼容性不劣化。
+        if (structured && loadReason != 'FASTRPC_WALL') break;
+        final fb = _npuWallFallback(modelId, glUsed, ctxUsed, config?.npu);
         if (fb == null) break;
         glUsed = fb[0];
         ctxUsed = fb[1];
@@ -607,11 +736,19 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
 
       if (ok) {
         // Preserve loading logs so the log screen can still show them after load completes.
+        // 记录**本次实际生效**的加载形态签名（override 后口径，见
+        // _expectedLoadSignature）：同模型二次加载 / chat 短路据此判早退或漂移。
         state = ModelState(
           phase: ModelLifecyclePhase.loaded,
           modelId: modelId,
           modelName: displayName,
           loadingLogs: List<String>.from(state.loadingLogs),
+          loadSignature: _expectedLoadSignature(
+            gpu,
+            modelId,
+            config,
+            gpuBackendOverride: gpuBackendOverride,
+          ),
         );
         // 把思考模式开关同步到原生层（原生侧引擎重启后会复位为默认 false）。
         await _inference.setEnableThinking(gpu.enableThinking);
@@ -625,13 +762,31 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         return true;
       } else {
         String errorMsg = '模型加载失败（原生层返回 false）';
-        // Provide a more helpful error for common failure modes.
-        if (state.latestLog != null && state.latestLog!.contains('内存')) {
+        // [M1-FIX 2026-12-25 问题5] 归类**先吃结构化失败码**（getLastLoadInfo），
+        // OOM 文案与 fastrpc 文案彻底分开——旧实现按 `latestLog.contains('内存')`
+        // 一刀切，OOM 拒载会被误标成"fastrpc 墙"（两者处方完全不同：一个是
+        // 关应用/换小模型，一个是降卸载层数）。通道不可用（null）或码为
+        // LOAD_FAIL/WARMUP_FAIL/UNKNOWN 时**原样回退关键字启发**，兼容旧 native。
+        final fastrpcText =
+            'NPU 静态映射区不足（fastrpc 墙 ≈2.4GiB）：该模型权重超出墙高，需部分卸载才能驻留 NPU。'
+            '已自动降为 gl=$glUsed/ctx=$ctxUsed 重试仍未装入——请继续下调卸载层数或上下文长度，或改用 CPU/GPU 后端。';
+        const oomText =
+            '内存不足，已拒绝加载以防整机死机（OOM 内存守卫拒载，非 NPU 墙）。'
+            '请关闭其他应用后重试，或选择更小的模型（如 Qwen3-0.6B）。';
+        if (loadReason == 'FASTRPC_WALL') {
+          errorMsg = fastrpcText;
+        } else if (loadReason == 'OOM_PRE' || loadReason == 'OOM_POST') {
+          errorMsg = oomText;
+        } else if (loadReason == 'HTP_UNAVAILABLE') {
+          errorMsg = 'Hexagon（NPU）后端在本机不可用，已回落 CPU；本次按 CPU 形态'
+              '加载（NPU 预钳不适用）。若仍失败，请检查模型文件完整性，或下调'
+              '卸载层数/上下文长度，也可改用 OpenCL/Vulkan 后端。';
+        } else if (state.latestLog != null && state.latestLog!.contains('内存')) {
+          // 旧 native 兼容路径：关键字启发**原样保留、位置不变**（回归保护，
+          // 排在 vision 之前与修复前一致），OOM 与墙仅靠后端区分——这正是
+          // 结构化码要消灭的模糊，但没码时不劣化。
           final effBackend = gpuBackendOverride ?? gpu.gpuBackend;
-          errorMsg = effBackend == 'hexagon'
-              ? 'NPU 静态映射区不足（fastrpc 墙 ≈2.4GiB）：该模型权重超出墙高，需部分卸载才能驻留 NPU。'
-                  '已自动降为 gl=$glUsed/ctx=$ctxUsed 重试仍未装入——请继续下调卸载层数或上下文长度，或改用 CPU/GPU 后端。'
-              : '内存不足，无法加载此模型。请关闭其他应用后重试，或选择更小的模型（如 Qwen3-0.6B）。';
+          errorMsg = effBackend == 'hexagon' ? fastrpcText : oomText;
         } else if (config != null && config.type == ModelType.vision) {
           // 只有加载日志真的提到 mmproj 才归因投影器，否则别误导排查方向。
           final lastLog = state.latestLog ?? '';
@@ -644,6 +799,13 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
           modelId: modelId,
           modelName: displayName,
         );
+        // ModelState.error 不继承加载期日志（既有语义），回落说明必须经
+        // appendInferenceLog 在 error 相补回，否则「推理日志」页永远看不到
+        // 这句（成功路径不走到这里，循环里那条留在 loaded 日志里，不重复）。
+        if (loadReason == 'HTP_UNAVAILABLE') {
+          appendInferenceLog('Hexagon 不可用，已回落 CPU；本次按 CPU 形态加载'
+              '（NPU 预钳不适用）');
+        }
         debugPrint('[ModelManager] Load returned false for $modelId');
         return false;
       }
@@ -662,19 +824,19 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       // _isBusy 不在 ModelState 里：复位为 false 不会自动通知 UI 重建，
       // 导致「卸载 / 加载到内存」等按钮停留在禁用态（模型加载完成后
       // 按钮"显示但不可点击"）。复制当前状态触发一次重建，恢复可用。
-      state = ModelState(
-        phase: state.phase,
-        modelId: state.modelId,
-        modelName: state.modelName,
-        errorMessage: state.errorMessage,
-        loadingLogs: List<String>.from(state.loadingLogs),
-      );
+      // 必须走 copyWith：整表重建曾把成功路径刚写入的 loadSignature 抹掉
+      // （签名丢失 = 下次同模型加载永不早退，白烧一发完整加载）。
+      state = state.copyWith(loadingLogs: List<String>.from(state.loadingLogs));
     }
   }
 
   /// [M1-MOE-002] NPU 实测工作点前沿预钳制：取覆盖请求 ctx 的点中 gl 最小者，
   /// gl 钳到它；无点覆盖 ctx 时取 ctx 最大点、ctx 钳到它。已在前沿内返回 null。
   static List<int>? _clampToNpuFrontier(NpuConfig npu, int gl, int ctx) {
+    // [M1-FIX 2026-12-25 问题4] 推估点（verified=false，按体积推算未实测）
+    // 不再参与预钳：预钳会把"没验证过的 gl/ctx"直接下发原生，等于替用户
+    // 白烧一发红 load。调用点须按 verified 走日志（实测/推估分开）。
+    if (!npu.verified) return null;
     if (npu.points.isEmpty) return null;
     final covering =
         npu.points.where((p) => p[1] >= ctx).toList()
@@ -696,6 +858,10 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
   static List<int>? _npuWallFallback(
       String modelId, int gl, int ctx, NpuConfig? npu) {
     if (npu != null && npu.points.isNotEmpty) {
+      // [M1-FIX 2026-12-25 问题4] 同样只信实测前沿：推估点构成的"回退档"
+      // 与预钳同样不可信，直接返回 null（不拿未实测坐标做二次下发）。
+      // 硬编码账本表（下方）是账本实测绿色配置，与 catalog 推估无关，保留。
+      if (!npu.verified) return null;
       final lower = npu.points
           .where((p) => p[0] < gl || p[1] < ctx)
           .toList()
@@ -753,13 +919,7 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       _isBusy = false;
       // 同 loadModel：_isBusy 复位不在 ModelState 里，复制当前状态触发
       // 重建，让「加载到内存」等按钮从禁用态恢复。
-      state = ModelState(
-        phase: state.phase,
-        modelId: state.modelId,
-        modelName: state.modelName,
-        errorMessage: state.errorMessage,
-        loadingLogs: List<String>.from(state.loadingLogs),
-      );
+      state = state.copyWith(loadingLogs: List<String>.from(state.loadingLogs));
     }
   }
 

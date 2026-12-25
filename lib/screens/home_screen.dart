@@ -1991,6 +1991,22 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             await notifier.loadModel(id);
           }
         },
+        onReload: () async {
+          final id = ms.modelId;
+          if (id != null) {
+            Navigator.pop(ctx);
+            // 同「重试加载」姿势：先停全部回合生成再动引擎（:1983-1992 判例），
+            // 然后**真卸载 + 完整重载**——语义就是「按当前设置重新来一遍」。
+            if (ref.read(runningTurnsProvider).isNotEmpty) {
+              try {
+                await ref.read(chatNotifierProvider.notifier).stopGeneration();
+              } catch (_) {}
+              await Future.delayed(const Duration(milliseconds: 300));
+            }
+            await notifier.unloadModel();
+            await notifier.loadModel(id);
+          }
+        },
         onGoToSettings: () {
           Navigator.pop(ctx);
           Navigator.push(context,
@@ -3930,6 +3946,9 @@ class _ModelStatusSheet extends StatelessWidget {
   final bool isGenerating;
   final VoidCallback onUnload;
   final VoidCallback onLoad;
+  /// 「重新加载」：卸载后按**当前设置**完整重载（[M1-FIX 2026-12-25 问题1]）。
+  /// 给"改了后端/层数/上下文后发现没生效"一条明路，不依赖签名比对。
+  final VoidCallback? onReload;
   final VoidCallback onGoToSettings;
   final WidgetRef ref;
 
@@ -3941,6 +3960,7 @@ class _ModelStatusSheet extends StatelessWidget {
     required this.isGenerating,
     required this.onUnload,
     required this.onLoad,
+    this.onReload,
     required this.onGoToSettings,
     required this.ref,
   });
@@ -4047,6 +4067,16 @@ class _ModelStatusSheet extends StatelessWidget {
                     color: Colors.red,
                     onTap: onUnload),
                 const SizedBox(height: 8),
+                // 「重新加载」＝ 卸载 + 按当前设置完整重载（问题1 的 UI 出口：
+                // 改了"重载才生效"的设置后，这里是最直白的生效方式）。
+                if (onReload != null) ...[
+                  _sheetButton(context,
+                      label: '重新加载',
+                      icon: Icons.refresh,
+                      color: Colors.blue,
+                      onTap: onReload!),
+                  const SizedBox(height: 8),
+                ],
               ],
               if (phase == ModelLifecyclePhase.error) ...[
                 _sheetButton(context,

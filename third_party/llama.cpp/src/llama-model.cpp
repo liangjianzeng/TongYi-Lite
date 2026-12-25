@@ -3814,6 +3814,13 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_NEMOTRON_H_MOE;
 
                 if (llm_arch_is_recurrent(arch)) {
+                    // fix(review#6c, 问题6c): 响亮报错不崩 —— llama_memory_recurrent 不接 mem_other，
+                    // ctx_other 席的共享 KV 请求在此被忽略（本就如此，行为不变，只是不再静默）。
+                    // 产品侧对应闸：tongyilite_jni.cpp verify-seat 架构闸（fix(review#6b)）。
+                    if (params.mem_other != nullptr) {
+                        LLAMA_LOG_ERROR("%s: mem_other requested but %s memory does not support KV sharing — seat/sharing silently disabled\n",
+                                        __func__, "recurrent");
+                    }
                     res = new llama_memory_recurrent(
                             *this,
                             params.no_alloc,
@@ -3883,6 +3890,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     }
 
                     if (hparams.swa_type != LLAMA_SWA_TYPE_NONE) {
+                        // fix(review#6c, 问题6c): 同 recurrent —— hybrid_iswa 不接 mem_other，响亮不崩、行为不变。
+                        if (params.mem_other != nullptr) {
+                            LLAMA_LOG_ERROR("%s: mem_other requested but %s memory does not support KV sharing — seat/sharing silently disabled\n",
+                                            __func__, "hybrid_iswa");
+                        }
                         // Use hybrid-iswa for hybrid models with SWA
                         res = new llama_memory_hybrid_iswa(
                             /* model             */ *this,
@@ -3903,6 +3915,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        // fix(review#6c, 问题6c): 同 recurrent —— hybrid_idx 不接 mem_other，响亮不崩、行为不变。
+                        if (params.mem_other != nullptr) {
+                            LLAMA_LOG_ERROR("%s: mem_other requested but %s memory does not support KV sharing — seat/sharing silently disabled\n",
+                                            __func__, "hybrid_idx");
+                        }
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3925,6 +3942,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_recr       */ std::move(filter_recr),
                             /* filter_idx        */ std::move(filter_idx));
                     } else {
+                        // fix(review#6c, 问题6c): 同 recurrent —— hybrid 不接 mem_other，响亮不崩、行为不变。
+                        if (params.mem_other != nullptr) {
+                            LLAMA_LOG_ERROR("%s: mem_other requested but %s memory does not support KV sharing — seat/sharing silently disabled\n",
+                                            __func__, "hybrid");
+                        }
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
@@ -4003,6 +4025,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     reuse,
                                     share);
                         } else {
+                            // fix(review#6c, 问题6c): 普通 swa 路硬编码 nullptr 丢弃 mem_other（GEMMA4_ASSISTANT
+                            // 支才转发）—— 席若落在此类模型上共享请求被静默忽略；现在响亮报错，
+                            // 行为不变。jni 侧 verify-seat 架构闸只拦 recurrent/hybrid（llama.h 无
+                            // swa_type 公开 getter），swa 面即靠本条兜底 —— 这是 jni 注释引用的一处。
+                            if (params.mem_other != nullptr) {
+                                LLAMA_LOG_ERROR("%s: mem_other requested but %s memory does not support KV sharing — seat/sharing silently disabled\n",
+                                                __func__, "swa (non-GEMMA4 llama_kv_cache_iswa)");
+                            }
                             res = new llama_kv_cache_iswa(
                                     *this,
                                     params.no_alloc,

@@ -6,6 +6,8 @@
 // 量化档位选择见 model_family.dart。
 // ============================================================
 
+import 'package:flutter/foundation.dart' show debugPrint;
+
 enum ModelType { text, vision }
 
 String modelTypeLabel(ModelType type) {
@@ -325,11 +327,21 @@ class NpuConfig {
   }
 
   factory NpuConfig.fromJson(Map<String, dynamic> json) {
+    final points = (json['points'] as List? ?? const [])
+        .map((e) => (e as List).map((v) => (v as num).toInt()).toList())
+        .toList();
+    final verified = json['verified'] as bool? ?? true;
+    // [M1-FIX 2026-12-25 问题4] 单一推估点是"体积推算出来的孤证"——最容易被
+    // 误抄成实测工作点/连 t/s 一起引走（真机判例：推估点进汇报）。字段语义
+    // 不改（不碰 catalog 数据），只在解析处对最容易出事的那种形态留痕提醒。
+    if (!verified && points.length == 1) {
+      debugPrint('[NpuConfig] ⚠️ 推估点（verified=false）且仅 1 个 '
+          'gl=${points[0].elementAt(0)}/ctx=${points[0].elementAt(1)}——'
+          '未实测，勿引 t/s（勿抄进汇报/对比表）');
+    }
     return NpuConfig(
-      points: (json['points'] as List? ?? const [])
-          .map((e) => (e as List).map((v) => (v as num).toInt()).toList())
-          .toList(),
-      verified: json['verified'] as bool? ?? true,
+      points: points,
+      verified: verified,
       ledger: json['ledger'] as String? ?? '',
       note: json['note'] as String? ?? '',
       requiresSmartMoe: json['requiresSmartMoe'] as bool? ?? false,

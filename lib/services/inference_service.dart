@@ -139,6 +139,53 @@ class InferenceService {
     await _channel.invokeMethod('unloadModel');
   }
 
+  /// 最近一次加载的结构化失败归因（[M1-FIX 2026-12-25 Dart 侧消费]）。
+  ///
+  /// native 契约（固定，另一侧实现在 JNI）：返回 JSON 字符串
+  /// `{"backend":"hexagon","gpuLayers":14,"reason":"OK|OOM_PRE|OOM_POST|
+  ///   HTP_UNAVAILABLE|LOAD_FAIL|WARMUP_FAIL|FASTRPC_WALL|UNKNOWN"}`。
+  /// 通道未实现（旧 native，MissingPluginException）/解析失败/非 Map → 返回
+  /// null，调用方必须按「无结构化信息」回退关键字启发，**不得**把 null 当
+  /// 成 OK（行为不劣化于修复前）。
+  Future<Map<String, dynamic>?> getLastLoadInfo() async {
+    try {
+      final r = await _channel.invokeMethod('getLastLoadInfo');
+      if (r is Map) return Map<String, dynamic>.from(r);
+      if (r is String && r.isNotEmpty) {
+        try {
+          final d = jsonDecode(r);
+          if (d is Map) return Map<String, dynamic>.from(d);
+        } catch (_) {}
+      }
+      return null;
+    } catch (e) {
+      debugPrint('[InferenceService] getLastLoadInfo failed: $e');
+      return null;
+    }
+  }
+
+  /// Hexagon/NPU 能力探测（[M1-FIX 2026-12-25 设置页联动]）。
+  ///
+  /// native 契约：`{"htpDeviceAvailable":bool,"bundledSkel":[String]}`。
+  /// 通道不可用（旧 native / 非 Android）→ null，调用方按保守兼容处理
+  /// （视为可用，不把 UI 锁死）。解析失败同样回 null，不 throw。
+  Future<Map<String, dynamic>?> getNpuCapabilities() async {
+    try {
+      final r = await _channel.invokeMethod('getNpuCapabilities');
+      if (r is Map) return Map<String, dynamic>.from(r);
+      if (r is String && r.isNotEmpty) {
+        try {
+          final d = jsonDecode(r);
+          if (d is Map) return Map<String, dynamic>.from(d);
+        } catch (_) {}
+      }
+      return null;
+    } catch (e) {
+      debugPrint('[InferenceService] getNpuCapabilities failed: $e');
+      return null;
+    }
+  }
+
   /// 推送 OOM 内存守卫设置到原生层（设置→推理引擎→内存守卫）。
   ///
   /// 必须在每次 loadModel 之前调用：原生侧在加载时读取这组值判定

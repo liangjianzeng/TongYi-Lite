@@ -34,6 +34,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.encryption.InvalidPasswordException
+import org.json.JSONArray
 import org.json.JSONObject
 
 
@@ -125,6 +126,9 @@ class MainActivity : FlutterActivity() {
                 "getMemoryInfo" -> handleGetMemoryInfo(result)
                 "getInferenceStats" -> handleGetInferenceStats(result)
                 "getDeviceInfo" -> handleGetDeviceInfo(result)
+                // fix(review#5, 问题5) / fix(review#6a, 问题6a): 结构化失败码 + NPU 能力探测。
+                "getLastLoadInfo"    -> handleGetLastLoadInfo(result)
+                "getNpuCapabilities" -> handleGetNpuCapabilities(result)
                 else            -> result.notImplemented()
             }
         }
@@ -1365,6 +1369,63 @@ class MainActivity : FlutterActivity() {
         mainHandler.post {
             replyGuard(result, "handleGetInferenceStats") {
                 result.success(engine.getLastStats())
+            }
+        }
+    }
+
+    /**
+     * fix(review#5, 问题5): 结构化加载失败码（问题5）—— Dart 在 loadModel 返回后读
+     * `{"backend":...,"gpuLayers":...,"reason":"OK|UNKNOWN|HTP_UNAVAILABLE|OOM_PRE|OOM_POST|LOAD_FAIL|FASTRPC_WALL|WARMUP_FAIL"}`。
+     * 引擎未初始化 / native 符号缺失时回 UNKNOWN，不抛错（保守展示，不阻塞 UI）。
+     */
+    private fun handleGetLastLoadInfo(result: MethodChannel.Result) {
+        mainHandler.post {
+            replyGuard(result, "handleGetLastLoadInfo") {
+                val json = try {
+                    engine.getLastLoadInfo()
+                } catch (e: Throwable) {
+                    logW("handleGetLastLoadInfo", "nativeGetLastLoadInfo unavailable", e)
+                    "{\"reason\":\"UNKNOWN\"}"
+                }
+                result.success(json)
+            }
+        }
+    }
+
+    /**
+     * fix(review#6a, 问题6a): NPU 能力探测（问题6a）——返回
+     * `{"htpDeviceAvailable":<bool>,"bundledSkel":["v73","v79",...]}`。
+     * htpDeviceAvailable 走 native ggml 注册表扫描（需 init 后才有真值，失败按 false）；
+     * bundledSkel 扫 nativeLibraryDir 里的 libggml-htp-v<NN>.so —— 目录列举比已知版本集
+     * （73/79）硬编码更稳，随包内实有 skel 报告。
+     */
+    private fun handleGetNpuCapabilities(result: MethodChannel.Result) {
+        mainHandler.post {
+            replyGuard(result, "handleGetNpuCapabilities") {
+                val htpAvailable = try {
+                    engine.hasHtpDevice()
+                } catch (e: Throwable) {
+                    logW("handleGetNpuCapabilities", "nativeHasHtpDevice unavailable", e)
+                    false
+                }
+                val skelVersions: List<String> = try {
+                    val dir = File(applicationInfo.nativeLibraryDir)
+                    dir.listFiles { f -> f.name.startsWith("libggml-htp-v") && f.name.endsWith(".so") }
+                        ?.mapNotNull { f ->
+                            Regex("^libggml-htp-v(\\d+)\\.so$").find(f.name)?.groupValues?.get(1)
+                        }
+                        ?.distinct()
+                        ?.sorted()
+                        ?: emptyList()
+                } catch (e: Throwable) {
+                    logW("handleGetNpuCapabilities", "scan bundled htp skel failed", e)
+                    emptyList()
+                }
+                val json = JSONObject()
+                    .put("htpDeviceAvailable", htpAvailable)
+                    .put("bundledSkel", JSONArray(skelVersions.map { "v$it" }))
+                    .toString()
+                result.success(json)
             }
         }
     }

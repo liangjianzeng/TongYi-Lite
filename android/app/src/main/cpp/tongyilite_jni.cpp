@@ -12,6 +12,7 @@
 #include <sys/system_properties.h>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>   // fix(review#6a): std::tolower for HTP device-name probe
 #include <string>
 #include <vector>
 #include <chrono>
@@ -46,6 +47,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-opencl.h"   // [moe-cap-gate 2026-12-07] ggml_backend_opencl_moe_supported
+#include "llama-moe-slot.h" // fix(review#3): llama_moe_slot_bank_buft —— bank 归属预判与模型加载同码（仅日志，不改控制流）
 // [M1 D2 2026-12-28] internal llama.cpp headers for the D2 accuracy-gate
 // instrumentation (nativeDumpKvCache / nativeTopKFromPrompt below):
 //   llama-kv-cache.h / -iswa.h  per-layer K/V storage accessors (spark2_5 is
@@ -73,6 +75,13 @@
 #define LOG_TAG "TongYiLite"
 static void reportLoadingLog(const char *message);
 static void reportSpecLog(const char *fmt, ...);
+// fix(review#5, 问题5): 结构化加载失败码 — 实现见 g_last_loading_msg 附近（同 reportLoadingLog 的前置声明模式）。
+// load() 各关键路径落值，Kotlin 经 nativeGetLastLoadInfo 读走 JSON。
+static void set_last_load_info(const std::string & backend, int gpu_layers, const char * reason);
+static std::string get_last_load_info();
+// fix(review#5): FASTRPC_WALL 判定的进程内唯一「加载日志」来源（ggmlLogToLogcat 尾档）。
+static void reset_ggml_log_tail();
+static bool ggml_log_tail_has_fastrpc_wall();
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
@@ -729,6 +738,11 @@ struct InferenceEngine {
         LOGI("Loading model from: %s", model_path);
         reportLoadingLog("正在加载 GGUF 模型文件...");
 
+        // fix(review#5, 问题5): 每次加载尝试重置结构化失败码，防止上一次尝试的旧值滞留。
+        set_last_load_info(gpu_backend ? gpu_backend : "auto", gpu_layers, "UNKNOWN");
+        // fix(review#5): 重置 FASTRPC_WALL 指纹判定用的 ggml 日志捕获窗口。
+        reset_ggml_log_tail();
+
         // Model params
         model_params = llama_model_default_params();
 
@@ -904,6 +918,9 @@ struct InferenceEngine {
                 } else {
                     LOGW("Hexagon backend requested but not available -> CPU");
                     reportLoadingLog("Hexagon NPU 不可用，回落 CPU");
+                    // fix(review#5, 问题5): HTP 请求但本机无设备 → HTP_UNAVAILABLE；
+                    // backend 记回落后的实际名（cpu），gpuLayers 记回落后值（此处仍为 0）。
+                    set_last_load_info("cpu", effective_gpu_layers, "HTP_UNAVAILABLE");
                 }
             } else { // auto: prefer OpenCL (well-optimized on Adreno; Vulkan equivalent)
                 if (opencl_ok) {
@@ -956,6 +973,15 @@ struct InferenceEngine {
             reportLoadingLog("CPU 推理：标准 MoE 图（专家 mmap 常驻 + CPU 内核）");
         } else if (split_moe) {
             reportLoadingLog("智能 MoE 加载: 开启 ✓（专家按需流式读入 + 解码预取，dense 常驻）");
+            // fix(review#3, 问题3): 用与模型加载路径同一个 helper 预判 slot bank 归属并可见化。
+            // 只加日志、不改控制流——真正决定 buft 的仍是模型 load_arch_tensors 里对同码 helper 的调用。
+            if (const char * e = getenv("LLAMA_MOE_BANK_GPU"); e && e[0] == '1') {
+                bool bank_on_gpu = false;
+                (void) llama_moe_slot_bank_buft(&bank_on_gpu);
+                reportLoadingLog(bank_on_gpu
+                    ? "专家槽 bank = GPU FGSVM"
+                    : "专家槽 bank = CPU：本机无可用 OpenCL，已降级（看 logcat [moe-slot]）");
+            }
         }
 
         // Pin the chosen device explicitly via model_params.devices.
@@ -989,6 +1015,16 @@ struct InferenceEngine {
         if (chosen_dev != nullptr) {
             LOGI("model_params.devices pinned to %s", ggml_backend_dev_name(chosen_dev));
         }
+
+        // fix(review#5, 问题5): 结构化失败码的「effective 后端名」——取实际钉住设备名
+        // （OpenCL0/Vulkan0/HTP0…），无钉住设备 = "cpu"。chosen_dev 此后不再变化，捕获安全。
+        auto effective_backend_name = [&]() -> std::string {
+            if (chosen_dev != nullptr) {
+                const char * n = ggml_backend_dev_name(chosen_dev);
+                return (n && n[0]) ? std::string(n) : backend;
+            }
+            return std::string("cpu");
+        };
 
         model_params.n_gpu_layers = effective_gpu_layers;
         LOGI("n_gpu_layers = %d", model_params.n_gpu_layers);
@@ -1088,6 +1124,8 @@ struct InferenceEngine {
                              avail_pre / (1024.0 * 1024.0 * 1024.0));
                     LOGE("[oom-guard] refuse PRE-load: avail=%lld weights_est=%lld",
                          (long long)avail_pre, (long long)weights_est);
+                    // fix(review#5, 问题5): 加载前 oom-guard 拒载 → OOM_PRE（判定逻辑一字未动，只落码）。
+                    set_last_load_info(effective_backend_name(), effective_gpu_layers, "OOM_PRE");
                     reportLoadingLog(pmsg);
                     return false;
                 }
@@ -1097,6 +1135,16 @@ struct InferenceEngine {
         model = llama_model_load_from_file(model_path, model_params);
         if (!model) {
             LOGE("Failed to load model from: %s", model_path);
+            // fix(review#5, 问题5): 权重加载失败 → LOAD_FAIL；hexagon 腿且本次加载的 ggml 日志尾档
+            // 含 fastrpc/mmap/共享内存映射类特征串 → FASTRPC_WALL。特征串已对照 fork 现网文案核实：
+            //   "fastrpc_mmap failed"（ggml/src/ggml-hexagon/ggml-hexagon.cpp:622 throw）、
+            //   "fastrpc wall hit"（:2311）、"fastrpc wall active"（:2927）、
+            //   "buffer too large to map"（:555，IOVA 耗尽侧证）。
+            // 保守面：仅 backend==hexagon 才认领墙；非 hexagon 一律 LOAD_FAIL——
+            // FASTRPC_WALL 判定特征待真机定罪（真机复验前不外溢到别的后端）。
+            const bool fastrpc_wall = (backend == "hexagon") && ggml_log_tail_has_fastrpc_wall();
+            set_last_load_info(effective_backend_name(), effective_gpu_layers,
+                               fastrpc_wall ? "FASTRPC_WALL" : "LOAD_FAIL");
             reportLoadingLog("模型文件加载失败，请检查文件是否完整");
             return false;
         }
@@ -1409,6 +1457,8 @@ struct InferenceEngine {
                     if (model) { llama_model_free(model); model = nullptr; }
                     vocab = nullptr;
                     model_file_size_bytes_ = 0;
+                    // fix(review#5, 问题5): 加载后 oom-guard 拒载 → OOM_POST（判定逻辑一字未动，只落码）。
+                    set_last_load_info(effective_backend_name(), effective_gpu_layers, "OOM_POST");
                     reportLoadingLog(gmsg);
                     return false;
                 }
@@ -1687,6 +1737,8 @@ struct InferenceEngine {
         auto wait_result = future_ctx.wait_for(std::chrono::seconds(60));
         if (wait_result == std::future_status::timeout) {
             LOGE("Context creation timed out after 60s — possible OOM or deadlock");
+            // fix(review#5, 问题5): 上下文创建超时按加载失败计（枚举未单列，保守归 LOAD_FAIL）。
+            set_last_load_info(effective_backend_name(), effective_gpu_layers, "LOAD_FAIL");
             reportLoadingLog("上下文初始化超时（内存不足或设备性能不够）");
             llama_model_free(model);
             model = nullptr;
@@ -1714,6 +1766,8 @@ struct InferenceEngine {
             future_ctx = spawn_ctx();
             if (future_ctx.wait_for(std::chrono::seconds(60)) == std::future_status::timeout) {
                 LOGE("Context retry creation timed out after 60s — possible OOM or deadlock");
+                // fix(review#5, 问题5): F16 重试建上下文超时同样按加载失败计（保守归 LOAD_FAIL）。
+                set_last_load_info(effective_backend_name(), effective_gpu_layers, "LOAD_FAIL");
                 reportLoadingLog("上下文初始化超时（内存不足或设备性能不够）");
                 llama_model_free(model);
                 model = nullptr;
@@ -1765,6 +1819,8 @@ struct InferenceEngine {
         }
         if (!context) {
             LOGE("Failed to create context (OOM?)");
+            // fix(review#5, 问题5): 上下文创建失败按加载失败计（枚举未单列，保守归 LOAD_FAIL）。
+            set_last_load_info(effective_backend_name(), effective_gpu_layers, "LOAD_FAIL");
             reportLoadingLog("创建推理上下文失败（内存不足? 请尝试更小的模型）");
             llama_model_free(model);
             model = nullptr;
@@ -1840,6 +1896,8 @@ struct InferenceEngine {
                              "请降低 GPU 层数或上下文长度后重试", wrc);
                     reportLoadingLog(wbuf);
                     LOGE("[TTFT] prefill-warmup rc=%d -> loadModel returns FALSE (was: false-green)", wrc);
+                    // fix(review#5, 问题5): 预热身 decode 失败 → WARMUP_FAIL（M1-FIX-004 的诚实返回路径补结构化码）。
+                    set_last_load_info(effective_backend_name(), effective_gpu_layers, "WARMUP_FAIL");
                     // 清理。墙毒化 context 上的 llama_free 会在 ~llama_context 里再抛
                     // （ggml-hex: fastrpc_mmap failed）——catch 住并置空指针，保持一致。
                     try { llama_free(context); } catch (const std::exception & e) {
@@ -1972,9 +2030,28 @@ struct InferenceEngine {
                 // MTP/dspark 均三元式），任一驱动点亮即有 verify 批量可改派。
                 // 15B n_nextn=0 无 MTP 头，走 dspark（目录为 minicpm5-15b 家族
                 // 声明了 dspark 草稿头）；两者皆无 = 纯 AR，无席可改派。
+                // fix(review#6b, 问题6b): 席架构闸 — recurrent/hybrid（Mamba/RWKV/GDN/LFM2 等）的
+                // memory 对象不吃 mem_other，共享 KV 席对它们本就被忽略（llama-model.cpp
+                // create_memory 侧已加同款响亮 LOG_ERROR 兜底，见 fix(review#6c)），故直接拦席、只加
+                // 拦截条件，env 门控本身不动。
+                // 依据：llama_model_is_recurrent/is_hybrid 本 fork 已导出（include/llama.h:705/708，
+                // llama-model.cpp:4624/4628 → llm_arch_is_recurrent/hybrid，src/llama-arch.cpp:1538/1552
+                // 白名单）。MiniCPM5（LLM_ARCH_MINICPM5_MOE）不在两名单内 → 双 false，普通
+                // transformer 路不误拦。swa 面：llama.h 无 swa_type 公开 getter（仅
+                // llama_model_n_swa 窗口大小，语义不对等），按任务书退保守路只拦 recurrent/hybrid，
+                // swa 依赖 llama-model.cpp :4005-4022（create_memory swa 支）的响亮报错兜底。
+                // model/context 此处必非空（上方失败均已 return），判空仅作防御。
+                const bool arch_unshareable =
+                    model != nullptr &&
+                    (llama_model_is_recurrent(model) || llama_model_is_hybrid(model));
                 if ((!mtp_enabled && !dspark_enabled) ||
-                    hexagon_dev == nullptr || model == nullptr || context == nullptr) {
+                    hexagon_dev == nullptr || model == nullptr || context == nullptr ||
+                    arch_unshareable) {
                     verify_npu_seat = false;
+                    if (arch_unshareable) {
+                        LOGW("verify-seat: arch not shareable (recurrent/hybrid/swa) -> seat OFF");
+                        reportLoadingLog("verify-seat: arch not shareable (recurrent/hybrid/swa) -> seat OFF");
+                    }
                     LOGW("verify-seat: requested but infeasible (mtp=%d dspark=%d hexagon=%p model=%p context=%p) -> seat OFF",
                          (int)mtp_enabled, (int)dspark_enabled, (void*)hexagon_dev, (void*)model, (void*)context);
                     // 注意：KV 载体钩子（llama-kv-cache.cpp）是 env 级的，可能已把产品 KV
@@ -2217,6 +2294,8 @@ struct InferenceEngine {
                  vision_loaded ? "，视觉已启用" : "",
                  audio_loaded ? "，语音已启用" : "");
         reportLoadingLog(buf3);
+        // fix(review#5, 问题5): 全部路径走通 → OK（backend/gpuLayers 记实际生效值）。
+        set_last_load_info(effective_backend_name(), effective_gpu_layers, "OK");
         return true;
     }
 
@@ -4165,12 +4244,44 @@ static void loadVkFlagsConf() {
     }
 }
 
+// fix(review#5, 问题5): 加载期 llama/ggml 日志尾档 —— FASTRPC_WALL 判定的进程内唯一
+// 「加载日志」来源（fork 的 fastrpc 诊断全走 GGML_LOG_ERROR/throw，本回调是唯一漏斗）。
+// 定长尾截（64 KiB 封顶，超限保尾 32 KiB），跨线程读写用私有 mutex，与加载锁 mtx 无交叉。
+static std::mutex g_ggml_log_tail_mtx;
+static std::string g_ggml_log_tail;
+
+static void reset_ggml_log_tail() {
+    std::lock_guard<std::mutex> lock(g_ggml_log_tail_mtx);
+    g_ggml_log_tail.clear();
+}
+
+static bool ggml_log_tail_has_fastrpc_wall() {
+    std::lock_guard<std::mutex> lock(g_ggml_log_tail_mtx);
+    // 特征串（fork 现网文案，2026-12-26 grep 核实于 ggml/src/ggml-hexagon/ggml-hexagon.cpp）：
+    //   "fastrpc_mmap failed"      :622（throw，被 llama 捕获后归 null）
+    //   "fastrpc wall hit"         :2311（GGML_LOG_ERROR）
+    //   "fastrpc wall active"      :2927（GGML_LOG_ERROR）
+    //   "buffer too large to map"  :555（IOVA 耗尽/映射拒绝侧证）
+    // 「待真机定罪」：特征取自源码文案，真机日志复验前不外溢到非 hexagon 后端（调用点已限）。
+    return g_ggml_log_tail.find("fastrpc") != std::string::npos
+        || g_ggml_log_tail.find("failed to map") != std::string::npos
+        || g_ggml_log_tail.find("too large to map") != std::string::npos;
+}
+
 // --- VULKAN_DEBUG: bridge llama/ggml logs to logcat ---
 // ggml's default log callback writes to stderr, which an Android app does not surface,
 // so every "ggml_vulkan: ..." error was invisible in logcat. Forward them.
 static void ggmlLogToLogcat(ggml_log_level level, const char * text, void * /*user_data*/) {
     if (text == nullptr) {
         return;
+    }
+    // fix(review#5, 问题5): 顺带留档给 FASTRPC_WALL 指纹（开销 = 一次 append + 尺寸检查，µs 级）。
+    {
+        std::lock_guard<std::mutex> lock(g_ggml_log_tail_mtx);
+        g_ggml_log_tail.append(text);
+        if (g_ggml_log_tail.size() > 65536) {
+            g_ggml_log_tail.erase(0, g_ggml_log_tail.size() - 32768);
+        }
     }
     int prio = ANDROID_LOG_INFO;
     switch (level) {
@@ -4261,6 +4372,27 @@ static jobject g_loading_callback_obj = nullptr;
 // the actual reason (e.g. the oom-guard refusal with numbers) was buried in
 // the log tab. Reset at the start of every load attempt.
 static char g_last_loading_msg[640] = {0};
+
+// fix(review#5, 问题5): 结构化加载失败码。字段固定：
+//   {"backend":"<effective 后端名>","gpuLayers":<int>,"reason":"<枚举>"}
+//   枚举 = OK / UNKNOWN / HTP_UNAVAILABLE / OOM_PRE / OOM_POST / LOAD_FAIL / FASTRPC_WALL / WARMUP_FAIL
+// 写侧全部在 load()（Kotlin 侧 nativeLoadModel 走 InferenceEngine 的单线程 executor，天然
+// 单加载线程）；读侧 nativeGetLastLoadInfo 可能来自 UI 线程 → mutex 保护，读窗纳秒级无争用。
+static std::mutex g_last_load_info_mtx;
+static std::string g_last_load_info_json = "{\"reason\":\"UNKNOWN\"}";
+
+static void set_last_load_info(const std::string & backend, int gpu_layers, const char * reason) {
+    char buf[160];
+    snprintf(buf, sizeof(buf), "{\"backend\":\"%s\",\"gpuLayers\":%d,\"reason\":\"%s\"}",
+             backend.c_str(), gpu_layers, reason);
+    std::lock_guard<std::mutex> lock(g_last_load_info_mtx);
+    g_last_load_info_json = buf;
+}
+
+static std::string get_last_load_info() {
+    std::lock_guard<std::mutex> lock(g_last_load_info_mtx);
+    return g_last_load_info_json;
+}
 
 // Inline helper — calls onLoadingLog() on the Kotlin callback if it is set.
 static void reportLoadingLog(const char *message) {
@@ -4387,10 +4519,17 @@ Java_com_dgxspark_tongyilite_InferenceEngine_nativeLoadModel(
     } catch (const std::exception & e) {
         LOGE("nativeLoadModel: load() THREW: %s -> reporting failure to UI", e.what());
         reportLoadingLog((std::string("加载异常：") + e.what()).c_str());
+        // fix(review#5, 问题5): 逃逸异常也计加载失败 —— fastrpc 墙会 throw 绕过 null 判
+        // （ggml-hexagon.cpp:622）。引擎内 effective 后端名已不可得，按 Kotlin 请求参数记。
+        set_last_load_info(gpu_backend, (int)j_gpu_layers,
+            (gpu_backend == "hexagon" && ggml_log_tail_has_fastrpc_wall()) ? "FASTRPC_WALL" : "LOAD_FAIL");
         ok = false;
     } catch (...) {
         LOGE("nativeLoadModel: load() threw unknown exception -> reporting failure to UI");
         reportLoadingLog("加载异常（未知类型）");
+        // fix(review#5, 问题5): 同上，未知异常保守归 LOAD_FAIL。
+        set_last_load_info(gpu_backend, (int)j_gpu_layers,
+            (gpu_backend == "hexagon" && ggml_log_tail_has_fastrpc_wall()) ? "FASTRPC_WALL" : "LOAD_FAIL");
         ok = false;
     }
 
@@ -4425,6 +4564,54 @@ Java_com_dgxspark_tongyilite_InferenceEngine_nativeGetLastLoadingMessage(
     JNIEnv *env, jobject
 ) {
     return env->NewStringUTF(g_last_loading_msg);
+}
+
+// fix(review#5, 问题5): 结构化加载失败码 —— Kotlin/Dart 在 nativeLoadModel 返回后读
+// JSON {backend,gpuLayers,reason}（枚举与落值点见 set_last_load_info 注释块）。
+JNIEXPORT jstring JNICALL
+Java_com_dgxspark_tongyilite_InferenceEngine_nativeGetLastLoadInfo(
+    JNIEnv *env, jobject
+) {
+    return env->NewStringUTF(get_last_load_info().c_str());
+}
+
+// fix(review#6a, 问题6a): NPU 能力探测 —— 扫 ggml 设备注册表找 HTP/Hexagon 设备。
+// 判据与 load() 内 hexagon_dev 扫描（:862-868 段）一致：dev 名含 "HTP"（原样大小写，避免
+// "http" 误命中）或含 "hexagon"（大小写不敏感）；另按任务要求加 reg 名含 "hexagon"（大小写
+// 不敏感）的兜底判据。仅用 ggml-backend 核心枚举 API（ggml_backend_dev_count/get/name、
+// ggml_backend_dev_backend_reg、ggml_backend_reg_name，均 ggml/include/ggml-backend.h 声明），
+// 不引用任何 ggml-hexagon 符号 —— GGML_HEXAGON=OFF 构建同样可编译链接，无该设备时恒 false。
+// 需在 nativeInit（llama_backend_init 注册后端）之后调用才有真值。
+JNIEXPORT jboolean JNICALL
+Java_com_dgxspark_tongyilite_InferenceEngine_nativeHasHtpDevice(
+    JNIEnv *, jobject
+) {
+    const size_t n_dev = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_dev; i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (dev == nullptr) continue;
+        const char * dn = ggml_backend_dev_name(dev);
+        const std::string raw = dn ? dn : "";
+        std::string lower = raw;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return (char) std::tolower(c); });
+        bool hit = raw.find("HTP") != std::string::npos ||
+                   lower.find("hexagon") != std::string::npos;
+        if (!hit) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            const char * rn = reg ? ggml_backend_reg_name(reg) : nullptr;
+            if (rn != nullptr) {
+                std::string rlower = rn;
+                std::transform(rlower.begin(), rlower.end(), rlower.begin(),
+                               [](unsigned char c) { return (char) std::tolower(c); });
+                hit = rlower.find("hexagon") != std::string::npos;
+            }
+        }
+        if (hit) {
+            return JNI_TRUE;
+        }
+    }
+    return JNI_FALSE;
 }
 
 // OOM guard settings from the in-app UI (设置→推理引擎→内存守卫, 2026-09-27).

@@ -1,10 +1,32 @@
 part of '../settings_screen.dart';
 
-class InferenceEngineSettingsBody extends ConsumerWidget {
+class InferenceEngineSettingsBody extends ConsumerStatefulWidget {
   const InferenceEngineSettingsBody();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<InferenceEngineSettingsBody> createState() =>
+      _InferenceEngineSettingsBodyState();
+}
+
+class _InferenceEngineSettingsBodyState
+    extends ConsumerState<InferenceEngineSettingsBody> {
+  /// [M1-FIX 2026-12-25 问题6] NPU 能力联动：native 未检出 HTP 设备（或本
+  /// 构建未含 Hexagon 后端）时置灰 NPU 分段钮并明示回落行为。探测失败
+  /// （旧 native / 非 Android，getNpuCapabilities 回 null）**保守视为可用**，
+  /// 不把 UI 锁死在"未检出"上。
+  bool _npuAvailable = true;
+
+  @override
+  void initState() {
+    super.initState();
+    ref.read(inferenceServiceProvider).getNpuCapabilities().then((caps) {
+      if (!mounted || caps == null) return;
+      setState(() => _npuAvailable = caps['htpDeviceAvailable'] != false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final modelState = ref.watch(modelManagerProvider);
     final gpuSettings = ref.watch(settingsProvider);
     final gpuNotifier = ref.read(settingsProvider.notifier);
@@ -57,10 +79,13 @@ class InferenceEngineSettingsBody extends ConsumerWidget {
                       ),
                       // [M1 R1 2026-12-23] Hexagon NPU 实验段：仅显式选择，
                       // auto 仍 OpenCL 优先；不可用时 JNI 回落 CPU 并明示。
+                      // [M1-FIX 2026-12-25 问题6] 再 && _npuAvailable：native
+                      // 探测未检出 HTP 设备时置灰（选中将回落 CPU 的选项不该
+                      // 长得像能选）。
                       ButtonSegment(
                         value: 'hexagon',
                         label: Text('NPU', style: TextStyle(fontSize: 12)),
-                        enabled: !isDimensity,
+                        enabled: !isDimensity && _npuAvailable,
                       ),
                     ],
                     selected: {gpuSettings.gpuBackend},
@@ -82,11 +107,15 @@ class InferenceEngineSettingsBody extends ConsumerWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    isDimensity
-                        ? '当前设备为天玑（MediaTek）芯片：不支持 OpenCL，GPU 加速请优先使用 Vulkan'
-                        : (gpuSettings.enableGpu
-                            ? _gpuBackendHint(gpuSettings.gpuBackend)
-                            : 'GPU 已关闭（纯 CPU）'),
+                    // [M1-FIX 2026-12-25 问题6] HTP 缺席优先说：这是当下最
+                    // 可执行的提示（选了也会回落 CPU，别再找别的锅）。
+                    !_npuAvailable
+                        ? '本机未检出 HTP 设备（或构建未含 Hexagon 后端），选中将回落 CPU'
+                        : isDimensity
+                            ? '当前设备为天玑（MediaTek）芯片：不支持 OpenCL，GPU 加速请优先使用 Vulkan'
+                            : (gpuSettings.enableGpu
+                                ? _gpuBackendHint(gpuSettings.gpuBackend)
+                                : 'GPU 已关闭（纯 CPU）'),
                     style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
                   ),
                   const SizedBox(height: 10),
@@ -775,17 +804,25 @@ class InferenceEngineSettingsBody extends ConsumerWidget {
   }
 
   String _gpuBackendHint(String backend) {
+    // 「修改后重新加载模型生效」照抄同页 :319（n_ubatch）/KV/FA 卡口径——
+    // 后端分段钮同样是重载才生效项，此前漏了这句，用户改完直接发消息以为
+    // 已生效（问题1 的同源文案缺口）。
     switch (backend) {
       case 'opencl':
-        return 'OpenCL：推荐后端';
+        return 'OpenCL：推荐后端，修改后重新加载模型生效';
       case 'vulkan':
-        return 'Vulkan';
+        return 'Vulkan，修改后重新加载模型生效';
       case 'hexagon':
-        return 'Hexagon NPU：实验后端（M1），不可用时回落 CPU';
+        // NPU 卡片事实文案（问题6）：两条容易踩坑的口径写死在产品里，
+        // 不再靠翻账本才知道。
+        return 'Hexagon NPU：实验后端（M1），不可用时回落 CPU，'
+            '修改后重新加载模型生效\n'
+            '专家槽 bank 恒为 CPU（GPU FGSVM 仅限调试 conf，产品不开放）\n'
+            '实测覆盖 HTP skel：v73/v79（其余架构未预置）';
       case 'cpu':
-        return 'CPU：纯 CPU 后端';
+        return 'CPU：纯 CPU 后端，修改后重新加载模型生效';
       default:
-        return '自动：优先 OpenCL，无 GPU 时回落 CPU';
+        return '自动：优先 OpenCL，无 GPU 时回落 CPU，修改后重新加载模型生效';
     }
   }
 
