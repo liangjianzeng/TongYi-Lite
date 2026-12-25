@@ -117,6 +117,9 @@ class MainActivity : FlutterActivity() {
                 "setKvCacheType"          -> handleSetKvCacheType(call, result)
                 "setFlashAttn"           -> handleSetFlashAttn(call, result)
                 "resetContext"            -> handleResetContext(result)
+                // [M1 D2 2026-12-28] D2 accuracy-gate instrumentation.
+                "dumpKvCache"             -> handleDumpKvCache(call, result)
+                "topKFromPrompt"          -> handleTopKFromPrompt(call, result)
                 "benchmark"     -> handleBenchmark(call, result)
                 "getModelInfo"  -> handleGetModelInfo(result)
                 "getMemoryInfo" -> handleGetMemoryInfo(result)
@@ -1194,6 +1197,55 @@ class MainActivity : FlutterActivity() {
             engine.setFlashAttn(enabled)
             result.success(true)
         }
+    }
+
+    /**
+     * [M1 D2 2026-12-28] 逐层 KV dump（D2 判据①）。原生读 KV 存储 + 反量化 +
+     * 写文件，是阻塞调用——照 handleBenchmark 的模式放后台线程，主线程回帖。
+     * 返回原生状态 JSON 字符串（{ok,...} / {ok:false,error}）。
+     */
+    private fun handleDumpKvCache(call: MethodCall, result: MethodChannel.Result) {
+        val outDir = call.argument<String>("outDir") ?: ""
+        val seqId = call.argument<Int>("seqId") ?: 0
+        logI("handleDumpKvCache", "outDir=$outDir seqId=$seqId")
+        Thread {
+            try {
+                val json = engine.dumpKvCache(outDir, seqId)
+                logI("handleDumpKvCache", "done: ${json.take(200)}")
+                mainHandler.post { result.success(json) }
+            } catch (e: Exception) {
+                logE("handleDumpKvCache", "error: ${e.message}", e)
+                mainHandler.post {
+                    try { result.error("DUMP_KV_ERROR", e.message, null) } catch (e2: Exception) {
+                        logE("handleDumpKvCache", "result.error failed", e2)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * [M1 D2 2026-12-28] 独立 prefill 通道首 token top-k（D2 判据②）。
+     * 同样阻塞（清 KV + 重 prefill），后台线程 + 主线程回帖。
+     */
+    private fun handleTopKFromPrompt(call: MethodCall, result: MethodChannel.Result) {
+        val prompt = call.argument<String>("prompt") ?: ""
+        val topK = call.argument<Int>("topK") ?: 6
+        logI("handleTopKFromPrompt", "topK=$topK promptChars=${prompt.length}")
+        Thread {
+            try {
+                val json = engine.topKFromPrompt(prompt, topK)
+                logI("handleTopKFromPrompt", "done: ${json.take(200)}")
+                mainHandler.post { result.success(json) }
+            } catch (e: Exception) {
+                logE("handleTopKFromPrompt", "error: ${e.message}", e)
+                mainHandler.post {
+                    try { result.error("TOPK_ERROR", e.message, null) } catch (e2: Exception) {
+                        logE("handleTopKFromPrompt", "result.error failed", e2)
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun handleBenchmark(call: MethodCall, result: MethodChannel.Result) {

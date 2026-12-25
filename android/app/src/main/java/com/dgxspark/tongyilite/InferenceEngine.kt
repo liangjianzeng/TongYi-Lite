@@ -126,6 +126,11 @@ class InferenceEngine(private val context: Context) {
     private external fun nativeSetKvCacheType(type: String)
     private external fun nativeSetFlashAttn(enabled: Boolean)
 
+    // [M1 D2 2026-12-28] D2 accuracy-gate instrumentation (per-layer KV dump +
+    // standalone top-k prefill). Both return native status JSON strings.
+    private external fun nativeDumpKvCache(outDir: String, seqId: Int): String
+    private external fun nativeTopKFromPrompt(prompt: String, topK: Int): String
+
     // --- Public API ---
 
     fun init(): Boolean {
@@ -246,6 +251,28 @@ class InferenceEngine(private val context: Context) {
     /** Clear the KV cache to start a brand-new conversation (multi-turn append-only). */
     fun resetContext() {
         nativeResetContext()
+    }
+
+    /**
+     * [M1 D2 2026-12-28] 逐层 KV dump（D2 精度门判据①：逐层 KV cos 红线）。
+     * 把 seqId 序列的全部有效 KV cell 从存储张量读出、反量化成 f32，写入
+     * outDir/kv_<cache>_{k,v}.bin + outDir/meta.json。调用方保证此时无 decode
+     * 在飞（测量口在 send 返回后调用）。返回原生状态 JSON 字符串。
+     */
+    fun dumpKvCache(outDir: String, seqId: Int = 0): String {
+        checkNotDestroyed()
+        return nativeDumpKvCache(outDir, seqId)
+    }
+
+    /**
+     * [M1 D2 2026-12-28] 独立 prefill 通道的首 token logits top-k（D2 判据②：
+     * top-6 一致）。裸 tokenize（无 chat 模板）——参照侧用同一 GGUF vocab 对
+     * 同一 golden 文本，比较保持对称。此调用会清空 KV，调用方随后应
+     * resetContext() 恢复干净状态。返回原生状态 JSON 字符串。
+     */
+    fun topKFromPrompt(prompt: String, topK: Int): String {
+        checkNotDestroyed()
+        return nativeTopKFromPrompt(prompt, topK)
     }
 
     /**
