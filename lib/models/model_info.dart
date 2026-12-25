@@ -287,7 +287,9 @@ class SplitMoeConfig {
 
 /// NPU（Hexagon）工作点管理配置 —— catalog `npu` 字段（M1-MOE-002）。
 ///
-/// fastrpc 静态映射区墙 ≈2.4GiB（账本 M1-WALL-001）：NPU 后端只装得下
+/// fastrpc 静态映射区墙（账本 M1-WALL-001／M1-DIAG-001＝**SM8550/小米13 实测** bracket
+/// [2338,2409)MiB≈2.4GiB；**其余机型未测**，方案 §6-2 K90 bracket 开放，跨机禁抄）：
+/// NPU 后端只装得下
 /// trunk 权重 + HTP 侧 KV + 计算缓冲。[points] 是该模型在 hexagon 后端的
 /// 实测绿色工作点前沿（[gl, ctx] 对，按 ctx 升序）；加载路径在撞墙前按
 /// 前沿预钳制，模型管理页以徽标展示。[verified]=false 表示按体积推估、

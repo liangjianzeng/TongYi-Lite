@@ -460,7 +460,8 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       final sm = config?.splitMoe;
       if (sm != null) {
         // [M1-MOE-002] NPU 场景规划：墙 = fastrpc 静态映射窗（≈2.4GiB/PD，
-        // M1-WALL 系列实测），与 RAM 大小无关——15B 整包 6.3GiB 无论多大内存
+        // M1-WALL 系列实测＝SM8550 口径；其他机型未测＝方案 §6-2，跨机禁抄），
+        // 与 RAM 大小无关——15B 整包 6.3GiB 无论多大内存
         // 都不入墙；GPU（UMA）无此窗，故「GPU 整包全载 + NPU 全载」不能共用
         // 一个开关语义。catalog npu.requiresSmartMoe 标记的模型，hexagon 后端
         // 下单次强制开启智能 MoE（trunk 入墙 + 专家走 CPU 槽 bank，M1-MOE-001
@@ -474,8 +475,8 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
           debugPrint('[ModelManager] NPU 规划: hexagon + npu.requiresSmartMoe '
               '→ 智能 MoE 本次加载强制开启（单次，不持久化）');
           smartMoeForceLog =
-              'NPU 规划：hexagon 后端 + 本模型需智能 MoE（fastrpc 墙 ≈2.4GiB '
-              '是映射窗，与 RAM 无关，整包不入墙）→ 本次自动开启智能 MoE，'
+              'NPU 规划：hexagon 后端 + 本模型需智能 MoE（fastrpc 映射墙是硬约束 '
+              '与 RAM 无关，整包不入墙）→ 本次自动开启智能 MoE，'
               '专家走 CPU 槽 bank；你的开关设置不变（GPU 仍整包全载）';
         }
         if (smartMoeOn) {
@@ -731,7 +732,7 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         if (fb == null) break;
         glUsed = fb[0];
         ctxUsed = fb[1];
-        state.loadingLogs.add('NPU 墙命中（fastrpc 静态映射区 ≈2.4GiB）：自动降为 gl=$glUsed ctx=$ctxUsed 重试部分卸载');
+        state.loadingLogs.add('NPU 墙命中（fastrpc 静态映射区不足，墙高随机型而异）：自动降为 gl=$glUsed ctx=$ctxUsed 重试部分卸载');
       }
 
       if (ok) {
@@ -767,8 +768,12 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         // 一刀切，OOM 拒载会被误标成"fastrpc 墙"（两者处方完全不同：一个是
         // 关应用/换小模型，一个是降卸载层数）。通道不可用（null）或码为
         // LOAD_FAIL/WARMUP_FAIL/UNKNOWN 时**原样回退关键字启发**，兼容旧 native。
+        // 数字纪律（scout-b 证伪，L213）：「≈2.4GiB」是 SM8550/小米13 的 M1-DIAG-001 实测
+        // bracket [2338,2409)MiB 口语化——**K90 真墙未测**（方案 §6-2 开放项，跨机禁抄），
+        // 通用文案不许带机型特异数字冒充普适值。
         final fastrpcText =
-            'NPU 静态映射区不足（fastrpc 墙 ≈2.4GiB）：该模型权重超出墙高，需部分卸载才能驻留 NPU。'
+            'NPU 静态映射区不足（fastrpc 映射墙）：该模型权重超出本设备 HTP 映射预算，'
+            '需部分卸载才能驻留 NPU（墙高随机型而异，SM8550 实测约 2.3-2.4GiB，其他机型未测）。'
             '已自动降为 gl=$glUsed/ctx=$ctxUsed 重试仍未装入——请继续下调卸载层数或上下文长度，或改用 CPU/GPU 后端。';
         const oomText =
             '内存不足，已拒绝加载以防整机死机（OOM 内存守卫拒载，非 NPU 墙）。'
