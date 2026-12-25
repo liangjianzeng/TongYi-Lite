@@ -39,6 +39,20 @@
   （同脚本会顺带用 qaic 再生成 `htp/htp_iface.{h,_stub.c,_skel.c}`——
   那三个文件随 llama.cpp 子模块入库，host-prebuilt 构建模式依赖它们）。
 
+## libggml-htp-v79.so — HTP 骨架 v79（k90 / SM8750），M1-MOE-002
+
+- **来源**: 同 v73 构建链（WSL + Hexagon SDK 6.7.0.0），
+  `wsl_build_skel.sh v79`（2026-12-24 构建）。
+- **SHA256**: `979ae395ced836d573814225ecd4fb310a908db7a808631314883ca1f9d62c8f`
+  （1,876,424 B，ELF 32-bit QUALCOMM DSP6，SWIV 段已加）。
+- **v79 = 哪台机器**: HTP 架构 v79 = Snapdragon 8 Elite（SM8750）一代，
+  对应 k90（M332BF，`ro.soc.model=SM8750`，Android 17）。2026-12-24 k90 首跑
+  hexagon 即因本目录只有 v73 而 `failed to open session`（fastrpc 报
+  `cannot open libggml-htp-v79.so, errno 2`）——补构入库后验证见账本 M1-MOE-002。
+- **注意**: fastrpc/PD 会话建立与 skel 加载是两回事；k90 上 SELinux 对
+  `/dev/fastrpc-cdsp` 直开有 avc denied，但 HAL 路径（cdsprpcd）可用，
+  属预期，不阻塞。
+
 ## libhardware.so — app 命名空间 libhardware 存根（配套 turnip 依赖）
 
 - **为什么存在**: turnip 的 DT_NEEDED 含 `libhardware.so`（Android HAL 库），而
