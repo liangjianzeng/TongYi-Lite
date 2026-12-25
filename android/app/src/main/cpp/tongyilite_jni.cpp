@@ -46,6 +46,25 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-opencl.h"   // [moe-cap-gate 2026-12-07] ggml_backend_opencl_moe_supported
+// [M1 D2 2026-12-28] internal llama.cpp headers for the D2 accuracy-gate
+// instrumentation (nativeDumpKvCache / nativeTopKFromPrompt below):
+//   llama-kv-cache.h / -iswa.h  per-layer K/V storage accessors (spark2_5 is
+//                               ISWA: base cache for non-SWA layers + window
+//                               cache for SWA layers);
+//   ggml-common.h               block_q4_0 / block_q8_0 layouts + QK constants;
+//   ggml-quants.h               GGML_API dequantize_row_q4_0 / _q8_0.
+// (llama-kv-cells.h arrives via llama-kv-cache.h.)
+#include "llama-kv-cache.h"
+#include "llama-kv-cache-iswa.h"
+// qwen3.5-4b is in the M1 test matrix (2026-12-23 owner directive): it is a
+// HYBRID arch (GDN recurrent layers + attention layers) -> its KV lives in
+// llama_memory_hybrid{_iswa}::get_mem_attn(), not a top-level llama_kv_cache.
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "ggml-common.h"
+#include "ggml-quants.h"
+#include <filesystem>
+#include <set>
 
 // mtmd — llama.cpp mainline vision/multimodal library (mmproj + image encoding)
 #include "mtmd.h"
@@ -521,6 +540,18 @@ struct InferenceEngine {
     llama_model *draft_model = nullptr; // dspark draft model (independent GGUF head)
     llama_context *dspark_ctx = nullptr; // draft context for DFlash/DSpark speculative
     bool dspark_enabled = false;        // dspark head loaded and usable
+    // [M0 seat-verify 2026-12-25] 降档① NPU verify 席（env TONGYILITE_VERIFY_NPU_SEAT=1）。
+    // R-a（P-1 判决 L191）：trunk→HTP 设备 buft；共享 KV→HTP host buft；产品 ctx 一行不动。
+    // 二次 model load（D-2 双驻留）：per-layer 权重放置只探测本层设备的 buft 表 + CPU 回退
+    // （llama-model.cpp get_layer_buft_list），单次 load 无法同时 trunk→HTP、专家→OpenCL——
+    // 先例：draft_model 二次 load + dspark ctx_other。verify_model = 同 GGUF 同 moe 参数、
+    // devices=[HTP]；verify_ctx = 第三上下文，ctx_other=context 共享 KV。
+    llama_model  *verify_model     = nullptr;
+    llama_context *verify_ctx      = nullptr;
+    bool          verify_npu_seat  = false;
+    // devices 数组须与引擎同寿（model_params.devices 指向它；llama_prepare_model_devices
+    // 在 load 期读取——与 static pinned_devices 同款理由，但成员数组随引擎释放）。
+    ggml_backend_dev_t verify_devices[2] = {nullptr, nullptr};
     int  dspark_block_size = 16;        // trained DSpark noise-block size (dflash.block_size)
     llama_model_params model_params;
     llama_context_params ctx_params;
@@ -1797,6 +1828,31 @@ struct InferenceEngine {
                     std::chrono::steady_clock::now() - tw0).count();
                 LOGI("[TTFT] prefill-warmup: %d/%d tokens rc=%d in %ldms chunk=%d%s (FA prefill variant precompiled)",
                      done_tok, wt_n, wrc, wms, wt_chunk, stopped_early ? " STOPPED-EARLY" : "");
+                // [M1-FIX-004 2026-12-24] warmup decode 失败 = 本模型/配置在此后端上
+                // 根本跑不动（NPU fastrpc 映射字节墙：context 建得出来，compute-buffer
+                // mmap 被拒，首发 decode 即抛）。原先只 LOGI 然后 load() 照旧 return
+                // true -> UI 显示绿色「加载成功」，之后每次 decode 都抛 -> 空气泡。
+                // 现在：把原因报给 UI 并诚实返回 false。
+                if (wrc != 0) {
+                    char wbuf[256];
+                    snprintf(wbuf, sizeof(wbuf),
+                             "预热 decode 失败 (rc=%d)：模型/上下文放不进当前后端内存墙，"
+                             "请降低 GPU 层数或上下文长度后重试", wrc);
+                    reportLoadingLog(wbuf);
+                    LOGE("[TTFT] prefill-warmup rc=%d -> loadModel returns FALSE (was: false-green)", wrc);
+                    // 清理。墙毒化 context 上的 llama_free 会在 ~llama_context 里再抛
+                    // （ggml-hex: fastrpc_mmap failed）——catch 住并置空指针，保持一致。
+                    try { llama_free(context); } catch (const std::exception & e) {
+                        LOGE("warmup-fail cleanup: llama_free(context) threw: %s", e.what());
+                    }
+                    context = nullptr;
+                    try { llama_model_free(model); } catch (const std::exception & e) {
+                        LOGE("warmup-fail cleanup: llama_model_free threw: %s", e.what());
+                    }
+                    model = nullptr;
+                    n_ctx.store(0);
+                    return false;
+                }
                 resetContext();   // drop the dummy prefill -> clean conversation
             }
         }
@@ -1891,6 +1947,160 @@ struct InferenceEngine {
             }
         } else {
             LOGI("No dspark draft path -> dspark disabled");
+        }
+
+        // ------------------------------------------------------------------
+        // [M0 seat-verify 2026-12-25] 降档① NPU verify 席（env 门控，默认 OFF）：
+        // TONGYILITE_VERIFY_NPU_SEAT=1 -> 二次 model load（D-2 双驻留，同 GGUF）钉
+        // HTP + 第三 verify-only 上下文经 ctx_other 共享产品 KV。产品 ctx / MTP ctx /
+        // dspark draft ctx 一行不动：prefill、k=0 保底、base decode 全留产品 ctx；
+        // 只有 verify 批量 decode（下方 safe_decode 改派点，k>=1 实桶）与目标采样
+        // 改派。驱动 = MTP/dspark 谁点亮谁（spec 循环共用：driver_tag/dft_ctx 均
+        // 三元式）；15B 无 MTP 头（n_nextn=0）走 dspark。二次 load 的理由：
+        // per-layer 权重放置只探测本层设备 buft 表 + CPU 回退（llama-model.cpp
+        // get_layer_buft_list），单次 load 无法 trunk→HTP 而产品 ctx 留 OpenCL。
+        // 放置按腿 A 已证席位（L175）：gl=100 全层→HTP 设备 buft；split-MoE slot
+        // bank 随 LLAMA_MOE_BANK_GPU env（默认 CPU bank = 腿 A 形态）。GPU 专家腿
+        // （R-a/S7）属迭代二。T1（产品 ctx GPU 访问 host-buft KV）是 M0 验收闭合点，
+        // 靠验收三件套实测，不靠推断。
+        // ------------------------------------------------------------------
+        {
+            const char * vseat_env = getenv("TONGYILITE_VERIFY_NPU_SEAT");
+            const bool   vseat_req = vseat_env && vseat_env[0] == '1';
+            if (vseat_req) {
+                // 驱动可用性：改派点在共用 spec 循环内（driver_tag/dft_ctx 对
+                // MTP/dspark 均三元式），任一驱动点亮即有 verify 批量可改派。
+                // 15B n_nextn=0 无 MTP 头，走 dspark（目录为 minicpm5-15b 家族
+                // 声明了 dspark 草稿头）；两者皆无 = 纯 AR，无席可改派。
+                if ((!mtp_enabled && !dspark_enabled) ||
+                    hexagon_dev == nullptr || model == nullptr || context == nullptr) {
+                    verify_npu_seat = false;
+                    LOGW("verify-seat: requested but infeasible (mtp=%d dspark=%d hexagon=%p model=%p context=%p) -> seat OFF",
+                         (int)mtp_enabled, (int)dspark_enabled, (void*)hexagon_dev, (void*)model, (void*)context);
+                    // 注意：KV 载体钩子（llama-kv-cache.cpp）是 env 级的，可能已把产品 KV
+                    // 放到 HTP host buft——没有席也无害（CPU 读 host buft 天然可行），记档。
+                } else {
+                    // ---- 二次 model load（D-2）：同文件、devices=[HTP] ----
+                    llama_model_params vparams = model_params;
+                    verify_devices[0] = hexagon_dev;
+                    verify_devices[1] = nullptr;
+                    vparams.devices      = verify_devices;
+                    vparams.n_gpu_layers = 100;   // 全层 -> HTP（腿 A L175 gl=100）
+
+                    // [L205 trunk-only seat 2026-12-26] 解耦逐字张量集约束（旧
+                    // :1989-1990「两次 load 必须看到逐字相同的张量集合」）。
+                    // 产品已 split（smartMoe=1）-> 照抄继承（moe_experts_path/
+                    // moe_slot_bank/load_mode/load_mtp 同产品，腿 A 原形）。
+                    // 产品未 split（smartMoe=0 全卸载）-> 产品 ctx = 整包常驻 GPU
+                    // （L204 实测吃 ~5.2GB，加载后 MemAvailable 仅剩 2.36GB）；seat
+                    // 若照抄 = 第二份整包 ~6.4GB 钉 HTP，双驻留 + draft 触顶，
+                    // reaper 在二次加载中途 SIGKILL（L204 实锤：UMMS self-check
+                    // rank=1 reclaimKb=5.75GiB）。故 seat 自行开启 split-MoE
+                    // in-place 形态：moe_experts_path 指向同一整包（llama-moe-slot
+                    // in-place fallback 从 gguf 张量表合成专家条目，
+                    // minicpm5-moe.cpp:42-44），moe_slot_bank 从 MemAvailable 倒推
+                    // -> seat 常驻只剩 trunk（整包 dense 份额 ~1.2GiB），专家按需
+                    // preadv 进 slot。verify 批量在席上 = trunk(HTP) + 专家(CPU bank
+                    // 按需) = 腿 A 形态；GPU 专家腿（R-a/S7）属迭代二。
+                    const bool prod_split = model_params.moe_experts_path
+                                            && model_params.moe_experts_path[0]
+                                            && model_params.moe_slot_bank > 0;
+                    if (!prod_split) {
+                        const int k_exp_seat = std::max(1, llama_model_n_expert_used(model));
+                        const int n_exp_seat = std::max(1, llama_model_n_expert(model));
+                        // bank 边际成本实测 ~1.22 MiB/槽（27 MoE 层，bank=64 ->
+                        // prefill 段 78 MiB，_bench/k90_smoff_result.txt）；取整
+                        // 2 MiB/槽保守折（含 decode 窗口摊薄）。满槽 n_expert=160
+                        // 也才 ~320 MiB——内存瓶颈是 trunk 那份常驻，不是 bank。
+                        const int64_t per_slot = 2LL << 20;
+                        const int64_t avail = read_mem_available_bytes();
+                        int seat_bank = 4 * k_exp_seat;   // 兜底：容得下 n_draft>=1
+                        if (avail > 0) {
+                            const int64_t trunk_est = 1300LL << 20;  // dense 份额保守
+                            const int64_t headroom  = 512LL << 20;
+                            const int64_t budget = avail - trunk_est - headroom;
+                            if (budget > 0) seat_bank = (int)(budget / per_slot);
+                        }
+                        if (seat_bank < 4 * k_exp_seat) seat_bank = 4 * k_exp_seat;
+                        if (seat_bank > n_exp_seat)     seat_bank = n_exp_seat;
+                        vparams.moe_experts_path = model_path;   // in-place：整包自身即专家表
+                        vparams.moe_slot_bank    = seat_bank;
+                        LOGI("verify-seat: product NOT split (smartMoe=0) -> seat in-place "
+                             "split-moe: experts=<full gguf> bank=%d (n_exp=%d k=%d) "
+                             "avail=%.2fGB -> seat resident = trunk only (~1.2GiB), "
+                             "experts on-demand slot bank",
+                             seat_bank, n_exp_seat, k_exp_seat,
+                             (double)avail / 1073741824.0);
+                        // n_draft_max 随 seat bank 钳制：verify 批量（n_draft+1 行 × k
+                        // 专家）须容得下，否则 slot 图谱中途 throw（:1256-1259 同律）。
+                        const int cap = seat_bank / k_exp_seat - 3;
+                        if (cap < 1) {
+                            LOGW("verify-seat: seat bank=%d 容不下 dspark (k=%d 需 bank>=%d) "
+                                 "-> n_draft_max=0", seat_bank, k_exp_seat, 4 * k_exp_seat);
+                            n_draft_max = 0;
+                        } else if (n_draft_max > cap) {
+                            LOGW("verify-seat: n_draft_max %d -> %d (seat bank=%d/%d-3)",
+                                 n_draft_max, cap, seat_bank, k_exp_seat);
+                            n_draft_max = cap;
+                        }
+                    }
+                    // prod_split（smartMoe=1）：vparams 已继承产品 moe 参数（逐字张量集）。
+                    verify_model = llama_model_load_from_file(model_path, vparams);
+                    if (!verify_model) {
+                        LOGE("verify-seat: second model load failed -> seat OFF (product unaffected)");
+                        reportLoadingLog("NPU verify 席：模型二次加载失败，回落产品席");
+                        verify_npu_seat = false;
+                    } else {
+                        // ---- 第三上下文：verify-only，经 ctx_other 共享产品 KV
+                        llama_context_params vctx_params = llama_context_default_params();
+                        vctx_params.ctx_other       = context;              // share product KV
+                        vctx_params.n_ctx           = (uint32_t)ctx_val;
+                        vctx_params.n_batch         = ctx_params.n_batch;
+                        vctx_params.type_k          = ctx_params.type_k;    // follow product KV precision
+                        vctx_params.type_v          = ctx_params.type_v;
+                        // 行桶化（M0-c）：verify 批量 = 1 + n_draft_max 个 token；单个物理
+                        // ubatch 须容得下整批，否则「实桶」裂成 micro-ubatch（腿 C′ 按单
+                        // ubatch 计价）。n_ubatch 须整除 n_batch（llama-context.cpp:3847）。
+                        uint32_t v_ub = std::max((uint32_t)ctx_params.n_ubatch,
+                                                 (uint32_t)(n_draft_max + 1));
+                        const uint32_t v_nb = (uint32_t)ctx_params.n_batch;
+                        while (v_ub <= v_nb && v_nb % v_ub != 0) { v_ub++; }
+                        if (v_ub > v_nb) {
+                            // 退化：n_draft_max+1 > n_batch（env 覆盖所致）。整批放不下
+                            // 单 ubatch，交回 llama-context 的 n_ubatch=min(n_batch,·) 钳制。
+                            LOGW("verify-seat: v_ub %u > n_batch %u -> clamp (real-bucket split)",
+                                 v_ub, v_nb);
+                            v_ub = v_nb;
+                        }
+                        vctx_params.n_ubatch        = v_ub;
+                        vctx_params.n_rs_seq        = 0;                    // MTP/dspark 先例：回滚归产品 ctx
+                        vctx_params.n_threads       = ctx_params.n_threads;
+                        vctx_params.n_threads_batch = ctx_params.n_threads_batch;
+                        vctx_params.kv_unified      = true;
+                        vctx_params.flash_attn_type = ctx_params.flash_attn_type; // R-278 follow rule (MTP precedent)
+                        verify_ctx = llama_init_from_model(verify_model, vctx_params);
+                        if (!verify_ctx) {
+                            LOGE("verify-seat: verify context creation failed -> seat OFF (product unaffected)");
+                            llama_model_free(verify_model);
+                            verify_model = nullptr;
+                            verify_npu_seat = false;
+                            reportLoadingLog("NPU verify 席：上下文创建失败，回落产品席");
+                        } else {
+                            verify_npu_seat = true;
+                            LOGI("verify-seat ON: verify_model=%p (devices=[%s]) verify_ctx=%p "
+                                 "n_ubatch=%u (product=%u) n_draft_max=%d -- verify batch re-dispatched; "
+                                 "product ctx untouched (prefill/k0/base stay)",
+                                 (void*)verify_model, ggml_backend_dev_name(hexagon_dev), (void*)verify_ctx,
+                                 v_ub, (uint32_t)ctx_params.n_ubatch, n_draft_max);
+                            char vmsg[192];
+                            snprintf(vmsg, sizeof(vmsg),
+                                     "NPU verify 席：开启 ✓（trunk→HTP，共享 KV→HTP host buft，verify 改派；ubatch=%u）",
+                                     v_ub);
+                            reportLoadingLog(vmsg);
+                        }
+                    }
+                }
+            }
         }
 
         // ------------------------------------------------------------------
@@ -2038,18 +2248,39 @@ struct InferenceEngine {
             // 带媒体的补全一进门就以为自己被叫停而直接返回空结果。
             should_stop = false;
         }
-        if (mtp_ctx)  { llama_free(mtp_ctx);   mtp_ctx = nullptr; }
-        if (dspark_ctx) { llama_free(dspark_ctx); dspark_ctx = nullptr; }
-        if (context)  { llama_free(context);  context = nullptr; }
-        if (mmproj)   { mtmd_free(mmproj);     mmproj = nullptr; }
-        vision_loaded = false;
-        audio_loaded = false;
-        audio_sample_rate = -1;
-        if (model)        { llama_model_free(model);        model = nullptr; }
-        if (draft_model)  { llama_model_free(draft_model);  draft_model = nullptr; }
+        // [M1-FIX-004 2026-12-24] 墙毒化 context 上的 llama_free 会抛：~llama_context
+        // 重试映射它记录过但没映射成功的 buffer -> "ggml-hex: fastrpc_mmap failed"。
+        // 这个异常原先直接从 unload() 逃到 JNI -> std::terminate -> **卸载时** SIGABRT
+        // （tombstone_27/28、10:00:30 梯子第一腿）。现在 catch 住、指针置空、照常完成
+        // 状态复位——宁可泄漏半份模型，不要一次 terminate。
+        try {
+            if (mtp_ctx)  { llama_free(mtp_ctx);   mtp_ctx = nullptr; }
+            if (dspark_ctx) { llama_free(dspark_ctx); dspark_ctx = nullptr; }
+            // [M0 seat-verify] verify_ctx 先于 context 释放：它经 ctx_other 共享 context 的
+            // KV cells；verify_model 与 model 同族释放。
+            if (verify_ctx)  { llama_free(verify_ctx);  verify_ctx = nullptr; }
+            if (context)  { llama_free(context);  context = nullptr; }
+            if (mmproj)   { mtmd_free(mmproj);     mmproj = nullptr; }
+            vision_loaded = false;
+            audio_loaded = false;
+            audio_sample_rate = -1;
+            if (model)        { llama_model_free(model);        model = nullptr; }
+            if (draft_model)  { llama_model_free(draft_model);  draft_model = nullptr; }
+            if (verify_model) { llama_model_free(verify_model); verify_model = nullptr; }
+        } catch (const std::exception & e) {
+            LOGE("unload(%s) free THREW (%s) — nulling pointers, finishing state reset anyway",
+                 why, e.what());
+            mtp_ctx = nullptr; dspark_ctx = nullptr; context = nullptr; mmproj = nullptr;
+            verify_ctx = nullptr;
+            model = nullptr; draft_model = nullptr; verify_model = nullptr;
+            vision_loaded = false;
+            audio_loaded = false;
+            audio_sample_rate = -1;
+        }
         vocab = nullptr;
         mtp_enabled = false;
         dspark_enabled = false;
+        verify_npu_seat = false;   // [M0 seat-verify] 席随卸载失效（verify_devices 成员数组随引擎，无需清）
         prev_prompt_tokens.clear();
         have_prev_kv = false;
         rs_ckp_data.clear();      rs_ckp_data.shrink_to_fit();
@@ -3285,8 +3516,19 @@ struct InferenceEngine {
                             mtp_add_tok(draft[k], mtp_n_past + k);
                         }
                     }
-                    LOGI("[%s] verify batch: id_last=%d n_past=%d n_draft=%zu", driver_tag, mtp_id_last, mtp_n_past - 1, draft.size());
-                    const int dec_ret = safe_decode(context, batch_tgt);
+                    // [M0 seat-verify] verify 改派：NPU verify 席开启时，verify 批量
+                    // （k>=1 实桶）在第三（HTP）上下文上跑；产品 ctx 一行不动——prefill、
+                    // k=0 保底、base decode 全留产品 ctx（k=0 步 = M=1 行，NPU 绝对最差
+                    // 形状，L186 张力④，归 GPU base 带）。共享 KV（ctx_other）使两席彼此
+                    // 透明——KV 写入落同一组 cells，位置覆写模式与现状逐字相同（目标侧
+                    // 回滚=位置覆写，seq_rm 只作用于草稿 ctx）。席不可用或草稿为空时
+                    // 回落 context，行为=改派前。
+                    llama_context * const ctx_verify =
+                        (verify_npu_seat && verify_ctx && !draft.empty()) ? verify_ctx : context;
+                    LOGI("[%s] verify batch: id_last=%d n_past=%d n_draft=%zu seat=%d",
+                         driver_tag, mtp_id_last, mtp_n_past - 1, draft.size(),
+                         (int)(ctx_verify != context));
+                    const int dec_ret = safe_decode(ctx_verify, batch_tgt);
                     t_ph2 = std::chrono::high_resolution_clock::now();
                     t_end = std::chrono::high_resolution_clock::now();
                     if (dec_ret != 0) {
@@ -3311,8 +3553,12 @@ struct InferenceEngine {
                         }
                     }
 
-                    // 4) sample the target logits, accept as many drafts as match
-                    auto ids = common_sampler_sample_and_accept_n(mtp_smpl, context, draft);
+                    // 4) sample the target logits, accept as many drafts as match.
+                    // [M0 seat-verify] 采样随 verify decode 同席改派：logits 在 ctx_verify
+                    // 的输出缓冲（verify 批量全部行 logits=true）。common_sampler 本身
+                    // ctx 无关（common_sampler_init(model, sparams)），vocab 取自所传 ctx
+                    // 的 model——verify_model 与产品同文件，vocab 逐字相同。
+                    auto ids = common_sampler_sample_and_accept_n(mtp_smpl, ctx_verify, draft);
                     {
                         // 门0 分相账：一轮 = draft前向 + verify批量 + 采样接受，
                         // 三相毫秒各打一份，判 885ms/轮 花在哪相。
@@ -4114,14 +4360,29 @@ Java_com_dgxspark_tongyilite_InferenceEngine_nativeLoadModel(
         LOGI("vulkan backend: all features enabled (no Mali-safe disables)");
     }
 
-    bool ok = g_engine.load(path.c_str(), n_ctx,
-                            j_enable_gpu == JNI_TRUE, (int)j_gpu_layers,
-                            gpu_backend.c_str(), j_enable_mtp == JNI_TRUE,
-                            mmproj_path.c_str(), draft_path.c_str(),
-                            moe_manifest.c_str(), (int)j_moe_bank,
-                            (int64_t)j_moe_slot_bytes,
-                            (int64_t)j_moe_experts_bytes,
-                            (int64_t)j_moe_resident_bytes);
+    // [M1-FIX-004 2026-12-24] JNI 边界 catch-all：load() 里逃出来的任何 std::exception
+    // （reload 时 unload 的 llama_free 抛、ggml-hex fastrpc_mmap 失败等）原先直接越过
+    // JNI 边界 -> std::terminate -> SIGABRT，Java 侧连栈都看不到。现在落到 ok=false +
+    // 加载日志，UI 拿到的是可见的失败原因而不是进程横死。
+    bool ok = false;
+    try {
+        ok = g_engine.load(path.c_str(), n_ctx,
+                           j_enable_gpu == JNI_TRUE, (int)j_gpu_layers,
+                           gpu_backend.c_str(), j_enable_mtp == JNI_TRUE,
+                           mmproj_path.c_str(), draft_path.c_str(),
+                           moe_manifest.c_str(), (int)j_moe_bank,
+                           (int64_t)j_moe_slot_bytes,
+                           (int64_t)j_moe_experts_bytes,
+                           (int64_t)j_moe_resident_bytes);
+    } catch (const std::exception & e) {
+        LOGE("nativeLoadModel: load() THREW: %s -> reporting failure to UI", e.what());
+        reportLoadingLog((std::string("加载异常：") + e.what()).c_str());
+        ok = false;
+    } catch (...) {
+        LOGE("nativeLoadModel: load() threw unknown exception -> reporting failure to UI");
+        reportLoadingLog("加载异常（未知类型）");
+        ok = false;
+    }
 
     // Cleanup callback ref after load completes (success or failure)
     if (g_loading_callback_obj) {
@@ -4230,10 +4491,20 @@ Java_com_dgxspark_tongyilite_InferenceEngine_nativeUnloadModel(JNIEnv *, jobject
     // 不为一条错误路径拉大爆炸半径）：is_loaded() 只看 model/context/n_ctx，拒绝路径没清空
     // 任何指针，所以 Dart 再问「装没装」仍拿到真话；本行只把「拒绝」显式落到日志，
     // 否则线上只会看到「点了卸载但内存没降」，无任何线索可查。
-    if (!g_engine.unload("jni:nativeUnloadModel")) {
-        LOGE("nativeUnloadModel: unload() REFUSED — model still resident, is_loaded() stays true; "
-             "a following nativeLoadModel will fail again at load()'s unload(\"load:pre\") gate "
-             "(see reload-race note near InferenceEngine::unload)");
+    // [M1-FIX-004 2026-12-24] unload() 不只会「拒绝」，还会**抛**：墙毒化 context 上的
+    // llama_free 在 ~llama_context 里重试映射 -> "ggml-hex: fastrpc_mmap failed"。该异常
+    // 原先逃出这个 void JNI 函数 -> std::terminate -> 卸载时刻 SIGABRT（tombstone_27/28）。
+    // 边界 catch；unload() 内部已自行置空指针，状态保持一致。
+    try {
+        if (!g_engine.unload("jni:nativeUnloadModel")) {
+            LOGE("nativeUnloadModel: unload() REFUSED — model still resident, is_loaded() stays true; "
+                 "a following nativeLoadModel will fail again at load()'s unload(\"load:pre\") gate "
+                 "(see reload-race note near InferenceEngine::unload)");
+        }
+    } catch (const std::exception & e) {
+        LOGE("nativeUnloadModel: unload() THREW: %s (caught at JNI boundary; no SIGABRT)", e.what());
+    } catch (...) {
+        LOGE("nativeUnloadModel: unload() threw unknown exception (caught; no SIGABRT)");
     }
 }
 
@@ -4274,12 +4545,20 @@ Java_com_dgxspark_tongyilite_InferenceEngine_nativeDestroy(JNIEnv *, jobject) {
     // 用 ggml 后端（llama_backend_init() 建的 Vulkan 设备/OpenCL 平台资源，见 3662 行），此时
     // 拆后端与它本想防的 use-after-free 同类——只是从 context 挪到了 backend。
     // 故：拒绝时跳过 llama_backend_free()。Android 进程退出由系统回收，泄漏优于必崩。
-    if (g_engine.unload("jni:nativeDestroy")) {
-        llama_backend_free();
-    } else {
-        LOGE("nativeDestroy: unload() REFUSED (decode still in flight) — SKIPPING llama_backend_free() "
-             "on purpose; freeing the ggml backend under a running decode is the same use-after-free "
-             "class this fix exists to prevent");
+    // [M1-FIX-004 2026-12-24] 与 nativeUnloadModel 同样的边界 catch（unload/llama_free
+    // 可能抛 ggml-hex fastrpc_mmap 失败；llama_backend_free 同理）。
+    try {
+        if (g_engine.unload("jni:nativeDestroy")) {
+            llama_backend_free();
+        } else {
+            LOGE("nativeDestroy: unload() REFUSED (decode still in flight) — SKIPPING llama_backend_free() "
+                 "on purpose; freeing the ggml backend under a running decode is the same use-after-free "
+                 "class this fix exists to prevent");
+        }
+    } catch (const std::exception & e) {
+        LOGE("nativeDestroy: unload/backend-free THREW: %s (caught at JNI boundary)", e.what());
+    } catch (...) {
+        LOGE("nativeDestroy: unknown exception (caught at JNI boundary)");
     }
     LOGI("nativeDestroy");
 }
@@ -4732,6 +5011,352 @@ Java_com_dgxspark_tongyilite_InferenceEngine_nativeGetModelInfo(JNIEnv *env, job
              llama_model_n_layer(g_engine.model),
              llama_vocab_n_tokens(g_engine.vocab));
     return env->NewStringUTF(buf);
+}
+
+// ============================================================================
+// [M1 D2 2026-12-28] D2 accuracy-gate instrumentation.
+//
+// M1_prereg D2 gate judges the production KV recipe against an f16-KV reference
+// on: (1) per-layer min cos >= 0.98, (2) top-6 token agreement on >= 3 golden
+// prompts, (3) reference independence (host/HF side). These two native methods
+// produce the device-side half of (1) and (2).
+//
+// nativeDumpKvCache(outDir, seqId):
+//   Reads every valid cell of one sequence straight out of the KV storage
+//   tensors (ggml_backend_tensor_get works on the HTP and host buffers alike),
+//   dequantizes each K/V row to f32 (Q4_0/Q8_0/F16 — the only types the KV
+//   switch can produce) and writes
+//     <outDir>/kv_<base|swa|plain|attn>_k.bin / _v.bin   f32, cell-major rows
+//     <outDir>/meta.json                                 layout + positions + cells
+//   The host aligns cells across the recipe/reference arms by position and
+//   computes per-layer cos. D2 comparison commands run maxTokens=1 + temp=0,
+//   so both arms' KV = prompt cells + the first generated cell.
+//
+//   Memory-type dispatch (both M1 models covered):
+//     spark2_5 (swa_type=STANDARD + mixed sliding_window_pattern) ->
+//       llama_kv_cache_iswa: base cache (non-SWA layers) + window cache (SWA
+//       layers) [llama-model.cpp create_memory default case].
+//     qwen3.5-4b (hybrid: GDN recurrent + attention layers) ->
+//       llama_memory_hybrid{_iswa}::get_mem_attn(); the recurrent-layer state
+//       is NOT KV and is not dumped (meta.json says so).
+//     plain non-SWA models -> llama_kv_cache.
+//
+// nativeTopKFromPrompt(prompt, topK):
+//   Standalone prefill pass (full KV clear + chunked re-decode) returning the
+//   top-k of the logits at the last prompt position — the first-token
+//   distribution the product would sample from. Raw tokenization (no chat
+//   template): the reference side tokenizes the same golden text with the same
+//   GGUF vocab, keeping the comparison symmetric. This CLEARS the KV — the
+//   caller must restore a clean state (resetContext) afterwards.
+// ============================================================================
+
+// Dequantize one KV row (n elements of the tensor's storage type) into out[n].
+// The app's KV switch produces exactly Q4_0 / Q8_0 / F16 (see the KV cache
+// type switch in load()); anything else means an unexpected type -> report it.
+static bool kv_row_dequant(const ggml_tensor * t, const void * raw, int64_t n, float * out) {
+    switch (t->type) {
+        case GGML_TYPE_F16:
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw, out, n);
+            return true;
+        case GGML_TYPE_Q8_0:
+            if (n % QK8_0 != 0) return false;
+            dequantize_row_q8_0((const block_q8_0 *) raw, out, n);
+            return true;
+        case GGML_TYPE_Q4_0:
+            if (n % QK4_0 != 0) return false;
+            dequantize_row_q4_0((const block_q4_0 *) raw, out, n);
+            return true;
+        default:
+            return false;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_dgxspark_tongyilite_InferenceEngine_nativeDumpKvCache(
+    JNIEnv *env, jobject,
+    jstring joutDir,
+    jint jseq
+) {
+    if (!g_engine.is_loaded() || g_engine.context == nullptr) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"no_model_loaded\"}");
+    }
+    const std::string out_dir = jstring_to_std(env, joutDir);
+    if (out_dir.empty()) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"empty_out_dir\"}");
+    }
+    const llama_seq_id seq = (llama_seq_id) jseq;
+
+    llama_memory_t mem = llama_get_memory(g_engine.context);
+    if (mem == nullptr) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"no_memory_module\"}");
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        return utf8_to_jstring(env,
+            ("{\"ok\":false,\"error\":\"mkdir_failed:" + ec.message() + "\"}").c_str());
+    }
+
+    const int64_t t0 = ggml_time_ms();
+    std::string caches_json;      // meta.json "caches" array contents
+    std::string files_json;       // meta.json "files" array contents
+    std::string type_k_name, type_v_name;
+    std::string note;             // coverage note (hybrid archs)
+    std::string error;
+    long long n_cells_total = 0;
+
+    // Dump one sub-cache (base / swa / plain / attn) into kv_<name>_{k,v}.bin
+    // and append its per-layer meta entries. On failure `error` is set.
+    auto dump_one_cache = [&](llama_kv_cache * kv, const char * name) -> bool {
+        const std::vector<uint32_t> layer_ids = kv->get_layer_ids();
+        const llama_kv_cells & cells = kv->get_cells(seq);
+        const auto & pos_cells = cells.seq_pos_get(seq);   // (pos, cell), position order
+
+        const std::string k_path = out_dir + "/kv_" + std::string(name) + "_k.bin";
+        const std::string v_path = out_dir + "/kv_" + std::string(name) + "_v.bin";
+        std::ofstream fk(k_path, std::ios::binary | std::ios::trunc);
+        std::ofstream fv(v_path, std::ios::binary | std::ios::trunc);
+        if (!fk || !fv) { error = std::string("open_failed:") + name; return false; }
+
+        std::vector<char> raw_k, raw_v;
+        std::vector<float> row;
+        size_t k_off = 0, v_off = 0;   // float offsets within this cache's blobs
+        std::string layers_json;
+
+        // [tongyi F3 2026-12-24] V storage layout: with v_trans=true (non-FA layout) the
+        // storage holds V[pos][embd] at linear index pos + embd*kv_size (cpy_v writes
+        // per-head-element rows; llama-kv-cache.cpp set_input_v_idxs v_trans branch), so a
+        // position row must be read with stride kv_size, NOT as a contiguous nb[1] row.
+        // Reading it blindly (the pre-F3 behaviour) yielded a COLUMN (fixed embd=cell across
+        // positions) - silently wrong for the hybrid f16 arm, which runs v_trans=true because
+        // the jni forces flash_attn off for hybrid archs. K storage is always row-major.
+        const bool v_trans_layout = kv->is_v_trans();
+
+        for (const uint32_t il : layer_ids) {
+            ggml_tensor * kt = kv->get_k_storage((int32_t) il);
+            ggml_tensor * vt = kv->get_v_storage((int32_t) il);
+            if (kt == nullptr) { error = "null_k_storage"; return false; }
+            if (type_k_name.empty()) {
+                type_k_name = ggml_type_name(kt->type);
+                type_v_name = (vt != nullptr) ? ggml_type_name(vt->type) : std::string("none");
+            }
+            const int64_t row_k = kt->ne[0];
+            const int64_t row_v = (vt != nullptr) ? vt->ne[0] : 0;
+            const size_t bytes_k = ggml_row_size(kt->type, row_k);
+            const size_t bytes_v = (vt != nullptr) ? ggml_row_size(vt->type, row_v) : 0;
+
+            raw_k.assign(bytes_k, 0);
+            if (vt != nullptr) raw_v.assign(bytes_v, 0);
+            row.assign((size_t) std::max(row_k, row_v), 0.0f);
+
+            std::string pos_json, cell_json;
+            long long n_cells = 0;
+            for (const auto & pc : pos_cells) {
+                const uint32_t cell = pc.second;
+                ggml_backend_tensor_get(kt, raw_k.data(), (size_t) cell * kt->nb[1], bytes_k);
+                if (!kv_row_dequant(kt, raw_k.data(), row_k, row.data())) {
+                    error = std::string("unsupported_k_type_l") + std::to_string(il) + ":" + ggml_type_name(kt->type);
+                    return false;
+                }
+                fk.write((const char *) row.data(), (std::streamsize) (row_k * sizeof(float)));
+                if (vt != nullptr) {
+                    if (v_trans_layout) {
+                        // strided read: V[cell][m] = storage linear element (cell + m*kv_size)
+                        const size_t tsz     = ggml_type_size(vt->type);
+                        const int64_t kv_size = vt->ne[1];
+                        for (int64_t m = 0; m < row_v; ++m) {
+                            ggml_backend_tensor_get(vt, raw_v.data() + (size_t) m * tsz,
+                                    ((size_t) cell + (size_t) m * (size_t) kv_size) * tsz, tsz);
+                        }
+                    } else {
+                        ggml_backend_tensor_get(vt, raw_v.data(), (size_t) cell * vt->nb[1], bytes_v);
+                    }
+                    if (!kv_row_dequant(vt, raw_v.data(), row_v, row.data())) {
+                        error = std::string("unsupported_v_type_l") + std::to_string(il) + ":" + ggml_type_name(vt->type);
+                        return false;
+                    }
+                    fv.write((const char *) row.data(), (std::streamsize) (row_v * sizeof(float)));
+                }
+                if (!pos_json.empty()) { pos_json += ","; cell_json += ","; }
+                pos_json += std::to_string((long long) pc.first);
+                cell_json += std::to_string(cell);
+                ++n_cells;
+            }
+
+            layers_json += layers_json.empty() ? "" : ",";
+            layers_json += "{\"il\":" + std::to_string(il) +
+                           ",\"row_len_k\":" + std::to_string((long long) row_k) +
+                           ",\"row_len_v\":" + std::to_string((long long) row_v) +
+                           ",\"n_cells\":" + std::to_string(n_cells) +
+                           ",\"k_off\":" + std::to_string((long long) k_off) +
+                           ",\"v_off\":" + std::to_string((long long) v_off) +
+                           ",\"positions\":[" + pos_json + "],\"cells\":[" + cell_json + "]}";
+
+            k_off += (size_t) n_cells * (size_t) row_k;
+            v_off += (size_t) n_cells * (size_t) row_v;
+            n_cells_total += n_cells;
+        }
+
+        fk.close();
+        fv.close();
+
+        files_json += files_json.empty() ? "" : ",";
+        files_json += "\"kv_" + std::string(name) + "_k.bin\",\"kv_" + std::string(name) + "_v.bin\"";
+        caches_json += caches_json.empty() ? "" : ",";
+        caches_json += "{\"name\":\"" + std::string(name) + "\",\"file_k\":\"kv_" + std::string(name) +
+                       "_k.bin\",\"file_v\":\"kv_" + std::string(name) + "_v.bin\",\"layers\":[" + layers_json + "]}";
+        return true;
+    };
+
+    // ISWA pair (base = non-SWA layers, swa = window layers): spark2_5 direct,
+    // or the attention KV inside a hybrid-iswa wrapper (qwen3.5-4b).
+    auto dump_iswa_pair = [&](llama_kv_cache_iswa * kv_iswa) {
+        if (llama_kv_cache * base = kv_iswa->get_base()) {
+            dump_one_cache(base, "base");
+        }
+        if (error.empty()) {
+            if (llama_kv_cache * swa = kv_iswa->get_swa()) {
+                dump_one_cache(swa, "swa");
+            }
+        }
+    };
+
+    if (llama_kv_cache_iswa * kv_iswa = dynamic_cast<llama_kv_cache_iswa *>(mem)) {
+        dump_iswa_pair(kv_iswa);
+    } else if (llama_memory_hybrid_iswa * hyb = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+        note = "hybrid arch: recurrent-layer state (GDN) is not KV and is not dumped";
+        if (llama_kv_cache_iswa * attn = hyb->get_mem_attn()) {
+            dump_iswa_pair(attn);
+        } else {
+            error = "hybrid_iswa_no_mem_attn";
+        }
+    } else if (llama_kv_cache * kv = dynamic_cast<llama_kv_cache *>(mem)) {
+        dump_one_cache(kv, "plain");
+    } else if (llama_memory_hybrid * hyb = dynamic_cast<llama_memory_hybrid *>(mem)) {
+        note = "hybrid arch: recurrent-layer state (GDN) is not KV and is not dumped";
+        if (llama_kv_cache * attn = hyb->get_mem_attn()) {
+            dump_one_cache(attn, "attn");
+        } else {
+            error = "hybrid_no_mem_attn";
+        }
+    } else {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"unsupported_memory_type\"}");
+    }
+
+    if (!error.empty()) {
+        return utf8_to_jstring(env, ("{\"ok\":false,\"error\":\"" + error + "\"}").c_str());
+    }
+
+    // meta.json — single ctx_params -> all sub-caches share type_k/type_v;
+    // the names above were captured from the first dumped layer.
+    const int64_t t_dump = ggml_time_ms() - t0;
+    std::string meta = "{";
+    meta += "\"ok\":true,\"seq\":" + std::to_string((int) seq) + ",";
+    meta += "\"kv_type_k\":\"" + type_k_name + "\",\"kv_type_v\":\"" + type_v_name + "\",";
+    meta += "\"n_ctx\":" + std::to_string((int) g_engine.n_ctx.load()) + ",";
+    if (!note.empty()) {
+        meta += "\"note\":\"" + note + "\",";
+    }
+    meta += "\"layout\":\"f32 rows; per cache: layers in get_layer_ids order, cells in position order, row_len floats per cell; k_off/v_off are float offsets into the .bin files\",";
+    meta += "\"caches\":[" + caches_json + "],";
+    meta += "\"files\":[" + files_json + "],";
+    meta += "\"n_cells_total\":" + std::to_string(n_cells_total) + ",";
+    meta += "\"t_dump_ms\":" + std::to_string((long long) t_dump);
+    meta += "}";
+
+    std::ofstream fm(out_dir + "/meta.json", std::ios::trunc);
+    if (fm) { fm << meta; fm.close(); }
+
+    LOGI("[kv-dump] seq=%d n_cells_total=%lld t=%lldms -> %s",
+         (int) seq, n_cells_total, (long long) t_dump, out_dir.c_str());
+
+    std::string ret = "{\"ok\":true,\"dir\":\"" + out_dir + "\",\"n_cells_total\":" +
+                      std::to_string(n_cells_total) + ",\"files\":[" + files_json + "]}";
+    return utf8_to_jstring(env, ret.c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_dgxspark_tongyilite_InferenceEngine_nativeTopKFromPrompt(
+    JNIEnv *env, jobject,
+    jstring jprompt,
+    jint jtopk
+) {
+    if (!g_engine.is_loaded() || g_engine.context == nullptr) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"no_model_loaded\"}");
+    }
+    const int topk = (jtopk > 0) ? (int) jtopk : 6;
+    const std::string prompt = jstring_to_std(env, jprompt);
+    if (prompt.empty()) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"empty_prompt\"}");
+    }
+
+    // Raw tokenization, add_bos like the completion path. No chat template:
+    // the reference side feeds the same tokens, so top-k comparison is
+    // symmetric (see the header comment above).
+    std::vector<llama_token> tokens = g_engine.tokenize(prompt.c_str(), true);
+    if (tokens.empty()) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"tokenize_failed\"}");
+    }
+
+    const int64_t t0 = ggml_time_ms();
+
+    // Full KV clear: this pass must see exactly the prompt's own cells.
+    llama_memory_seq_rm(llama_get_memory(g_engine.context), 0, 0,
+                        (llama_pos) llama_n_ctx(g_engine.context));
+
+    const int32_t n_batch = llama_n_batch(g_engine.context);
+    llama_batch batch = llama_batch_init(n_batch, 0, 1);
+    std::string error;
+    const int32_t n_prompt = (int32_t) tokens.size();
+    for (int32_t i = 0; i < n_prompt; ) {
+        const int32_t chunk = std::min(n_batch, n_prompt - i);
+        batch.n_tokens = chunk;
+        for (int32_t j = 0; j < chunk; ++j) {
+            batch.token[j]     = tokens[i + j];
+            batch.pos[j]       = i + j;
+            batch.n_seq_id[j]  = 1;
+            batch.seq_id[j][0] = 0;
+            batch.logits[j]    = (i + j == n_prompt - 1) ? 1 : 0;
+        }
+        const int32_t ret = safe_decode(g_engine.context, batch);
+        if (ret != 0) {
+            error = "decode_failed_rc" + std::to_string(ret) + "_at_tok" + std::to_string(i);
+            break;
+        }
+        i += chunk;
+    }
+    llama_batch_free(batch);
+
+    if (!error.empty()) {
+        return utf8_to_jstring(env, ("{\"ok\":false,\"error\":\"" + error + "\"}").c_str());
+    }
+
+    const float * logits = llama_get_logits_ith(g_engine.context, -1);
+    if (logits == nullptr) {
+        return utf8_to_jstring(env, "{\"ok\":false,\"error\":\"no_logits\"}");
+    }
+
+    // Greedy ranking by logit value (no sampling): partial sort of the top-k.
+    const int n_vocab = llama_vocab_n_tokens(g_engine.vocab);
+    std::vector<int> idx(n_vocab);
+    for (int t = 0; t < n_vocab; ++t) idx[t] = t;
+    const int k = std::min(topk, n_vocab);
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                      [&](int a, int b) { return logits[a] > logits[b]; });
+
+    std::string out = "{\"ok\":true,\"n_prompt\":" + std::to_string(n_prompt) + ",\"topk\":[";
+    for (int t = 0; t < k; ++t) {
+        if (t) out += ",";
+        out += "{\"id\":" + std::to_string(idx[t]) +
+               ",\"logit\":" + std::to_string(logits[idx[t]]) + "}";
+    }
+    const int64_t t_prefill = ggml_time_ms() - t0;
+    out += "],\"t_prefill_ms\":" + std::to_string((long long) t_prefill) + "}";
+
+    LOGI("[kv-dump] topKFromPrompt: n_prompt=%d topk=%d t=%lldms",
+         n_prompt, k, (long long) t_prefill);
+    return utf8_to_jstring(env, out.c_str());
 }
 
 } // extern "C"
