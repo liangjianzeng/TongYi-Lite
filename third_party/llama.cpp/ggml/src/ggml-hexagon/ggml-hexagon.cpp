@@ -343,6 +343,19 @@ struct ggml_hexagon_session {
     std::atomic<uint64_t> batch_rsp_seq{0};
     std::atomic<uint32_t> last_error{HTP_STATUS_OK};
 
+    // M1-FIX-005: sticky fastrpc-wall flag. Once fastrpc_mmap fails on this
+    // session (cumulative per-PD VMEM ceiling hit — see SETUP-003/004/005,
+    // D1-002, M1-DIAG-001), every later flush would throw the same
+    // std::runtime_error out of mmap_buffers(). That throw used to escape
+    // ~llama_context (implicitly noexcept, first statement synchronize()) ->
+    // std::terminate -> SIGABRT; a try/catch around llama_free can never catch
+    // it (tombstones 30/31). Instead: record the wall, host-complete the
+    // dropped batch's fences so no waiter spins, and let graph_compute report
+    // GGML_STATUS_FAILED (llama_decode rc<0). Reset on allocate() and on every
+    // graph_compute cache miss — sessions survive unload/load, so a new
+    // workload gets a fresh wall probe.
+    std::atomic<bool> mmap_error{false};
+
     uint64_t                cached_uid = 0;
     std::vector<htp_opnode> cached_nodes;
 
@@ -481,9 +494,13 @@ struct ggml_hexagon_shared_buffer {
     size_t       size()   const { return mem ? mem->size : 0;  }
     int          fd()     const { return mem ? mem->fd   : -1; }
 
-    void mmap() {
-        if (!this->mem)   return;
-        if (this->mapped) return;
+    // M1-FIX-005: returns false on fastrpc_mmap failure instead of throwing, so
+    // the lazy path (mmap_buffers) can record the wall and degrade gracefully.
+    // The construction path (alloc(), pinned) re-throws to keep load-time
+    // fail-fast and measure_max_vmem() probing working.
+    bool mmap() {
+        if (!this->mem)   return true;
+        if (this->mapped) return true;
 
         GGML_ASSERT(!this->pinned || !this->extended);
 
@@ -537,7 +554,10 @@ struct ggml_hexagon_shared_buffer {
             if (!this->pinned) {
                 GGML_LOG_ERROR("ggml-hex: %s possibly out of IOVA space or buffer too large to map; try --no-host / smaller GGML_HEXAGON_MBUF\n", sess->c_name());
             }
-            throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
+            // M1-FIX-005: report the wall instead of throwing. Keeping the
+            // exact message string so log-based triage (and any grep) is
+            // unchanged; callers decide throw-vs-degrade.
+            return false;
         }
 
         HEX_VERBOSE("ggml-hex: %s mapped buffer: base %p size %zu fd %d pinned %u extended %u mode %d\n",
@@ -553,6 +573,8 @@ struct ggml_hexagon_shared_buffer {
         GGML_LOG_INFO("ggml-hex: %s mapped buffer: size %zu MiB fd %d mode %d pinned %d extended %d | mapped now: %u bufs %zu MiB\n",
                 sess->c_name(), size() / (1024 * 1024), fd(), (int) primary, (int) pinned, (int) extended,
                 sess->mapped_count_now, sess->mapped_bytes_now / (1024 * 1024));
+
+        return true;
     }
 
     void unmap() {
@@ -593,7 +615,12 @@ struct ggml_hexagon_shared_buffer {
         HEX_VERBOSE("ggml-hex: %s allocated buffer: base %p size %zu fd %d pinned %d\n", sess->c_name(),
                     (void *) base(), this->size(), fd(), (int) pinned);
         if (this->pinned) {
-            mmap();
+            // M1-FIX-005: construction path keeps failing fast — measure_max_vmem()
+            // and load-time allocations rely on this throw to probe the wall.
+            // (The lazy path degrades gracefully via mmap_buffers().)
+            if (!mmap()) {
+                throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
+            }
         }
     }
 
@@ -1990,6 +2017,51 @@ void ggml_hexagon_session::flush_batch(size_t min_ops) {
     op_batch->sort_buffers();
     this->mmap_buffers();
 
+    // M1-FIX-005: fastrpc wall — the batch could not be mapped, so it never
+    // reaches the DSP. Drop it and HOST-complete every signal fence it holds,
+    // so (a) no event waiter spins forever on a fence the DSP never signals,
+    // and (b) no later ~llama_context::synchronize() re-enters mmap_buffers()
+    // and throws out of the implicitly-noexcept destructor
+    // (std::terminate -> SIGABRT; tombstones 30/31).
+    // last_error stays HTP_STATUS_OK: the DSP never saw this batch, so this is
+    // a host-side wall, not a DSP fault — the GGML_ABORT in synchronize()
+    // remains reserved for genuine DSP errors.
+    // batch_req_seq is NOT incremented: flush_pending() matches req/rsp
+    // sequences and a dropped batch produces no DSP response.
+    if (this->mmap_error.load(std::memory_order_acquire)) {
+        for (unsigned int i = 0; i < op_batch->n_ops; i++) {
+            const htp_opnode & op = op_batch->ops[i];
+            const ggml_tensor * fence_t = nullptr;
+            int32_t seq_i32 = 0;
+            if (op.opcode == HTP_OP_FENCE && op.params[1] != 0 && op.inputs.size() > 0) {
+                // signal fence (enqueue_fence: params[0]=seq, params[1]=wait?0:1;
+                // inputs[0]=fence tensor whose data points at the slot)
+                fence_t = op.inputs[0];
+                seq_i32 = op.params[0];
+            } else if (op.opcode == HTP_OP_CPY_FENCE && op.inputs.size() > 1) {
+                // copy-completion fence (enqueue_cpy: params[0]=seq;
+                // inputs=[src, fence-dummy])
+                fence_t = op.inputs[1];
+                seq_i32 = op.params[0];
+            }
+            // wait-mode fences (params[1]==0) and HTP_OP_MDEV_GROUP (multi-device
+            // only) need no host completion: the op simply never ran.
+            if (fence_t != nullptr && fence_t->data != nullptr) {
+                // Slot layout (make_fence_tensor / DSP-side htp_fence_write):
+                // [0]=seq, [1]=status. Write status first, then seq (release),
+                // matching htp_fence_write's order so a waiter that observes
+                // seq>=target also observes a valid status. HTP_STATUS_OK: the
+                // wall is a host-side condition; the real error surfaces via
+                // llama_decode rc<0, not via fence status.
+                auto * slot = reinterpret_cast<std::atomic<uint32_t> *>(const_cast<void *>(fence_t->data));
+                slot[1].store((uint32_t) HTP_STATUS_OK, std::memory_order_release);
+                slot[0].store((uint32_t) seq_i32,      std::memory_order_release);
+            }
+        }
+        op_batch->reset();
+        return;
+    }
+
     htp_opbatch_req req {};
     dspqueue_buffer dbuf{};
 
@@ -2178,6 +2250,15 @@ void ggml_hexagon_session::enqueue_allreduce(
 extern "C" int __system_property_get(const char * name, char * value);
 
 void ggml_hexagon_session::mmap_buffers() {
+    // M1-FIX-005: sticky wall — once fastrpc_mmap has failed on this session,
+    // stop retrying (the per-PD cumulative ceiling does not move within a
+    // workload). graph_compute turns the flag into GGML_STATUS_FAILED;
+    // flush_batch drops the batch and host-completes its fences. Reset on
+    // allocate() and on graph_compute cache miss (new workload).
+    if (this->mmap_error.load(std::memory_order_acquire)) {
+        return;
+    }
+
     // M1 r5 gate: see the __system_property_get note above.
     static const int skip_host_bulk = [] {
         char v[8] = {0};
@@ -2221,7 +2302,16 @@ void ggml_hexagon_session::mmap_buffers() {
                 ++skipped;
                 continue;
             }
-            sbuf->mmap();
+            if (!sbuf->mmap()) {
+                // M1-FIX-005: fastrpc wall hit. Record it on the buffer's own
+                // session (covers mdev sub-sessions too) and keep iterating:
+                // smaller buffers may still map, and flush_batch drops the
+                // batch host-side once the flag is set.
+                sbuf->sess->mmap_error.store(true, std::memory_order_release);
+                GGML_LOG_ERROR("ggml-hex: %s fastrpc wall hit: %zu MiB buffer (fd %d) failed to map; mapped now: %u bufs %zu MiB - batch will be dropped host-side\n",
+                        sbuf->sess->c_name(), sbuf->size() / (1024 * 1024), sbuf->fd(),
+                        sbuf->sess->mapped_count_now, sbuf->sess->mapped_bytes_now / (1024 * 1024));
+            }
         }
         if (skip_host_bulk) {
             GGML_LOG_WARN("ggml-hex: %s noskbulk=1 — mmap_buffers: %zu non-pinned skipped, %zu mapped; mapped now: %u bufs %zu MiB\n",
@@ -2324,6 +2414,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->batch_req_seq = 0;
     this->batch_rsp_seq = 0;
     this->last_error    = HTP_STATUS_OK;
+    this->mmap_error    = false; // M1-FIX-005: fresh session, fresh wall probe
 
     GGML_LOG_DEBUG("ggml-hex: %s allocating new session : domain %u phys-idx %u virt-idx %u\n", this->name.c_str(), this->domain_id, phys_idx, virt_idx);
 
@@ -2757,6 +2848,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
 
     const bool cache_hit = graph->uid != 0 && sess->cached_uid == graph->uid;
     if (!cache_hit) {
+        // M1-FIX-005: new workload — clear the sticky fastrpc-wall flag so this
+        // load gets a fresh wall probe. Hexagon sessions survive
+        // unload/load (llama_backend_init is once per process), so without
+        // this reset a previous model's wall would silently fail the next
+        // model's first graph too.
+        sess->mmap_error.store(false, std::memory_order_release);
+
         ggml_hexagon_graph_repack(graph, sess);
 
         htp_lower_reset_graph(graph);
@@ -2778,7 +2876,13 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
             }
 
             htp_opnode node(opcode, n);
-            GGML_ASSERT(htp_kparams_solve(sess, node));
+            if (!htp_kparams_solve(sess, node)) {
+                // [P-2 diag 2026-12-24] name the failing node; abort semantics unchanged
+                GGML_ABORT("\nggml-hex: graph-compute kparams-solve failed for node #%d op=%s type=%d shape=(%lld,%lld,%lld,%lld) opcode=%d\n",
+                    i, ggml_op_desc(n), (int) n->type,
+                    (long long) n->ne[0], (long long) n->ne[1], (long long) n->ne[2], (long long) n->ne[3],
+                    (int) opcode);
+            }
             ggml_hexagon_graph_append_opnode(sess, nodes, std::move(node));
         }
 
@@ -2795,7 +2899,11 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
         sess->enqueue_op(node);
     }
 
-    if (sess->last_error > HTP_STATUS_OK) {
+    // M1-FIX-005: report the fastrpc wall as a decode failure (llama_decode
+    // rc<0) instead of letting a throw escape ~llama_context later. Also
+    // catches repeated failures on a cached graph: the sticky flag fails fast
+    // without re-probing the (unchanged) wall.
+    if (sess->last_error > HTP_STATUS_OK || sess->mmap_error.load(std::memory_order_acquire)) {
         return GGML_STATUS_FAILED;
     }
 
@@ -2811,6 +2919,13 @@ static void ggml_backend_hexagon_synchronize(ggml_backend_t backend) {
     sess->flush_sync();
     if (sess->last_error > HTP_STATUS_OK) {
         GGML_ABORT("ggml-hex: %s synchronize failed : dsp-error %s\n", sess->c_name(), status_to_str(sess->last_error));
+    }
+    // M1-FIX-005: the fastrpc wall is host-side (batches dropped, fences
+    // host-completed) — no abort here. The failure surfaces as llama_decode
+    // rc<0; log it once per synchronize for triage.
+    if (sess->mmap_error.load(std::memory_order_acquire)) {
+        GGML_LOG_ERROR("ggml-hex: %s synchronize: fastrpc wall active — pending batch(es) dropped host-side, mapped now: %u bufs %zu MiB\n",
+                sess->c_name(), sess->mapped_count_now, sess->mapped_bytes_now / (1024 * 1024));
     }
 }
 

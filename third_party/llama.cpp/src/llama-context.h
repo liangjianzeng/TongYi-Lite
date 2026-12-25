@@ -538,4 +538,8 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // [dspark 2026-12-24 方向4 P1] hostphase PREP 跨函数计时：process_ubatch 图分支
+    // 结束后置位，graph_compute 在 t_dd0 消耗（-1 = 本步无 PREP 记录）。
+    mutable int64_t hp_prep_t0 = -1;
 };

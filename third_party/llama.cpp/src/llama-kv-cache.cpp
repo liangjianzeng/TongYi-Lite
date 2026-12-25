@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -81,7 +82,21 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer) :
-    model(model), hparams(hparams), v_trans(v_trans),
+    // [tongyi F3 2026-12-24] R-278c invariant: quantized KV forces graph-FA (llama-graph.cpp
+    // build_attn_mha: use_flash_attn |= kv_quantized). The CPU FA kernel requires row-contiguous
+    // V (ggml-cpu/ops.cpp: nbv0 == ggml_type_size(v->type)). The v_trans (non-FA) cache layout
+    // breaks that invariant: build_attn_mha transposes the v_trans view (v = ggml_transpose(v))
+    // and the result has nb[0] = row stride != type_size -> GGML_ASSERT abort at the first FA
+    // graph exec. Callers pass v_trans = !cparams.flash_attn, but hybrid archs (qwen35 family)
+    // force flash_attn OFF at the jni level (tongyilite_jni.cpp fa_hybrid_off), so
+    // kvCacheType=q4_0 + hybrid => v_trans=true cache + forced FA => SIGABRT (小米13 /
+    // qwen3.5-4b-q4_k_m, gl20 probe 2026-12-24 00:16, ops.cpp:9702; the f16 arm never hit it
+    // because kv_quantized=false keeps the non-FA path). Enforce the invariant at the single
+    // point where the layout is chosen: quantized K or V => FA-friendly (non-transposed)
+    // layout regardless of caller intent. f16 KV arms are bit-identical (both types unquantized
+    // => v_trans passes through unchanged).
+    model(model), hparams(hparams),
+    v_trans(v_trans && !ggml_is_quantized(type_k) && !ggml_is_quantized(type_v)),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
@@ -218,6 +233,41 @@ llama_kv_cache::llama_kv_cache(
             buft = ggml_backend_dev_buffer_type(dev);
 
             dev_name = ggml_backend_dev_name(dev);
+        }
+
+        // [M0 seat-verify 2026-12-25] P-1 判决（L191）：降档① NPU verify 席的共享 KV
+        // 载体 = HTP HOST buft（rpcmem dma-buf，is_host=true）。实测依据：X_HOST 一次性
+        // Δ 311-413µs（NKVC=8/2048）≤1ms、稳态 Δ≈0（med -4.1µs）、ONE_SHOT_FEASIBLE ×3；
+        // X_OCL 每 token 911µs 是 host-buft 载体要避开的东西。env 级钩子：席开启时产品
+        // ctx 的 KV 全层落 HTP host buft——verify/MTP/dspark 诸 ctx 经 ctx_other 共享的
+        // 就是这组张量。T1（产品 ctx GPU 访问 host-buft KV 的调度行为）是 M0 验收闭合点，
+        // 此处只钉载体，不预判调度归属。
+        static const ggml_backend_buffer_type_t seat_host_buft = [] {
+            const char * e = std::getenv("TONGYILITE_VERIFY_NPU_SEAT");
+            if (!e || e[0] != '1') {
+                return static_cast<ggml_backend_buffer_type_t>(nullptr);
+            }
+            for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+                ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+                const char * dn = dev ? ggml_backend_dev_name(dev) : nullptr;
+                if (!dn) {
+                    continue;
+                }
+                // 设备名判据与 JNI 侧一致（tongyilite_jni.cpp hexagon_dev 发现段）。
+                if (strstr(dn, "HTP") != nullptr || strstr(dn, "Hexagon") != nullptr) {
+                    ggml_backend_buffer_type_t hb = ggml_backend_dev_host_buffer_type(dev);
+                    if (hb) {
+                        return hb;
+                    }
+                }
+            }
+            LLAMA_LOG_WARN("%s: TONGYILITE_VERIFY_NPU_SEAT=1 but no HTP host buft found "
+                           "-> KV stays on the default buft\n", __func__);
+            return static_cast<ggml_backend_buffer_type_t>(nullptr);
+        }();
+        if (seat_host_buft) {
+            buft     = seat_host_buft;
+            dev_name = "HTP-HOST(P-1 carrier)";
         }
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
@@ -1148,10 +1198,25 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 }
 
 void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
-    // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
-    if (other) {
-        return;
-    }
+    // [seat-KV-share v4 2026-12-24] TAG_KV_CACHE_SHARE_CELLS: the old no-op gate
+    // (if (other) return;) assumed a shared cache never decodes independently --
+    // 'other' (the product ctx) was supposed to drive all cell bookkeeping.
+    // The NPU verify-seat design breaks that assumption: verify batches are
+    // decoded ON the seat, so the seat's own apply_ubatch must write the shared
+    // cells (v_cells is shared via v_cells_impl ctor ref; find_slot already
+    // reads them ungated). With the gate, the seat's decode wrote K/V data
+    // (shared tensors) but left the shared cell table at the product's prefill
+    // state -> next seat init saw X = seq_pos_max = prefill-only while Y = X+1
+    // (run4: X=18/Y=21 at iter-2, llama-batch.cpp:504-512). Removing the gate
+    // makes the seat's writes advance the shared table in lockstep (18->19/20,
+    // 20->21/22, ...). Scope note: after the v2 same-model gate in llama-model.cpp
+    // only the verify seat has other != nullptr; GEMMA4/EAGLE3/DFLASH drafts
+    // (arch mismatch) get other == nullptr and never reach this branch change.
+    // The seat's seq_rm/seq_add/seq_keep/seq_div/seq_cp/update no-ops are left
+    // untouched: the jni drives rollback on the product ctx (:3612) and draft
+    // ctx (:3442/:3617), never on the seat; apply_ubatch's internal purge
+    // seq_rm (:1282) cannot fire in the monotone spec loop (no re-decode of an
+    // occupied position).
 
     // keep track of the max sequence position that we would overwrite with this ubatch
     // for non-SWA cache, this would be always empty
@@ -1299,6 +1364,13 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+// [M1 D2 2026-12-28] mirror of get_k_storage for the V storage (D2 KV dump).
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {

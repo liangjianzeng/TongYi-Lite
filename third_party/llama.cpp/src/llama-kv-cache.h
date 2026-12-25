@@ -168,6 +168,9 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    // [M1 D2 2026-12-28] V-side twin of get_k_storage — the D2 per-layer KV dump
+    // (tongyilite_jni.cpp nativeDumpKvCache) reads both storages per layer.
+    ggml_tensor * get_v_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -209,6 +212,12 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    // [tongyi F3 2026-12-24] V storage layout selector, for the D2 KV dump (nativeDumpKvCache):
+    // true  = transposed (non-FA) layout - the storage holds V[pos][embd] at linear
+    //         pos + embd*kv_size, so a "position row" must be read strided (stride kv_size);
+    // false = FA-friendly layout - each storage row (nb[1] stride) is a contiguous position row.
+    bool is_v_trans() const { return v_trans; }
 
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;

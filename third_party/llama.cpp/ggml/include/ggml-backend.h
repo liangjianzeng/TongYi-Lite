@@ -482,6 +482,120 @@ extern "C" {
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
 
+    // [dspark 2026-12-23 leg-2 census] per-caller ggml_backend_synchronize census.
+    // Charter: docs/立项_dspark正收益闭环_20261223.md §2 (leg ②, ~148 syncs/tok 归因).
+    // Gate: GGML_SYNC_CENSUS=1 (default off = zero perturbation). Each wrapped site
+    // times ONLY its own synchronize call (wall us via ggml_time_us, 口径三条①).
+    // Sites are mutually non-nesting, so sum(us) = total host sync wall per window.
+    // llama_context dumps per-step deltas as one "[census] ... TOTAL n=.. us=.."
+    // ERROR line per step; the first window includes prefill (baseline).
+#define GGML_SYNC_CENSUS_MAX 20
+
+    enum ggml_sync_census_site {
+        GGML_SC_SET_ASYNC_FB     = 0,  // ggml-backend.cpp:469  set_tensor_async fallback
+        GGML_SC_GET_ASYNC_FB     = 1,  // ggml-backend.cpp:483  get_tensor_async fallback
+        GGML_SC_GRAPH_COMPUTE    = 2,  // ggml-backend.cpp:830  ggml_backend_graph_compute
+        GGML_SC_COPY_SRC         = 3,  // ggml-backend.cpp:953  tensor_copy_async sync src
+        GGML_SC_COPY_DST         = 4,  // ggml-backend.cpp:954  tensor_copy_async sync dst
+        GGML_SC_REALLOC          = 5,  // ggml-backend.cpp:2230 sched graph realloc drain
+        GGML_SC_INPUT_IMM        = 6,  // ggml-backend.cpp:2294 user-input immediate copy
+        GGML_SC_INPUT_PRE        = 7,  // ggml-backend.cpp:2305 pre-overwrite wait
+        GGML_SC_SYNC_COPY_SRC    = 8,  // ggml-backend.cpp:2318 sync-copy fallback src
+        GGML_SC_SYNC_COPY_DST    = 9,  // ggml-backend.cpp:2323 sync-copy fallback dst
+        GGML_SC_SPLIT_BOUNDARY   = 10, // ggml-backend.cpp:2430 split boundary (no event)
+        GGML_SC_HOST_READ_PEND   = 11, // ggml-backend.cpp:2444 host_read_pending drain
+        GGML_SC_FORCE_SPLIT_SYNC = 12, // ggml-backend.cpp:2472 GGML_SCHED_FORCE_SPLIT_SYNC
+        GGML_SC_CALLBACK_EVAL    = 13, // ggml-backend.cpp:2498 per-node-range eval path
+        GGML_SC_SCHED_SYNCHRONIZE= 14, // ggml-backend.cpp:2804 sched_synchronize per-backend
+        GGML_SC_SPLIT_MOE_IDS    = 15, // llama-context.cpp:3350 split-MoE ids readback
+        GGML_SC_MOE_CACHE_SEL    = 16, // llama-moe-cache.cpp:907 moe-cache sel readback
+    };
+
+    GGML_API int       ggml_sync_census_cnt[GGML_SYNC_CENSUS_MAX];
+    GGML_API long long ggml_sync_census_us[GGML_SYNC_CENSUS_MAX];
+
+    GGML_API bool ggml_sync_census_on(void);
+    GGML_API void ggml_sync_census_note(int site, long long us);
+    GGML_API void ggml_sync_census_step_dump(void);
+
+    // [dspark 2026-12-24 方向4 P1] per-token host-phase wall timer (GGML_HOSTPHASE=1).
+    // Charter: docs/立项_方向4宿主建图桶_20261224.md §2 (P1 前提腿：拆 27-30ms 宿主桶).
+    // Gate: GGML_HOSTPHASE=1 (default off = zero perturbation, census 同模式).
+    // 口径：BUILD/PREP/SCHED_*/COPY/SUBMIT/SPLIT_SYNC = CPU 侧墙时相位（ggml_time_us wall）；
+    // SCHED_SPLITS 是父相位（≈ COPY+SUBMIT+SPLIT_SYNC，判卷时防双计）；REUSE/REBUILD 是
+    // 纯计数位（us 恒 0），回答「decode 每 tok 是否真重建图」（process_ubatch can_reuse 分支）。
+    // llama_context 在每 step dump 一行 "[hostphase] ... TOTAL n=.. us=.."（ERROR 级）。
+#define GGML_HOSTPHASE_MAX 12
+
+    enum ggml_hostphase_site {
+        GGML_HP_BUILD       = 0,  // llama-context.cpp process_ubatch 重建分支 model.build_graph
+        GGML_HP_PREP        = 1,  // process_ubatch 分支后 → graph_compute t_dd0（跨函数成员计时）
+        GGML_HP_SCHED_RESET = 2,  // ggml-backend.cpp sched_graph_compute_async 的 reset 分支
+        GGML_HP_SCHED_ALLOC = 3,  // ggml_backend_sched_alloc_graph 函数体（覆盖 :1929/:2846 两调用点）
+        GGML_HP_SCHED_SPLITS= 4,  // ggml_backend_sched_compute_splits 全程（父相位）
+        GGML_HP_COPY        = 5,  // compute_splits 两个输入拷贝循环（CPU 侧拷贝派发）
+        GGML_HP_SUBMIT      = 6,  // compute_splits 的 ggml_backend_graph_compute_async（CPU 提交）
+        GGML_HP_SPLIT_SYNC  = 7,  // split 边界 / host_read_pend 同步等（归 GPU 等待侧判卷）
+        GGML_HP_REUSE       = 8,  // 计数：process_ubatch 图复用分支命中
+        GGML_HP_REBUILD     = 9,  // 计数：process_ubatch 图重建分支命中
+        GGML_HP_BUILD_RSV   = 10, // graph_reserve 的 build_graph（prefill/encode 路径，非 decode）
+    };
+
+    GGML_API int       ggml_hostphase_cnt[GGML_HOSTPHASE_MAX];
+    GGML_API long long ggml_hostphase_us[GGML_HOSTPHASE_MAX];
+
+    GGML_API bool ggml_hostphase_on(void);
+    GGML_API void ggml_hostphase_note(int site, long long us);
+    GGML_API void ggml_hostphase_step_dump(void);
+
 #ifdef  __cplusplus
 }
+
+#define GGML_SYNC_CENSUS_WRAP(site, call) \
+    do { \
+        if (ggml_sync_census_on()) { \
+            const int64_t ggml_sc_t0_ = ggml_time_us(); \
+            call; \
+            ggml_sync_census_note((site), (long long)(ggml_time_us() - ggml_sc_t0_)); \
+        } else { \
+            call; \
+        } \
+    } while (0)
+#else
+#define GGML_SYNC_CENSUS_WRAP(site, call) \
+    do { \
+        if (ggml_sync_census_on()) { \
+            int64_t ggml_sc_t0_ = ggml_time_us(); \
+            call; \
+            ggml_sync_census_note((site), (long long)(ggml_time_us() - ggml_sc_t0_)); \
+        } else { \
+            call; \
+        } \
+    } while (0)
+#endif
+
+// [dspark 2026-12-24 方向4 P1] 单调用计时包装（census WRAP 同模式，独立门）。
+// 多语句区域（PREP 跨函数、COPY 双循环）不用本宏，直接 ggml_hostphase_on()/note()。
+#ifdef  __cplusplus
+#define GGML_HOSTPHASE_WRAP(site, call) \
+    do { \
+        if (ggml_hostphase_on()) { \
+            const int64_t ggml_hp_t0_ = ggml_time_us(); \
+            call; \
+            ggml_hostphase_note((site), (long long)(ggml_time_us() - ggml_hp_t0_)); \
+        } else { \
+            call; \
+        } \
+    } while (0)
+#else
+#define GGML_HOSTPHASE_WRAP(site, call) \
+    do { \
+        if (ggml_hostphase_on()) { \
+            int64_t ggml_hp_t0_ = ggml_time_us(); \
+            call; \
+            ggml_hostphase_note((site), (long long)(ggml_time_us() - ggml_hp_t0_)); \
+        } else { \
+            call; \
+        } \
+    } while (0)
 #endif

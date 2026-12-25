@@ -2063,7 +2063,8 @@ static bool htp_kparams_solve_set_rows(
     const struct ggml_tensor * src1 = op->src[1];
     const struct ggml_tensor * dst  = op->src[2] ? op->src[2] : op;
 
-    if (dst->type == GGML_TYPE_Q8_0 && src0->ne[0] < 32) {
+    // q8_0/q4_0 dst rows must hold at least one full 32-elem block
+    if ((dst->type == GGML_TYPE_Q8_0 || dst->type == GGML_TYPE_Q4_0) && src0->ne[0] < 32) {
         return false;
     }
     if (src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_F16) {
@@ -2072,7 +2073,10 @@ static bool htp_kparams_solve_set_rows(
     if (src1->type != GGML_TYPE_I32 && src1->type != GGML_TYPE_I64) {
         return false;
     }
-    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_Q8_0) {
+    // q4_0 dst: SET_ROWS kernel added 2026-12-23 (set-rows-ops.c + hvx-quant.h,
+    // bit-exact vs quantize_row_q4_0_ref); enables the q4_0-KV D2 arm.
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 &&
+        dst->type != GGML_TYPE_Q8_0 && dst->type != GGML_TYPE_Q4_0) {
         return false;
     }
 

@@ -4023,6 +4023,68 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     } else {
                         GGML_ASSERT(!hparams.is_swa_any());
 
+                        // [seat-KV-share 2026-12-24, M0 L194] The plain path used
+                        // to drop params_mem.mem_other (filled by llama-context.cpp
+                        // :530 from cparams.ctx_other) and hardcode nullptr here,
+                        // so a ctx_other seat context (verify-seat,
+                        // tongyilite_jni.cpp :1999 "share product KV") got fully
+                        // independent cells + K/V tensors + seq_pos. Only the
+                        // GEMMA4_ASSISTANT ISWA branch (:3976-4004) forwarded
+                        // mem_other — the jni comment at :1880 ("ctx_other 继承仅
+                        // GEMMA4_ASSISTANT 有") records the same gap from the app
+                        // side. M0 seat-on arm consequences (both trace to this):
+                        //  (a) position desync — seat verify wrote cells 19,20
+                        //      into its own table; the product rollback
+                        //      seq_rm(context,20,-1) never reached them;
+                        //      iteration-2 verify saw X=20 Y=20 against the
+                        //      Y=X+1 rule (llama-batch.cpp:499) -> "failed to
+                        //      initialize batch", llama_decode ret=-1.
+                        //  (b) logits divergence — seat attention read its own
+                        //      zero-filled KV (prefill wrote product tensors
+                        //      only) -> garbage logits, t0 = id 5 = dspark
+                        //      mask_token_id.
+                        // Fix: forward mem_other + identity layer share when this
+                        // cache keeps the full layer set (no filter/reuse), so
+                        // cell-table sharing (llama-kv-cache.cpp:103-115) and
+                        // K/V tensor sharing (:191-207) both engage — the same
+                        // mechanism GEMMA4_ASSISTANT uses. Rollback stays with
+                        // the product ctx (seat seq_rm no-ops, :489-491); the
+                        // jni never seq_rms verify_ctx and need not.
+                        //
+                        // [seat-KV-share v2 2026-12-24] v1 over-shared: the
+                        // dspark draft ctx ALSO carries ctx_other (jni :1916
+                        // "mirror target hidden states") and goes through this
+                        // plain path (DFlash swa NONE; the STANDARD setters at
+                        // dspark.cpp :44/:69 belong to the DSV4 / Mistral-
+                        // Large-4 loaders only). Unconditional v1 sharing made
+                        // the spec driver's mirror prefill collide with the
+                        // product-populated shared table: the mirror batch on
+                        // ctx_dft starts at Y=0 while shared seq_pos max is
+                        // X=18 -> "failed to initialize batch" (X=18/Y=0 vs
+                        // the Y=X+1 rule, llama-batch.cpp:499) -> "[ERROR: MTP
+                        // process failed]". The draft is a DIFFERENT model
+                        // (LLM_ARCH_DFLASH vs the product arch; F16 cache by
+                        // design — jni :1919-1922 "Do NOT inherit the target's
+                        // Q4_0 setting") and must keep its own cells. Gate on
+                        // same-model: arch + n_layer + KV head geometry. The
+                        // verify seat is the only plain-path ctx_other user
+                        // whose model matches (second load of the same
+                        // product GGUF, jni :1983-1995; type_k/v follow the
+                        // product, jni :2002-2003).
+                        bool share_kv =
+                                params.mem_other != nullptr && !filter && !reuse;
+
+                        if (share_kv) {
+                            const llama_model * model_other = llama_get_model(cparams.ctx_other);
+
+                            share_kv = model_other != nullptr &&
+                                    model_other->arch == arch &&
+                                    model_other->hparams.n_layer()     == hparams.n_layer() &&
+                                    model_other->hparams.n_head_kv()   == hparams.n_head_kv() &&
+                                    model_other->hparams.n_embd_head_k() == hparams.n_embd_head_k() &&
+                                    model_other->hparams.n_embd_head_v() == hparams.n_embd_head_v();
+                        }
+
                         res = new llama_kv_cache(
                                 *this,
                                 params.no_alloc,
@@ -4036,10 +4098,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                 cparams.n_seq_max,
                                 hparams.n_swa,
                                 hparams.swa_type,
-                                nullptr,
+                                share_kv ? params.mem_other : nullptr,
                                 filter,
-                                nullptr,
-                                nullptr);
+                                reuse,
+                                share_kv ? [](int32_t il) { return il; } : nullptr);
                     }
                 }
             }

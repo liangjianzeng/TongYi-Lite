@@ -2173,6 +2173,7 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_mul_mat_id_iq3_xxs_f32_tiled = nullptr;    // [tongyi R8 2026-12-17] token-tiled 版（prefill 战役）
     // [tongyi R9 2026-12-17] gemm 家族移植三件套（台账 R8-TILED 定罪→R9 移植）
     cl_kernel kernel_gemm_moe_iq3_xxs_f32 = nullptr;
+    cl_kernel kernel_gemm_moe_iq3_xxs_f32_ragfix = nullptr;  // [tongyi P4 2026-12-24] ragged 精确列变体核（A/B：GGML_OPENCL_MOE_GEMM_RAGFIX=1，线B L164 GO 分支）
     cl_kernel kernel_moe_i3x_tilebase = nullptr;
     cl_kernel kernel_moe_i3x_scatter = nullptr;
     // 权重三平面 side-table（pool 零侵入：不动 tensor->extra）
@@ -8509,6 +8510,10 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #endif
         cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_gemm_i3x.c_str(), i3x_g_opts.c_str());
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq3_xxs_f32 = clCreateKernel(prog, "kernel_gemm_moe_iq3_xxs_f32", &err), err));
+        // [tongyi P4 2026-12-24] ragfix 变体核同 program 第二核（n_active 精确列 +
+        // 单列路径 + 写守卫，dst 位等价预期）。一 build 双核运行时切换：派发侧
+        // GGML_OPENCL_MOE_GEMM_RAGFIX=1 才走；缺核（soft-adreno 创建失败）回落基核。
+        CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq3_xxs_f32_ragfix = clCreateKernel(prog, "kernel_gemm_moe_iq3_xxs_f32_ragfix", &err), err));
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
         GGML_LOG_CONT(".");
     }
@@ -38397,6 +38402,13 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
             const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
             return e ? atoi(e) : 64;
         }();
+        // [tongyi P4 2026-12-24] ragfix A/B 闸（线B L164 GO 分支）：=1 选 ragfix 核
+        // （skip_gran=1 精确列 + n_active==1 单列路径 + 写守卫）；默认 0 = 基核
+        // （skip=8）= 生产不变。进程内 static 闩（probe 每臂一进程，env 逐进程设）。
+        static const bool i3_gemm_ragfix = [] {
+            const char * e = getenv("GGML_OPENCL_MOE_GEMM_RAGFIX");
+            return e && e[0] == '1';
+        }();
         if (i3_gemm_en && i3_tok >= i3_gemm_min_tok && (i3_M % 64) == 0 &&
                 // [app 审计定罪手术 2026-12-18 深夜] app 双跑审计 [GEMM-AUDIT]：44/44
                 // 全中 ffn_down 形 K=512/M=2048 u16（NMSE 2.5~9.8，bad1e-2 ~39万/52万），
@@ -38428,9 +38440,9 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
             {
                 static std::set<std::tuple<int,int,int>> seen_act;
                 if (seen_act.emplace(i3_K, i3_M, (int)i3_tok).second) {
-                    GGML_LOG_INFO("%s: [R9-GEMM] ACTIVE K=%d M=%d E=%d tok=%lld cols=%lld min_tok=%d\n",
+                    GGML_LOG_INFO("%s: [R9-GEMM] ACTIVE K=%d M=%d E=%d tok=%lld cols=%lld min_tok=%d ragfix=%d\n",
                         __func__, i3_K, i3_M, i3_E, (long long)i3_tok, (long long)i3_cols,
-                        i3_gemm_min_tok);
+                        i3_gemm_min_tok, i3_gemm_ragfix ? 1 : 0);
                 }
             }
             const cl_ulong i3_raw_nb = (cl_ulong)i3_E * i3_M * i3_K / 256 * 98;
@@ -38751,9 +38763,27 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                 }
                 // 6) gemm 主核
                 {
-                    cl_kernel k = backend_ctx->kernel_gemm_moe_iq3_xxs_f32; cl_uint ka = 0;
+                    // [tongyi P4 2026-12-24] RAGFIX A/B：=1 且 ragfix 核在 → 选 ragfix
+                    // （skip_gran=1 精确列；n_active==1 单列路径省 8× FMA 浪费）。
+                    // 缺核回落基核（skip 随核走，防参数-核错位）。一次性日志 = 臂选择
+                    // 诚实痕迹（probe AUDIT=0 环境下唯一选臂证据）。
+                    cl_kernel k = backend_ctx->kernel_gemm_moe_iq3_xxs_f32;
+                    cl_uint skip = 8;
+                    if (i3_gemm_ragfix && backend_ctx->kernel_gemm_moe_iq3_xxs_f32_ragfix) {
+                        k = backend_ctx->kernel_gemm_moe_iq3_xxs_f32_ragfix;
+                        skip = 1;
+                    }
+                    static bool i3_ragfix_logged = false;
+                    if (i3_gemm_ragfix && !i3_ragfix_logged) {
+                        i3_ragfix_logged = true;
+                        GGML_LOG_INFO("%s: [R9-GEMM] RAGFIX env=1 selected=%s skip=%u\n",
+                                __func__,
+                                (k == backend_ctx->kernel_gemm_moe_iq3_xxs_f32_ragfix)
+                                    ? "ragfix" : "baseline(fallback)", skip);
+                    }
+                    cl_uint ka = 0;
                     const cl_uint K_u = (cl_uint)i3_K, M_u = (cl_uint)i3_M;
-                    const cl_uint ragged = 1, skip = 8;
+                    const cl_uint ragged = 1;
                     CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i3_raw_sub));
                     CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &i3_grid_img));
                     CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),  &s1_img));
