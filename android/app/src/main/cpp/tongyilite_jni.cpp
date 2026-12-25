@@ -1998,7 +1998,8 @@ struct InferenceEngine {
                     // rank=1 reclaimKb=5.75GiB）。故 seat 自行开启 split-MoE
                     // in-place 形态：moe_experts_path 指向同一整包（llama-moe-slot
                     // in-place fallback 从 gguf 张量表合成专家条目，
-                    // minicpm5-moe.cpp:42-44），moe_slot_bank 从 MemAvailable 倒推
+                    // minicpm5-moe.cpp:42-44），moe_slot_bank 确定性 4k
+                    // （[L208 seatfix]，倒推漂移已废，见块内注）
                     // -> seat 常驻只剩 trunk（整包 dense 份额 ~1.2GiB），专家按需
                     // preadv 进 slot。verify 批量在席上 = trunk(HTP) + 专家(CPU bank
                     // 按需) = 腿 A 形态；GPU 专家腿（R-a/S7）属迭代二。
@@ -2008,26 +2009,35 @@ struct InferenceEngine {
                     if (!prod_split) {
                         const int k_exp_seat = std::max(1, llama_model_n_expert_used(model));
                         const int n_exp_seat = std::max(1, llama_model_n_expert(model));
-                        // bank 边际成本实测 ~1.22 MiB/槽（27 MoE 层，bank=64 ->
-                        // prefill 段 78 MiB，_bench/k90_smoff_result.txt）；取整
-                        // 2 MiB/槽保守折（含 decode 窗口摊薄）。满槽 n_expert=160
-                        // 也才 ~320 MiB——内存瓶颈是 trunk 那份常驻，不是 bank。
-                        const int64_t per_slot = 2LL << 20;
+                        // [L208 seatfix] bank 确定性 = 4k，MemAvailable 降级为仅日志。
+                        // 旧倒推随 MemAvailable 漂移 bank 64<->160（L205 实锤：
+                        // avail=2.18GB -> budget=420MiB -> 210 -> 钳满槽 160）：verify 批量
+                        // 宽 n_draft+1=8 行 + pf=off（产品配方块门在 split_moe_wanted，
+                        // smartMoe=0 席错过）＝L205 乱码角落；干净角落（L207）=
+                        // bank 64 / n_draft 1 / pf 8。bank 边际成本实测 ~1.22 MiB/槽
+                        // （_bench/k90_smoff_result.txt），64 槽 ~78MiB——内存瓶颈是
+                        // trunk 常驻，不是 bank。
+                        int seat_bank = 4 * k_exp_seat;
+                        if (seat_bank > n_exp_seat) seat_bank = n_exp_seat;
                         const int64_t avail = read_mem_available_bytes();
-                        int seat_bank = 4 * k_exp_seat;   // 兜底：容得下 n_draft>=1
-                        if (avail > 0) {
-                            const int64_t trunk_est = 1300LL << 20;  // dense 份额保守
-                            const int64_t headroom  = 512LL << 20;
-                            const int64_t budget = avail - trunk_est - headroom;
-                            if (budget > 0) seat_bank = (int)(budget / per_slot);
-                        }
-                        if (seat_bank < 4 * k_exp_seat) seat_bank = 4 * k_exp_seat;
-                        if (seat_bank > n_exp_seat)     seat_bank = n_exp_seat;
                         vparams.moe_experts_path = model_path;   // in-place：整包自身即专家表
                         vparams.moe_slot_bank    = seat_bank;
+                        // [L208 seatfix] 席 in-place 注入 L207 验净配方：产品配方块
+                        // （:749）门在 split_moe_wanted（产品 manifest），smartMoe=0 席
+                        // 此前恒 pf=off。minicpm5 同配方＝纯 LOOKAHEAD_PREFETCH=8、
+                        // DECODE_WINDOW off（S13；minicpm5 K40 二分 2026-12-05）。必须在
+                        // 二次 load（:2048）前 setenv——lookahead.init() 在模型加载期
+                        // 读 env。显式外传不覆盖（同 :782 纪律）。
+                        if (strstr(model_path, "minicpm5") != nullptr
+                                && !getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH")) {
+                            setenv("LLAMA_MOE_LOOKAHEAD_PREFETCH", "8", 1);
+                            LOGI("verify-seat: in-place prefetch recipe injected (minicpm5): "
+                                 "LOOKAHEAD_PREFETCH=8, DECODE_WINDOW off (S13)");
+                        }
                         LOGI("verify-seat: product NOT split (smartMoe=0) -> seat in-place "
-                             "split-moe: experts=<full gguf> bank=%d (n_exp=%d k=%d) "
-                             "avail=%.2fGB -> seat resident = trunk only (~1.2GiB), "
+                             "split-moe: experts=<full gguf> bank=%d (n_exp=%d k=%d, "
+                             "deterministic 4k; avail=%.2fGB log-only) "
+                             "-> seat resident = trunk only (~1.2GiB), "
                              "experts on-demand slot bank",
                              seat_bank, n_exp_seat, k_exp_seat,
                              (double)avail / 1073741824.0);
