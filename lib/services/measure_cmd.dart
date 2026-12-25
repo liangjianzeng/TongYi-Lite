@@ -38,6 +38,7 @@ import '../providers/index.dart'
         chatNotifierProvider,
         conversationsProvider,
         currentConversationIdProvider,
+        inferenceServiceProvider,
         modelManagerProvider;
 // settingsProvider 在 settings_provider.dart 定义、index.dart 未 re-export（上轮
 // 判例：只加 show 不加 import = 静默 invisible，编译才炸）——直接具名导入。
@@ -57,6 +58,16 @@ const String kMeasureDir = '/storage/emulated/0/TongYiLite';
 /// [nonce] 可选（同日抗重放闸）：App 原样回填 ack；宿主机只认 nonce 匹配的 ack——
 /// sdcardfs 对 adb push 与 App 读是两个缓存视图，残留同名 tag 文件会被 App
 /// 回放（2026-11-29 K40 判例），nonce 是唯一可靠的「这 ack 属于我这条命令」判据。
+///
+/// [M1 D2 2026-12-28] D2 精度门字段（缺省全关 = 旧行为逐字节不变）：
+///   "dumpKv":true   ⇒ 本发成功后把当前序列逐层 K/V（f32 反量化）dump 到
+///                     $kMeasureDir/kv_dump/<tag>/（kv_<cache>_{k,v}.bin + meta.json），
+///                     原生状态 JSON 入 ack.dumpKv。配 maxTokens=1 + temp=0 用。
+///   "topK":N        ⇒ 另跑独立 prefill 通道，首 token logits top-N 入 ack.topK
+///                     （裸 tokenize、无 chat 模板；此通道清 KV，随后自动
+///                     resetContext 恢复干净状态）。
+///   "kvCacheType"   ⇒ 'q4_0'|'q8_0'|'f16' 覆盖 KV 精度（D2 参照臂 = f16），
+///                     走官方 setter 持久化 + 强制重载。
 const String kMeasureCmdPath = '$kMeasureDir/measure_cmd.json';
 
 /// App 写回的回执文件（字段见 [_writeAck]）。
@@ -256,7 +267,26 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     final glOverride = glParsed != null && glParsed >= 0;
     measureGpuLayersOverride = glOverride ? glParsed : null;
     if (glOverride) debugPrint('[measure] gpuLayers override=$glParsed');
-    if (dsparkOverride || smartMoeOverride || ctxOverride) {
+    // [M1 D2 2026-12-28] dumpKv/topK: D2 精度门测量口。dumpKv=true ⇒ 本发成功后
+    // 把当前序列逐层 K/V（f32 反量化）+ meta.json dump 到 kMeasureDir/kv_dump/<tag>/；
+    // topK=N ⇒ 另跑 nativeTopKFromPrompt，首 token logits top-N 入 ack。执行序：
+    // send → dump → topK → resetContext（下一条命令的干净状态）。D2 对比命令配
+    // maxTokens=1 + temp=0（两臂 KV = prompt cell + 首生成 token cell）。
+    // 缺省 = 旧行为逐字节不变。
+    final dumpKv = cmd['dumpKv'] == true || '${cmd['dumpKv']}' == '1';
+    final topKParsed = int.tryParse((cmd['topK'] ?? '').toString().trim());
+    final topK = (topKParsed != null && topKParsed > 0) ? topKParsed : 0;
+    // kvCacheType 覆盖（'q4_0'|'q8_0'|'f16'）：D2 参照臂 = f16-KV。走官方 setter
+    // 持久化（与 UI 手拨逐字节同语义），强制重载后生效。缺省 = 跟随用户设置。
+    final kvRaw = (cmd['kvCacheType'] ?? '').toString().trim().toLowerCase();
+    final kvOverride = kvRaw == 'q4_0' || kvRaw == 'q8_0' || kvRaw == 'f16';
+    if (kvOverride) {
+      final sp = ref.read(settingsProvider.notifier);
+      await sp.ensureLoaded();
+      await sp.setKvCacheType(kvRaw);
+      debugPrint('[measure] kvCacheType override=$kvRaw');
+    }
+    if (dsparkOverride || smartMoeOverride || ctxOverride || kvOverride) {
       // flushForTest 标注 @visibleForTesting；测量口非测试代码，显式忽略该 lint。
       // ignore: invalid_use_of_visible_for_testing_member
       await ref.read(settingsProvider.notifier).flushForTest();
@@ -264,7 +294,9 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     }
     debugPrint('[measure] cmd tag=$tag nonce=$nonce model=$modelId '
         'promptChars=${prompt.length} timeoutMs=$timeoutMs '
-        'backend=${backendOverride ?? '(settings)'}');
+        'backend=${backendOverride ?? '(settings)'} '
+        'dumpKv=$dumpKv topK=$topK '
+        'kvCacheType=${kvOverride ? kvRaw : '(settings)'}');
     // 命令读到手立即删文件（消费一次即失效）：不删的话，残留命令在本进程任何
     // 重启/下一轮都会被重放；也断掉「宿主机 push 新命令但 App 读到 sdcardfs
     // 陈旧缓存」时旧命令被二次消费的路（2026-11-29 K40 判例）。
@@ -280,6 +312,9 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     int? tLoadDone;
     int? tSendReturn;
     int? tFirstToken; // [测量口] 首 token 到达时戳（prefill 判据）
+    // [M1 D2 2026-12-28] D2 精度门测量产物（原生状态 JSON 字符串；null=未请求/失败）。
+    String? dumpKvResult;
+    String? topKResult;
     try {
       if (modelId.isEmpty) {
         error = 'missing_model_id';
@@ -293,7 +328,7 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         final loaded =
             await _loadModel(modelId, deadline,
                 backendOverride: backendOverride,
-                forceReload: dsparkOverride || smartMoeOverride || ctxOverride || glOverride);
+                forceReload: dsparkOverride || smartMoeOverride || ctxOverride || glOverride || kvOverride);
         if (loaded == null) {
           error = 'load_timeout';
         } else if (!loaded) {
@@ -325,6 +360,33 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
                 // 设备 greedy 前缀 vs 宿主 golden（argmax 签名）。全量响应可达数 KB，
                 // 截前 500 字符足够 32-token 判决窗；null 安全。
                 responsePreview = resp.length > 500 ? resp.substring(0, 500) : resp;
+                // [M1 D2 2026-12-28] D2 精度门测量：dump → topK → 恢复干净状态。
+                // 顺序要紧：dump 读本发的 KV（prompt + 生成 cell）；topK 清 KV 重
+                // prefill；resetContext 恢复引擎记账，下一条命令从干净状态起跑。
+                // 失败只记账（结果留 null），绝不污染 ack 的 ok/error。
+                if (dumpKv || topK > 0) {
+                  try {
+                    final svc = ref.read(inferenceServiceProvider);
+                    if (dumpKv) {
+                      final dumpDir =
+                          '$kMeasureDir/kv_dump/${tag.isEmpty ? 'untagged' : tag}';
+                      // 清掉同 tag 的旧 dump（层数/缓存构成可能跨命令不同）。
+                      try {
+                        final d = Directory(dumpDir);
+                        if (d.existsSync()) d.deleteSync(recursive: true);
+                      } catch (_) {}
+                      dumpKvResult = await svc.dumpKvCache(dumpDir);
+                      debugPrint('[measure] dumpKv -> $dumpKvResult');
+                    }
+                    if (topK > 0) {
+                      topKResult = await svc.topKFromPrompt(prompt, topK: topK);
+                      debugPrint('[measure] topK -> $topKResult');
+                    }
+                    await svc.resetContext();
+                  } catch (e) {
+                    debugPrint('[measure] dump/topK 失败: $e');
+                  }
+                }
               } on TimeoutException {
                 // 原生回合无法从外部取消，超时的这一轮它会自己跑完；
                 // 判读只认 ack：send_ms 记 -1、error=send_timeout。
@@ -352,6 +414,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         backend: backendOverride,
         responsePreview: responsePreview,
         nonce: nonce,
+        dumpKv: dumpKvResult,
+        topK: topKResult,
       );
       // 兜底再删一次（读到手时已删，正常路径这里是 no-op）。
       await _deleteCmd();
@@ -433,6 +497,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
   }
 
   /// 写回执（先写 .tmp 再 rename，宿主机轮询不会读到半包）。
+  /// [dumpKv]/[topK]：[M1 D2 2026-12-28] D2 精度门测量产物（原生状态 JSON 字符串，
+  /// null = 未请求/失败）。
   Future<void> _writeAck({
     required String tag,
     required bool ok,
@@ -446,6 +512,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
     String? backend,
     String? responsePreview,
     String nonce = '',
+    String? dumpKv,
+    String? topK,
   }) async {
     try {
       final dir = Directory(kMeasureDir);
@@ -464,6 +532,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
         'backend': backend,
         'responsePreview': responsePreview,
         'nonce': nonce,
+        'dumpKv': dumpKv,
+        'topK': topK,
       }));
       await tmp.rename(kMeasureAckPath);
       // 一行 ASCII，便于 `adb logcat | grep '[measure] ack'` 直接判读。

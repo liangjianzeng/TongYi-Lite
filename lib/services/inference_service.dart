@@ -258,8 +258,13 @@ class InferenceService {
     // Set up the token event listener. Cancel any previous subscription so a
     // new generation doesn't deliver tokens to a stale controller (leak/dup).
     _currentTokenSubscription?.cancel();
+    // [M1-FIX-004 2026-12-24] 统计流出的 token 数：若 native 返回了非空结果但
+    // 一个 token 都没流出来（如 prefill decode 失败 -> "[ERROR: Prompt decode
+    // failed]"），UI 只消费 token 流，会渲染成空气泡。见 .then 里的兜底。
+    int tokenEvents = 0;
     final subscription = _tokenChannel.receiveBroadcastStream().listen((event) {
       if (event != null) {
+        tokenEvents++;
         controller.add(event.toString());
       }
     }, onError: (err) {
@@ -277,6 +282,11 @@ class InferenceService {
     }).then((result) {
       final resStr = result?.toString() ?? '';
       debugPrint('[InferenceService] Native completion done, len=${resStr.length}, preview="${resStr.substring(0, resStr.length.clamp(0, 50))}"');
+      // [M1-FIX-004] 零 token + 非空 native 结果 => 把结果作为文本流出（可见错误气泡），
+      // 不再静默吞掉。正常流式路径 tokenEvents>0，不重复添加。
+      if (tokenEvents == 0 && resStr.isNotEmpty) {
+        controller.add(resStr);
+      }
       // Final result (may be empty if streaming used all tokens)
       controller.close();
       _currentTokenSubscription?.cancel();
@@ -310,8 +320,11 @@ class InferenceService {
     final controller = StreamController<String>();
 
     _currentTokenSubscription?.cancel();
+    // [M1-FIX-004 2026-12-24] 同 completion()：统计 token 数，.then 里兜底空气泡。
+    int tokenEvents = 0;
     final subscription = _tokenChannel.receiveBroadcastStream().listen((event) {
       if (event != null) {
+        tokenEvents++;
         controller.add(event.toString());
       }
     }, onError: (err) {
@@ -333,6 +346,10 @@ class InferenceService {
     }).then((result) {
       final resStr = result?.toString() ?? '';
       debugPrint('[InferenceService] completionWithMessages done, len=${resStr.length}, preview="${resStr.substring(0, resStr.length.clamp(0, 50))}"');
+      // [M1-FIX-004] 零 token + 非空 native 结果 => 可见错误气泡（见 completion()）。
+      if (tokenEvents == 0 && resStr.isNotEmpty) {
+        controller.add(resStr);
+      }
       controller.close();
       _currentTokenSubscription?.cancel();
       _currentTokenSubscription = null;
@@ -389,6 +406,32 @@ class InferenceService {
       await _channel.invokeMethod('resetContext');
     } catch (e) {
       debugPrint('[InferenceService] resetContext failed: $e');
+    }
+  }
+
+  /// [M1 D2 2026-12-28] 逐层 KV dump（D2 精度门判据①）。把 seqId 序列的全部
+  /// 有效 KV cell 反量化成 f32 写入 [outDir]（kv_<cache>_{k,v}.bin + meta.json）。
+  /// 原生返回状态 JSON 字符串；null = 通道异常。调用前须无 decode 在飞。
+  Future<String?> dumpKvCache(String outDir, {int seqId = 0}) async {
+    try {
+      return await _channel.invokeMethod<String>(
+          'dumpKvCache', {'outDir': outDir, 'seqId': seqId});
+    } catch (e) {
+      debugPrint('[InferenceService] dumpKvCache failed: $e');
+      return null;
+    }
+  }
+
+  /// [M1 D2 2026-12-28] 独立 prefill 通道的首 token logits top-k（D2 判据②：
+  /// top-6 一致）。裸 tokenize、无 chat 模板（参照侧同 vocab 同文本对称比较）。
+  /// 此调用清空 KV——调用方随后应 [resetContext]。原生返回状态 JSON 字符串。
+  Future<String?> topKFromPrompt(String prompt, {int topK = 6}) async {
+    try {
+      return await _channel.invokeMethod<String>(
+          'topKFromPrompt', {'prompt': prompt, 'topK': topK});
+    } catch (e) {
+      debugPrint('[InferenceService] topKFromPrompt failed: $e');
+      return null;
     }
   }
 

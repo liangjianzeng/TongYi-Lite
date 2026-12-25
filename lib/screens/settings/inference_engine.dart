@@ -806,8 +806,12 @@ class InferenceEngineSettingsBody extends ConsumerWidget {
 
   bool _gpuLayersEditable(InferenceSettings s) {
     if (!s.enableGpu) return false;
-    // CPU 无意义；其余后端（opencl/auto）允许调层数，Vulkan 暂不可调。
-    return s.gpuBackend == 'opencl' || s.gpuBackend == 'auto';
+    // CPU 无意义；opencl/auto/hexagon 允许调层数，Vulkan 暂不可调。
+    // [M1-FIX-003 2026-12-24] hexagon 放行：NPU 工作点必须显式调层
+    // （q35 gl19 / spark gl26；fastrpc 墙 [2394,2418) MiB 容不下全载），
+    // 滑条禁用会把用户卡在持久化 gl=100（≥90=全层约定）直接撞墙。
+    return s.gpuBackend == 'opencl' || s.gpuBackend == 'auto' ||
+        s.gpuBackend == 'hexagon';
   }
 
   String _gpuLayersHint(InferenceSettings s) {

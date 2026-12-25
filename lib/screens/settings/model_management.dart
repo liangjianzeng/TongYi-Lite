@@ -233,6 +233,19 @@ class _ModelManagementBodyState extends ConsumerState<ModelManagementBody> {
     return (Icons.cloud_download_outlined, scheme.outline);
   }
 
+  /// NPU 管理徽标（M1-MOE-002）：图标 + tooltip 显示实测/推估工作点。
+  /// 实测 = tertiary 色，推估 = outline 灰。无 npu 配置 = 不显示。
+  Widget _npuBadge(ModelConfig model) {
+    final npu = model.npu!;
+    final scheme = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: npu.summary,
+      child: Icon(Icons.memory_outlined,
+          size: 14,
+          color: npu.verified ? scheme.tertiary : scheme.outline),
+    );
+  }
+
   /// 单个模型的一行（+ 可选次行 / 展开区）。
   Widget _modelRow(ModelConfig model, DownloadTask? task,
       InferenceSettings settings, ModelState ms) {
@@ -303,6 +316,11 @@ class _ModelManagementBodyState extends ConsumerState<ModelManagementBody> {
                       child: Icon(Icons.visibility_outlined,
                           size: 14, color: Colors.grey),
                     ),
+                  ],
+                  // NPU 工作点管理徽标（M1-MOE-002）：有实测/推估工作点才显示。
+                  if (model.npu != null) ...[
+                    const SizedBox(width: 4),
+                    _npuBadge(model),
                   ],
                   // 默认模型星标：点一下 = 设为/取消「启动自动加载」的默认模型
                   // （原来是一颗 Checkbox + 「默认」二字，占宽且语义不直白）。
@@ -489,6 +507,11 @@ class _ModelManagementBodyState extends ConsumerState<ModelManagementBody> {
                                 color: scheme.onSecondaryContainer),
                           ),
                         ),
+                        // NPU 工作点管理徽标（绑定当前选中量化档，M1-MOE-002）。
+                        if (selected.npu != null) ...[
+                          const SizedBox(width: 4),
+                          _npuBadge(selected),
+                        ],
                       ],
                     ),
                   ),
