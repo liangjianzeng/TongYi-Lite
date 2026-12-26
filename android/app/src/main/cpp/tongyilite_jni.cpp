@@ -1003,7 +1003,21 @@ struct InferenceEngine {
                 chosen_dev = opencl_dev;
             } else if (backend == "hexagon") {
                 // [M1 R1 2026-12-23] NPU 钉设备，同 vulkan/opencl 语义。
-                chosen_dev = hexagon_dev;
+                // [L263 实锤] legacy 机（App 域无 unsigned-PD 权限/缺驱动）钉 HTP0 =
+                // llama_init 硬拒载（"failed to initialize HTP0 backend"——注意
+                // Java 层 "(OOM?)" 文案是误导，真因是后端 init 失败）。钉前预探测：
+                // init 失败 → 降 auto 语义（OpenCL 优先，Adreno 优化好）＝模型能加载
+                // 而不是整体拒载；成功路径（K90）探测即复用，钉 HTP0 语义不变。
+                ggml_backend_t hprobe =
+                    hexagon_dev ? ggml_backend_dev_init(hexagon_dev, nullptr) : nullptr;
+                if (hprobe != nullptr) {
+                    ggml_backend_free(hprobe);
+                    chosen_dev = hexagon_dev;
+                } else {
+                    LOGW("hexagon dev init probe failed (legacy device?) — "
+                         "falling back to auto backend (opencl/vulkan)");
+                    chosen_dev = (opencl_dev != nullptr) ? opencl_dev : vulkan_dev;
+                }
             } else { // auto: prefer OpenCL (well-optimized on Adreno)
                 chosen_dev = (opencl_dev != nullptr) ? opencl_dev : vulkan_dev;
             }
