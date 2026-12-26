@@ -152,6 +152,20 @@ inline int iq2xs_gemm_min_tok() {
     return v;
 }
 
+// [tongyi 2026-12-26 止血 L230] iq3_xxs gemm 注册/派发唯一真源（iq2xs 同款契约）。
+// 缘起：gemv/gemm_moe_iq3_xxs_f32.cl 用 cl_qcom_subgroup_uniform_load 私有扩展，
+// mi13(740/OS3.0.310) vendor libllvm-qcom 在 UniformityAnalysisPass 内 SIGSEGV
+// （crash buffer 全帧在册）——该核此前 init **无条件编译**＝任何模型装载即崩。
+// 派发侧早已 GGML_OPENCL_MOE_GEMM=1 才走（R12 空/乱码案默认关），注册侧收进同门
+// 后：默认不编译（治崩），显式开闸时 init 编译照旧（注册/派发同源，错位判例同守）。
+inline bool iq3x_gemm_on() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_GEMM");
+        return e && e[0] == '1';
+    }();
+    return v;
+}
+
 // [tongyi R12 2026-12-18] iq3_s gemm 开关唯一真源（注册/派发同源判例同 q6k/i2x）。
 // 新核纪律 = 默认关显式开（GGML_OPENCL_MOE_GEMM_IQ3S=1）；真机金标全绿后按
 // ixxs R9/q6k R11c 判例转正默认开。核出生即坏案（漏抄四连环，真主犯=pragma 头

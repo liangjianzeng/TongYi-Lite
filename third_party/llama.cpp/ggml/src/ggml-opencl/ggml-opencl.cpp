@@ -8561,6 +8561,11 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src_CL_gemm_i3x = read_file("gemm_moe_iq3_xxs_f32.cl");
 #endif
+        // [止血 2026-12-26 L230] 注册进 tongyi::iq3x_gemm_on() 门（iq2xs 同款注册/
+        // 派发同源契约）：本核用 cl_qcom_subgroup_uniform_load，740 vendor 编译器在
+        // UniformityAnalysisPass 内 SIGSEGV（crash 帧在册）——init 裸编译＝装载即崩。
+        // 显式 GGML_OPENCL_MOE_GEMM=1 时照常编译（A/B 工具语义不变，env init 期读取）。
+        if (tongyi::iq3x_gemm_on()) {
         cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_gemm_i3x.c_str(), i3x_g_opts.c_str());
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq3_xxs_f32 = clCreateKernel(prog, "kernel_gemm_moe_iq3_xxs_f32", &err), err));
         // [tongyi P4 2026-12-24] ragfix 变体核同 program 第二核（n_active 精确列 +
@@ -8568,6 +8573,7 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         // GGML_OPENCL_MOE_GEMM_RAGFIX=1 才走；缺核（soft-adreno 创建失败）回落基核。
         CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_gemm_moe_iq3_xxs_f32_ragfix = clCreateKernel(prog, "kernel_gemm_moe_iq3_xxs_f32_ragfix", &err), err));
         CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
+        }
         GGML_LOG_CONT(".");
     }
     // [tongyi R10 2026-12-18] iq2_xs gemm 独立 program 段（gemm_moe_iq2_xs_f32.cl：
@@ -38788,10 +38794,8 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
         // 故事理解题，gemm 开=答空/乱码（prefill 23.9→13.5s 的 2× 快是拿正确性换
         // 的，「UI 12s」战绩作废），gemm 关=「老管理员」正解。默认关回退（显式 =1
         // 起，R12 iq3_s 同纪律：达标前不进生产），修复须大形状 tok1K CPU 对拍过。
-        static const bool i3_gemm_en = [] {
-            const char * e = getenv("GGML_OPENCL_MOE_GEMM");
-            return e && e[0] == '1';
-        }();
+        static const bool i3_gemm_en = tongyi::iq3x_gemm_on();   // [止血 2026-12-26 L230]
+        // 唯一真源（注册侧 :8564 同门，错位判例同守；原 env 直读语义逐字节不变）
         static const int i3_gemm_min_tok = [] {
             const char * e = getenv("GGML_OPENCL_MOE_GEMM_MIN_TOK");
             return e ? atoi(e) : 64;
