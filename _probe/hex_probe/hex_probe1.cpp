@@ -36,8 +36,17 @@ int main(int argc, char ** argv) {
     fflush(stdout);
     if (!hdev) { printf("[HEX] RESULT=NOT_ENUMERATED\n"); return 1; }
 
-    ggml_backend_t hb = ggml_backend_dev_init(hdev, nullptr);
-    if (!hb) { printf("[HEX] RESULT=INIT_FAIL\n"); return 2; }
+    // HEX_FORCE_CPU=1：跳过 HTP init（mi13 legacy 栈 INIT_FAIL 场景），只验 CPU golden 段
+    // ——P2 换装的 libggml 全家同样动了 CPU 路径，740 底线机数值冒烟走这条（L254）。
+    const bool force_cpu = getenv("HEX_FORCE_CPU") != nullptr;
+    ggml_backend_t hb = nullptr;
+    if (!force_cpu) {
+        hb = ggml_backend_dev_init(hdev, nullptr);
+        if (!hb) { printf("[HEX] RESULT=INIT_FAIL\n"); return 2; }
+    } else {
+        printf("[HEX] HEX_FORCE_CPU on: skipping HTP init, CPU golden only\n");
+    }
+    fflush(stdout);
     ggml_backend_dev_t cdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_t cb = cdev ? ggml_backend_dev_init(cdev, nullptr) : ggml_backend_cpu_init();
     if (!cb) { printf("[HEX] RESULT=NO_CPU_BACKEND\n"); return 2; }
@@ -49,7 +58,10 @@ int main(int argc, char ** argv) {
     for (auto & v : xdata) v = rnd();
 
     auto gemm = [&](ggml_backend_t be, std::vector<float> & out, double * ms) -> bool {
-        struct ggml_init_params ip = { 64u * 1024u * 1024u, nullptr };
+        // NOTE(L254): backend-allocated tensors require a no_alloc ctx (ggml-alloc.c:1142
+        // GGML_ASSERT(ggml_get_no_alloc)) — tensor metadata in the small pool, data in the
+        // backend buffer. Old {64MB, nullptr} pattern aborted on big w under the new ggml.
+        struct ggml_init_params ip = { 16u * 1024u * 1024u, nullptr, /* .no_alloc = */ true };
         ggml_context * ctx = ggml_init(ip);
         if (!ctx) return false;
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
@@ -78,6 +90,7 @@ int main(int argc, char ** argv) {
     if (!gemm(cb, gold, &t0)) { printf("[HEX] RESULT=CPU_GOLDEN_FAIL\n"); return 2; }
     printf("[HEX] cpu-golden ok %.1f ms (%.1f GFLOPS)\n", t0, 2.0 * M * N * K / t0 / 1e6);
     fflush(stdout);
+    if (force_cpu) { printf("[HEX] RESULT=CPU_GOLDEN_OK\n"); return 0; }
     if (!gemm(hb, got, &t1)) { printf("[HEX] RESULT=HEX_GEMM_FAIL\n"); return 2; }
     printf("[HEX] hex-gemm ok %.1f ms (%.1f GFLOPS)\n", t1, 2.0 * M * N * K / t1 / 1e6);
 
