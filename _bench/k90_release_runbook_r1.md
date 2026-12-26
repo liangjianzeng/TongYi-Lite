@@ -21,6 +21,16 @@ adb -s <目标> shell input keyevent KEYCODE_WAKEUP   # 干活完立刻 KEYCODE_
 | 4 | P13 三态计时 | 容器级 `_bench/k90_p13_timing_r1.py`（G2 12/12 全零已闭＝对错免跑；三臂 A/B/C，n1ctrl 环境闸±5% 超差全废，G1 门 ≥15% 不许改） | 三态分别报不合并；plane 态指令账 ~24%<30% 线在册【未钉】 | ≤10min（冒烟 P_X=1 P_RIN=1） |
 | 5 | G3 钉配置（候用户批） | `_bench/k90_g3_mobi_r1.py` | 对家声明 25 t/s 档配置钉死（L217 口径） | ≤10min |
 
+## 出包顺路观察（非独立腿；亮屏窗内 5min，随腿 3/4 的亮屏时段并做）
+
+带 hexagon＋防抖闸＋probe 降级闸的 debug APK（L260-L263 链）在 K90 装一次、measure 口
+（**必须亮屏跑**——Dozing 下 Flutter Timer 冻结轮询，L263 判例）发一发同款水池题：
+  - [ ] `TongYiLite: hexagon dev init probe failed` **不许出现**（K90 成功路＝probe 过→钉 HTP0）
+  - [ ] `model_params.devices pinned to HTP0` 在场
+  - [ ] `[ModelManager] Loaded:` 且无「加载形态漂移」连环（L262 闸的 K90 面；hex init 成功本就不该漂）
+  - [ ] decode 正常出 token（ack ok:true＋responsePreview 非空）
+任一异常＝产品面 P1 语义存疑，上报后再谈点打包；全过＝出包材料 App 面补齐。
+
 ## 产物归置
 - 每腿输出落 `/data/local/tmp/<腿名>_r1/`，跑完 `adb pull` 到容器级 `_bench/<腿名>_r1/`（replay 已占此规）。
 - 日志先全量落盘拉回再 grep（在线翻 buffer 必扑空，AGENTS 取证固定动作）。
