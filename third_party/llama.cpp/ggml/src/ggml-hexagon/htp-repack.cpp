@@ -15,65 +15,156 @@
 #    include <arm_neon.h>
 #endif
 
-// 5th-bit plane of one row (qh bit k = quant k), 4-K-grouped layout matching wb planes
-static inline void pack_q5_plane(uint8_t * plane, int row, uint32_t qh) {
-    for (int j = 0; j < 4; j++) {
-        uint32_t v = 0;
-        for (int g = 0; g < 8; g++) {
-            v |= ((qh >> (4 * g + j)) & 1u) << g;
-        }
-        plane[row * 4 + j] = (uint8_t) v;
+// --- 4-bit block-32 nibble helpers (shared by Q4_0, IQ4_NL, Q4_1, MXFP4) ---
+
+static inline void unpack_nibbles_32(uint8_t * dst, const uint8_t * qs) {
+    for (unsigned int i = 0; i < 16; ++i) {
+        dst[i + 0]  = qs[i] & 0x0F;
+        dst[i + 16] = qs[i] >> 4;
     }
 }
 
-static inline uint32_t unpack_q5_plane(const uint8_t * plane, int row) {
-    uint32_t qh = 0;
-    for (int j = 0; j < 4; j++) {
-        const uint32_t v = plane[row * 4 + j];
-        for (int g = 0; g < 8; g++) {
-            qh |= ((v >> g) & 1u) << (4 * g + j);
+static inline void pack_nibbles_32(uint8_t * qs, const uint8_t * src) {
+    for (unsigned int i = 0; i < 16; ++i) {
+        qs[i] = src[i + 0] | (src[i + 16] << 4);
+    }
+}
+
+static inline void transpose_nibbles_to_tile(uint8_t * tile_dst, const uint8_t tile_quants[32][32]) {
+    for (int cp = 0; cp < 16; cp++) {
+        for (int row = 0; row < 32; row++) {
+            tile_dst[cp * 32 + row] = (tile_quants[row][2 * cp + 1] << 4) | tile_quants[row][2 * cp];
         }
     }
-    return qh;
+}
+
+static inline void unpack_tile_row_4bit(uint8_t qs[16], const uint8_t * tile_src, int row) {
+    // Direct bit-exact extraction of a single row from a 32x32 4-bit HTP tile (16 column pairs x 32 rows),
+    // avoiding 32x amplification when reading single rows (e.g., MiniTail lm_head Top-K candidate dots).
+    for (int i = 0; i < 8; ++i) {
+        const uint8_t lo = tile_src[i * 32 + row];
+        const uint8_t hi = tile_src[(i + 8) * 32 + row];
+        qs[2 * i + 0] = (uint8_t) ((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+        qs[2 * i + 1] = (uint8_t) ((lo >> 4)    | (hi & 0xF0u));
+    }
+}
+
+static inline void transpose_tile_to_nibbles(uint8_t tile_quants[32][32], const uint8_t * tile_src) {
+    for (int cp = 0; cp < 16; cp++) {
+        for (int row = 0; row < 32; row++) {
+            const uint8_t val = tile_src[cp * 32 + row];
+            tile_quants[row][2 * cp + 0] = val & 0x0F;
+            tile_quants[row][2 * cp + 1] = val >> 4;
+        }
+    }
 }
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
+static void repack_neon_transpose8x8(const uint8x8_t rows[8], uint8x8_t columns[8]) {
+    const uint8x8x2_t t0 = vtrn_u8(rows[0], rows[1]);
+    const uint8x8x2_t t1 = vtrn_u8(rows[2], rows[3]);
+    const uint8x8x2_t t2 = vtrn_u8(rows[4], rows[5]);
+    const uint8x8x2_t t3 = vtrn_u8(rows[6], rows[7]);
+    const uint16x4x2_t t4 = vtrn_u16(vreinterpret_u16_u8(t0.val[0]), vreinterpret_u16_u8(t1.val[0]));
+    const uint16x4x2_t t5 = vtrn_u16(vreinterpret_u16_u8(t0.val[1]), vreinterpret_u16_u8(t1.val[1]));
+    const uint16x4x2_t t6 = vtrn_u16(vreinterpret_u16_u8(t2.val[0]), vreinterpret_u16_u8(t3.val[0]));
+    const uint16x4x2_t t7 = vtrn_u16(vreinterpret_u16_u8(t2.val[1]), vreinterpret_u16_u8(t3.val[1]));
+    const uint32x2x2_t t8 = vtrn_u32(vreinterpret_u32_u16(t4.val[0]), vreinterpret_u32_u16(t6.val[0]));
+    const uint32x2x2_t t9 = vtrn_u32(vreinterpret_u32_u16(t4.val[1]), vreinterpret_u32_u16(t6.val[1]));
+    const uint32x2x2_t ta = vtrn_u32(vreinterpret_u32_u16(t5.val[0]), vreinterpret_u32_u16(t7.val[0]));
+    const uint32x2x2_t tb = vtrn_u32(vreinterpret_u32_u16(t5.val[1]), vreinterpret_u32_u16(t7.val[1]));
+    columns[0] = vreinterpret_u8_u32(t8.val[0]);
+    columns[1] = vreinterpret_u8_u32(ta.val[0]);
+    columns[2] = vreinterpret_u8_u32(t9.val[0]);
+    columns[3] = vreinterpret_u8_u32(tb.val[0]);
+    columns[4] = vreinterpret_u8_u32(t8.val[1]);
+    columns[5] = vreinterpret_u8_u32(ta.val[1]);
+    columns[6] = vreinterpret_u8_u32(t9.val[1]);
+    columns[7] = vreinterpret_u8_u32(tb.val[1]);
+}
+
+static uint8x8_t repack_neon_pack_4bit_pairs(uint8x8_t first, uint8x8_t second, bool high) {
+    const uint8x8x2_t separated = vuzp_u8(first, second);
+    const uint8x8_t mask = vdup_n_u8(0x0F);
+    uint8x8_t even = separated.val[0];
+    uint8x8_t odd  = separated.val[1];
+
+    if (high) {
+        even = vshr_n_u8(even, 4);
+        odd  = vshr_n_u8(odd, 4);
+    }
+
+    even = vand_u8(even, mask);
+    odd  = vand_u8(odd, mask);
+    return vorr_u8(vshl_n_u8(odd, 4), even);
+}
+
+static void repack_neon_4bit_rows(const uint8_t * qs[8], uint8_t * tile_dst, int row0) {
+    uint8x8_t low_rows[8];
+    uint8x8_t high_rows[8];
+    uint8x8_t columns[8];
+
+    for (int rr = 0; rr < 8; ++rr) {
+        const uint8x16_t packed = vld1q_u8(qs[rr]);
+        const uint8x8_t first = vget_low_u8(packed);
+        const uint8x8_t second = vget_high_u8(packed);
+        low_rows[rr]  = repack_neon_pack_4bit_pairs(first, second, false);
+        high_rows[rr] = repack_neon_pack_4bit_pairs(first, second, true);
+    }
+
+    repack_neon_transpose8x8(low_rows, columns);
+    for (int cp = 0; cp < 8; ++cp) {
+        vst1_u8(tile_dst + cp * 32 + row0, columns[cp]);
+    }
+
+    repack_neon_transpose8x8(high_rows, columns);
+    for (int cp = 0; cp < 8; ++cp) {
+        vst1_u8(tile_dst + (cp + 8) * 32 + row0, columns[cp]);
+    }
+}
+
+static void repack_neon_k4_rows(const uint8_t * qs[8], uint8_t * tile_dst, int row0, bool high) {
+    uint8x8_t first_rows[8];
+    uint8x8_t second_rows[8];
+    uint8x8_t columns[8];
+
+    for (int rr = 0; rr < 8; ++rr) {
+        first_rows[rr] = repack_neon_pack_4bit_pairs(vld1_u8(qs[rr]), vld1_u8(qs[rr] + 8), high);
+        second_rows[rr] = repack_neon_pack_4bit_pairs(vld1_u8(qs[rr] + 16), vld1_u8(qs[rr] + 24), high);
+    }
+
+    repack_neon_transpose8x8(first_rows, columns);
+    for (int cp = 0; cp < 8; ++cp) {
+        vst1_u8(tile_dst + cp * 32 + row0, columns[cp]);
+    }
+
+    repack_neon_transpose8x8(second_rows, columns);
+    for (int cp = 0; cp < 8; ++cp) {
+        vst1_u8(tile_dst + (cp + 8) * 32 + row0, columns[cp]);
+    }
+}
+
+static void repack_neon_q8_rows(const uint8_t * qs[8], uint8_t * tile_dst, int row0) {
+    uint8x8_t rows[8];
+    uint8x8_t columns[8];
+
+    for (int cp = 0; cp < 16; cp += 4) {
+        for (int rr = 0; rr < 8; ++rr) {
+            rows[rr] = vld1_u8(qs[rr] + 2 * cp);
+        }
+        repack_neon_transpose8x8(rows, columns);
+
+        for (int pair = 0; pair < 4; ++pair) {
+            const uint8x8x2_t interleaved = vzip_u8(columns[2 * pair], columns[2 * pair + 1]);
+            uint8_t * dst = tile_dst + (cp + pair) * 64 + 2 * row0;
+            vst1_u8(dst, interleaved.val[0]);
+            vst1_u8(dst + 8, interleaved.val[1]);
+        }
+    }
+}
+
 static inline void repack_store_u32(uint8_t * dst, uint32_t v) {
     memcpy(dst, &v, sizeof(v));
-}
-
-static inline void repack_neon_4bit_wb_row(const uint8_t * qs, uint8_t * tile_dst, int row) {
-    const uint32x4_t   w    = vreinterpretq_u32_u8(vld1q_u8(qs));
-    const uint32x2x2_t u    = vuzp_u32(vget_low_u32(w), vget_high_u32(w));
-    const uint8x8_t    even = vreinterpret_u8_u32(u.val[0]);
-    const uint8x8_t    odd  = vreinterpret_u8_u32(u.val[1]);
-    const uint32x2_t   lo   = vreinterpret_u32_u8(vorr_u8(vand_u8(even, vdup_n_u8(0x0F)), vshl_n_u8(odd, 4)));
-    const uint32x2_t   hi   = vreinterpret_u32_u8(vorr_u8(vshr_n_u8(even, 4), vand_u8(odd, vdup_n_u8(0xF0))));
-    repack_store_u32(tile_dst + 0 * 128 + row * 4, vget_lane_u32(lo, 0));
-    repack_store_u32(tile_dst + 1 * 128 + row * 4, vget_lane_u32(lo, 1));
-    repack_store_u32(tile_dst + 2 * 128 + row * 4, vget_lane_u32(hi, 0));
-    repack_store_u32(tile_dst + 3 * 128 + row * 4, vget_lane_u32(hi, 1));
-}
-
-static inline void repack_neon_k4_wb_row(const uint8_t * qs_sub, uint8_t * tile_dst, int row, bool high) {
-    const uint32x4_t   w0    = vreinterpretq_u32_u8(vld1q_u8(qs_sub));
-    const uint32x4_t   w1    = vreinterpretq_u32_u8(vld1q_u8(qs_sub + 16));
-    const uint32x2x2_t u0    = vuzp_u32(vget_low_u32(w0), vget_high_u32(w0));
-    const uint32x2x2_t u1    = vuzp_u32(vget_low_u32(w1), vget_high_u32(w1));
-    const uint8x8_t    even0 = vreinterpret_u8_u32(u0.val[0]);
-    const uint8x8_t    odd0  = vreinterpret_u8_u32(u0.val[1]);
-    const uint8x8_t    even1 = vreinterpret_u8_u32(u1.val[0]);
-    const uint8x8_t    odd1  = vreinterpret_u8_u32(u1.val[1]);
-    const uint32x2_t   p01   = vreinterpret_u32_u8(high
-        ? vorr_u8(vshr_n_u8(even0, 4), vand_u8(odd0, vdup_n_u8(0xF0)))
-        : vorr_u8(vand_u8(even0, vdup_n_u8(0x0F)), vshl_n_u8(odd0, 4)));
-    const uint32x2_t   p23   = vreinterpret_u32_u8(high
-        ? vorr_u8(vshr_n_u8(even1, 4), vand_u8(odd1, vdup_n_u8(0xF0)))
-        : vorr_u8(vand_u8(even1, vdup_n_u8(0x0F)), vshl_n_u8(odd1, 4)));
-    repack_store_u32(tile_dst + 0 * 128 + row * 4, vget_lane_u32(p01, 0));
-    repack_store_u32(tile_dst + 1 * 128 + row * 4, vget_lane_u32(p01, 1));
-    repack_store_u32(tile_dst + 2 * 128 + row * 4, vget_lane_u32(p23, 0));
-    repack_store_u32(tile_dst + 3 * 128 + row * 4, vget_lane_u32(p23, 1));
 }
 
 static inline uint32x4_t repack_neon_transpose_2bit_4x4(uint32x4_t w) {
@@ -160,16 +251,19 @@ static inline void repack_neon_q6_k(const block_q6_K * b, int kt_local, uint8_t 
 }
 
 static inline void repack_neon_q5_k_qh(const uint8_t * qh, uint8_t hbit, uint8_t * plane, int row) {
-    static const uint32_t mask_words[4] = { 0x01010101u, 0x02020202u, 0x04040404u, 0x08080808u };
-    const uint8x16_t m0   = vreinterpretq_u8_u32(vld1q_u32(mask_words));
+    static const uint8_t mask_bytes[16] = { 1, 2, 1, 2, 1, 2, 1, 2, 4, 8, 4, 8, 4, 8, 4, 8 };
+    const uint8x16_t m0   = vld1q_u8(mask_bytes);
     const uint8x16_t m1   = vshlq_n_u8(m0, 4);
     const uint8x16_t vbit = vdupq_n_u8(hbit);
     const uint8x16_t b0   = vandq_u8(vtstq_u8(vld1q_u8(qh +  0), vbit), m0);
     const uint8x16_t b1   = vandq_u8(vtstq_u8(vld1q_u8(qh + 16), vbit), m1);
-    const uint32x4_t b01  = vreinterpretq_u32_u8(vorrq_u8(b0, b1));
-    const uint32x2_t f0   = vorr_u32(vget_low_u32(b01), vget_high_u32(b01));
-    const uint32x2_t f1   = vpadd_u32(f0, f0);
-    repack_store_u32(plane + row * 4, vget_lane_u32(f1, 0));
+    const uint8x16_t b01  = vorrq_u8(b0, b1);
+    const uint8x8_t  fold = vorr_u8(vget_low_u8(b01), vget_high_u8(b01));
+    const uint8x8_t  out  = vpadd_u8(fold, fold);
+    plane[0 * 32 + row] = vget_lane_u8(out, 0);
+    plane[1 * 32 + row] = vget_lane_u8(out, 1);
+    plane[2 * 32 + row] = vget_lane_u8(out, 2);
+    plane[3 * 32 + row] = vget_lane_u8(out, 3);
 }
 
 static inline uint16x8_t repack_neon_load_f16x8(const uint16_t * src) {
@@ -238,16 +332,13 @@ static void repack_neon_f16_tile(uint16_t * tile_dst, const SrcT * src_slice, in
 
 // --- Generic 32x32 tile grid walkers for block-32 and float types ---
 
+static thread_local bool g_repack_single_thread = false;
+
 template <typename Fn>
 static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn) {
     int n_threads = 1;
-    if (slice_bytes > 128 * 1024) {
-        for (int nt : { 4, 3, 2 }) {
-            if (n_col_tiles % nt == 0) {
-                n_threads = nt;
-                break;
-            }
-        }
+    if (!g_repack_single_thread && slice_bytes > 128 * 1024 && n_col_tiles >= 2) {
+        n_threads = std::min(4, n_col_tiles);
     }
 
     if (n_threads <= 1) {
@@ -255,14 +346,16 @@ static void repack_parallel_for_ct(size_t slice_bytes, int n_col_tiles, Fn && fn
         return;
     }
 
-    const int chunk = n_col_tiles / n_threads;
     std::thread workers[3];
     for (int i = 0; i < n_threads - 1; ++i) {
-        workers[i] = std::thread([&fn, i, chunk]() {
-            fn(i * chunk, (i + 1) * chunk);
+        const int ct0 = (n_col_tiles * i) / n_threads;
+        const int ct1 = (n_col_tiles * (i + 1)) / n_threads;
+        workers[i] = std::thread([&fn, ct0, ct1]() {
+            fn(ct0, ct1);
         });
     }
-    fn((n_threads - 1) * chunk, n_col_tiles);
+    const int last_ct0 = (n_col_tiles * (n_threads - 1)) / n_threads;
+    fn(last_ct0, n_col_tiles);
     for (int i = 0; i < n_threads - 1; ++i) {
         workers[i].join();
     }
@@ -350,66 +443,59 @@ static void unpack_from_tiled_grid_32(void * data, const ggml_tensor * t, size_t
     }
 }
 
-// --- Block-32 Quantized Types (Q4_0, IQ4_NL, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4) ---
-
-static inline void repack_4bit_wb_row(const uint8_t * qs, uint8_t * tile_dst, int row) {
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    repack_neon_4bit_wb_row(qs, tile_dst, row);
-#else
-    for (int j = 0; j < 4; ++j) {
-        tile_dst[0 * 128 + row * 4 + j] = (uint8_t) (((qs[4 + j] & 0x0F) << 4) | (qs[0 + j] & 0x0F));
-        tile_dst[1 * 128 + row * 4 + j] = (uint8_t) (((qs[12 + j] & 0x0F) << 4) | (qs[8 + j] & 0x0F));
-        tile_dst[2 * 128 + row * 4 + j] = (uint8_t) ((qs[4 + j] & 0xF0) | (qs[0 + j] >> 4));
-        tile_dst[3 * 128 + row * 4 + j] = (uint8_t) ((qs[12 + j] & 0xF0) | (qs[8 + j] >> 4));
-    }
-#endif
-}
-
-static inline void unpack_4bit_wb_row(uint8_t * qs, const uint8_t * tile_src, int row) {
-    for (int j = 0; j < 4; ++j) {
-        const uint8_t p0 = tile_src[0 * 128 + row * 4 + j];
-        const uint8_t p1 = tile_src[1 * 128 + row * 4 + j];
-        const uint8_t p2 = tile_src[2 * 128 + row * 4 + j];
-        const uint8_t p3 = tile_src[3 * 128 + row * 4 + j];
-        qs[0 + j]  = (uint8_t) ((p0 & 0x0F) | ((p2 & 0x0F) << 4));
-        qs[4 + j]  = (uint8_t) ((p0 >> 4)   | (p2 & 0xF0));
-        qs[8 + j]  = (uint8_t) ((p1 & 0x0F) | ((p3 & 0x0F) << 4));
-        qs[12 + j] = (uint8_t) ((p1 >> 4)   | (p3 & 0xF0));
-    }
-}
+// --- Block-32 Quantized Types (Q4_0, IQ4_NL, Q4_1, Q8_0, MXFP4) ---
 
 static void repack_q4_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
     repack_to_tiled_grid_32<block_q4_0, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q4_0,
         [](uint8_t * tile_dst, const block_q4_0 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
             ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
-            const bool  valid_kt  = kt < ne0 / 32;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            if (ct * 32 + 32 <= ne1 && kt < ne0 / 32) {
+                for (int row0 = 0; row0 < 32; row0 += 8) {
+                    const uint8_t * qs[8];
+                    for (int rr = 0; rr < 8; ++rr) {
+                        qs[rr] = src_slice[(ct * 32 + row0 + rr) * row_stride + kt].qs;
+                    }
+                    repack_neon_4bit_rows(qs, tile_dst, row0);
+                }
+
+                for (int row = 0; row < 32; ++row) {
+                    scale_dst[row] = src_slice[(ct * 32 + row) * row_stride + kt].d;
+                }
+                return;
+            }
+#endif
+            uint8_t tile_quants[32][32];
             for (int row = 0; row < 32; row++) {
                 const int64_t r = ct * 32 + row;
-                if (r < ne1 && valid_kt) {
+                if (r < ne1 && kt < ne0 / 32) {
                     const block_q4_0 & b = src_slice[r * row_stride + kt];
-                    repack_4bit_wb_row(b.qs, tile_dst, row);
+                    unpack_nibbles_32(tile_quants[row], b.qs);
                     scale_dst[row] = b.d;
                 } else {
-                    for (int i = 0; i < 4; ++i) {
-                        memset(tile_dst + i * 128 + row * 4, 0x88, 4);
-                    }
+                    memset(tile_quants[row], 8, 32);
                     scale_dst[row] = 0;
                 }
             }
+            transpose_nibbles_to_tile(tile_dst, tile_quants);
         });
 }
 
 static void repack_tiled_q4_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
     unpack_from_tiled_grid_32<block_q4_0, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_Q4_0,
         [](block_q4_0 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
+            if (kt >= ne0 / 32) {
+                return;
+            }
+            const int64_t tile_base = (int64_t) ct * 32;
+            const int row_lo = (int) (std::max)(int64_t(0),  start_row - tile_base);
+            const int row_hi = (int) (std::min)(int64_t(32), end_row   - tile_base);
             const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r >= start_row && r < end_row && kt < ne0 / 32) {
-                    block_q4_0 & b = dst_slice[(r - start_row) * row_stride + kt];
-                    unpack_4bit_wb_row(b.qs, tile_src, row);
-                    b.d = scale_src[row];
-                }
+            for (int row = row_lo; row < row_hi; ++row) {
+                const int64_t r = tile_base + row;
+                block_q4_0 & b = dst_slice[(r - start_row) * row_stride + kt];
+                unpack_tile_row_4bit(b.qs, tile_src, row);
+                b.d = scale_src[row];
             }
         });
 }
@@ -418,129 +504,58 @@ static void repack_q4_1_tiled(ggml_tensor * t, const void * data, size_t offset,
     repack_to_tiled_grid_32<block_q4_1, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q4_1,
         [](uint8_t * tile_dst, const block_q4_1 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
             ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
-            const bool  valid_kt  = kt < ne0 / 32;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            if (ct * 32 + 32 <= ne1 && kt < ne0 / 32) {
+                for (int row0 = 0; row0 < 32; row0 += 8) {
+                    const uint8_t * qs[8];
+                    for (int rr = 0; rr < 8; ++rr) {
+                        qs[rr] = src_slice[(ct * 32 + row0 + rr) * row_stride + kt].qs;
+                    }
+                    repack_neon_4bit_rows(qs, tile_dst, row0);
+                }
+
+                for (int row = 0; row < 32; ++row) {
+                    const block_q4_1 & src_block = src_slice[(ct * 32 + row) * row_stride + kt];
+                    scale_dst[2 * row + 0] = src_block.d;
+                    scale_dst[2 * row + 1] = src_block.m;
+                }
+                return;
+            }
+#endif
+            uint8_t tile_quants[32][32];
             for (int row = 0; row < 32; row++) {
                 const int64_t r = ct * 32 + row;
-                if (r < ne1 && valid_kt) {
+                if (r < ne1 && kt < ne0 / 32) {
                     const block_q4_1 & b = src_slice[r * row_stride + kt];
-                    repack_4bit_wb_row(b.qs, tile_dst, row);
+                    unpack_nibbles_32(tile_quants[row], b.qs);
                     scale_dst[2 * row + 0] = b.d;
                     scale_dst[2 * row + 1] = b.m;
                 } else {
-                    for (int i = 0; i < 4; ++i) {
-                        memset(tile_dst + i * 128 + row * 4, 0, 4);
-                    }
+                    memset(tile_quants[row], 0, 32);
                     scale_dst[2 * row + 0] = 0;
                     scale_dst[2 * row + 1] = 0;
                 }
             }
+            transpose_nibbles_to_tile(tile_dst, tile_quants);
         });
 }
 
 static void repack_tiled_q4_1(void * data, const ggml_tensor * t, size_t offset, size_t size) {
     unpack_from_tiled_grid_32<block_q4_1, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_Q4_1,
         [](block_q4_1 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
+            if (kt >= ne0 / 32) {
+                return;
+            }
+            const int64_t tile_base = (int64_t) ct * 32;
+            const int row_lo = (int) (std::max)(int64_t(0),  start_row - tile_base);
+            const int row_hi = (int) (std::min)(int64_t(32), end_row   - tile_base);
             const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r >= start_row && r < end_row && kt < ne0 / 32) {
-                    block_q4_1 & b = dst_slice[(r - start_row) * row_stride + kt];
-                    unpack_4bit_wb_row(b.qs, tile_src, row);
-                    b.d = scale_src[2 * row + 0];
-                    b.m = scale_src[2 * row + 1];
-                }
-            }
-        });
-}
-
-static void repack_q5_0_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    repack_to_tiled_grid_32<block_q5_0, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q5_0,
-        [](uint8_t * tile_dst, const block_q5_0 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
-            uint8_t *   plane_dst = tile_dst + 512;
-            ggml_half * scale_dst = (ggml_half *) (tile_dst + 640);
-            const bool  valid_kt  = kt < ne0 / 32;
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r < ne1 && valid_kt) {
-                    const block_q5_0 & b = src_slice[r * row_stride + kt];
-                    repack_4bit_wb_row(b.qs, tile_dst, row);
-                    uint32_t qh;
-                    memcpy(&qh, b.qh, sizeof(qh));
-                    pack_q5_plane(plane_dst, row, ~qh);
-                    scale_dst[row] = b.d;
-                } else {
-                    for (int i = 0; i < 4; ++i) {
-                        memset(tile_dst + i * 128 + row * 4, 0, 4);
-                    }
-                    memset(plane_dst + row * 4, 0, 4);
-                    scale_dst[row] = 0;
-                }
-            }
-        });
-}
-
-static void repack_tiled_q5_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    unpack_from_tiled_grid_32<block_q5_0, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_Q5_0,
-        [](block_q5_0 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
-            const uint8_t *   plane_src = tile_src + 512;
-            const ggml_half * scale_src = (const ggml_half *) (tile_src + 640);
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r >= start_row && r < end_row && kt < ne0 / 32) {
-                    block_q5_0 & b = dst_slice[(r - start_row) * row_stride + kt];
-                    unpack_4bit_wb_row(b.qs, tile_src, row);
-                    const uint32_t qh = ~unpack_q5_plane(plane_src, row);
-                    memcpy(b.qh, &qh, sizeof(qh));
-                    b.d = scale_src[row];
-                }
-            }
-        });
-}
-
-// Q5_1 uses the Q5_K tile layout
-static void repack_q5_1_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    repack_to_tiled_grid_32<block_q5_1, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q5_1,
-        [](uint8_t * tile_dst, const block_q5_1 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
-            ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
-            uint8_t *   plane_dst = tile_dst + 640;
-            const bool  valid_kt  = kt < ne0 / 32;
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r < ne1 && valid_kt) {
-                    const block_q5_1 & b = src_slice[r * row_stride + kt];
-                    repack_4bit_wb_row(b.qs, tile_dst, row);
-                    uint32_t qh;
-                    memcpy(&qh, b.qh, sizeof(qh));
-                    pack_q5_plane(plane_dst, row, qh);
-                    scale_dst[2 * row + 0] = b.d;
-                    scale_dst[2 * row + 1] = b.m;
-                } else {
-                    for (int i = 0; i < 4; ++i) {
-                        memset(tile_dst + i * 128 + row * 4, 0, 4);
-                    }
-                    memset(plane_dst + row * 4, 0, 4);
-                    scale_dst[2 * row + 0] = 0;
-                    scale_dst[2 * row + 1] = 0;
-                }
-            }
-        });
-}
-
-static void repack_tiled_q5_1(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    unpack_from_tiled_grid_32<block_q5_1, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_Q5_1,
-        [](block_q5_1 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
-            const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
-            const uint8_t *   plane_src = tile_src + 640;
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r >= start_row && r < end_row && kt < ne0 / 32) {
-                    block_q5_1 & b = dst_slice[(r - start_row) * row_stride + kt];
-                    unpack_4bit_wb_row(b.qs, tile_src, row);
-                    const uint32_t qh = unpack_q5_plane(plane_src, row);
-                    memcpy(b.qh, &qh, sizeof(qh));
-                    b.d = scale_src[2 * row + 0];
-                    b.m = scale_src[2 * row + 1];
-                }
+            for (int row = row_lo; row < row_hi; ++row) {
+                const int64_t r = tile_base + row;
+                block_q4_1 & b = dst_slice[(r - start_row) * row_stride + kt];
+                unpack_tile_row_4bit(b.qs, tile_src, row);
+                b.d = scale_src[2 * row + 0];
+                b.m = scale_src[2 * row + 1];
             }
         });
 }
@@ -548,35 +563,54 @@ static void repack_tiled_q5_1(void * data, const ggml_tensor * t, size_t offset,
 static void repack_mxfp4_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
     repack_to_tiled_grid_32<block_mxfp4, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_MXFP4,
         [](uint8_t * tile_dst, const block_mxfp4 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
-            uint8_t *  scale_dst = tile_dst + 512;
-            const bool valid_kt  = kt < ne0 / 32;
+            uint8_t * scale_dst = tile_dst + 512;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            if (ct * 32 + 32 <= ne1 && kt < ne0 / 32) {
+                for (int row0 = 0; row0 < 32; row0 += 8) {
+                    const uint8_t * qs[8];
+                    for (int rr = 0; rr < 8; ++rr) {
+                        qs[rr] = src_slice[(ct * 32 + row0 + rr) * row_stride + kt].qs;
+                    }
+                    repack_neon_4bit_rows(qs, tile_dst, row0);
+                }
+
+                for (int row = 0; row < 32; ++row) {
+                    scale_dst[row] = src_slice[(ct * 32 + row) * row_stride + kt].e;
+                }
+                return;
+            }
+#endif
+            uint8_t tile_quants[32][32];
             for (int row = 0; row < 32; row++) {
                 const int64_t r = ct * 32 + row;
-                if (r < ne1 && valid_kt) {
+                if (r < ne1 && kt < ne0 / 32) {
                     const block_mxfp4 & b = src_slice[r * row_stride + kt];
-                    repack_4bit_wb_row(b.qs, tile_dst, row);
+                    unpack_nibbles_32(tile_quants[row], b.qs);
                     scale_dst[row] = b.e;
                 } else {
-                    for (int i = 0; i < 4; ++i) {
-                        memset(tile_dst + i * 128 + row * 4, 0, 4);
-                    }
+                    memset(tile_quants[row], 0, 32);
                     scale_dst[row] = 0;
                 }
             }
+            transpose_nibbles_to_tile(tile_dst, tile_quants);
         });
 }
 
 static void repack_tiled_mxfp4(void * data, const ggml_tensor * t, size_t offset, size_t size) {
     unpack_from_tiled_grid_32<block_mxfp4, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_MXFP4,
         [](block_mxfp4 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
+            if (kt >= ne0 / 32) {
+                return;
+            }
+            const int64_t tile_base = (int64_t) ct * 32;
+            const int row_lo = (int) (std::max)(int64_t(0),  start_row - tile_base);
+            const int row_hi = (int) (std::min)(int64_t(32), end_row   - tile_base);
             const uint8_t * scale_src = tile_src + 512;
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r >= start_row && r < end_row && kt < ne0 / 32) {
-                    block_mxfp4 & b = dst_slice[(r - start_row) * row_stride + kt];
-                    unpack_4bit_wb_row(b.qs, tile_src, row);
-                    b.e = scale_src[row];
-                }
+            for (int row = row_lo; row < row_hi; ++row) {
+                const int64_t r = tile_base + row;
+                block_mxfp4 & b = dst_slice[(r - start_row) * row_stride + kt];
+                unpack_tile_row_4bit(b.qs, tile_src, row);
+                b.e = scale_src[row];
             }
         });
 }
@@ -585,21 +619,35 @@ static void repack_q8_0_tiled(ggml_tensor * t, const void * data, size_t offset,
     repack_to_tiled_grid_32<block_q8_0, 1>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q8_0,
         [](uint8_t * tile_dst, const block_q8_0 * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
             ggml_half * scale_dst = (ggml_half *) (tile_dst + 1024);
-            const bool  valid_kt  = kt < ne0 / 32;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            if (ct * 32 + 32 <= ne1 && kt < ne0 / 32) {
+                for (int row0 = 0; row0 < 32; row0 += 8) {
+                    const uint8_t * qs[8];
+                    for (int rr = 0; rr < 8; ++rr) {
+                        qs[rr] = (const uint8_t *) src_slice[(ct * 32 + row0 + rr) * row_stride + kt].qs;
+                    }
+                    repack_neon_q8_rows(qs, tile_dst, row0);
+                }
+
+                for (int row = 0; row < 32; ++row) {
+                    scale_dst[row] = src_slice[(ct * 32 + row) * row_stride + kt].d;
+                }
+                return;
+            }
+#endif
+            for (int cp = 0; cp < 16; cp++) {
+                const int col0 = cp * 2;
+                const int col1 = col0 + 1;
+                for (int row = 0; row < 32; row++) {
+                    const int64_t r = ct * 32 + row;
+                    const block_q8_0 * b = (r < ne1 && kt < ne0 / 32) ? &src_slice[r * row_stride + kt] : nullptr;
+                    tile_dst[cp * 64 + 2 * row + 0] = b ? b->qs[col0] : 0;
+                    tile_dst[cp * 64 + 2 * row + 1] = b ? b->qs[col1] : 0;
+                }
+            }
             for (int row = 0; row < 32; row++) {
                 const int64_t r = ct * 32 + row;
-                if (r < ne1 && valid_kt) {
-                    const block_q8_0 & b = src_slice[r * row_stride + kt];
-                    for (int p = 0; p < 8; ++p) {
-                        memcpy(tile_dst + p * 128 + row * 4, b.qs + p * 4, 4);
-                    }
-                    scale_dst[row] = b.d;
-                } else {
-                    for (int p = 0; p < 8; ++p) {
-                        memset(tile_dst + p * 128 + row * 4, 0, 4);
-                    }
-                    scale_dst[row] = 0;
-                }
+                scale_dst[row] = (r < ne1 && kt < ne0 / 32) ? src_slice[r * row_stride + kt].d : 0;
             }
         });
 }
@@ -607,16 +655,21 @@ static void repack_q8_0_tiled(ggml_tensor * t, const void * data, size_t offset,
 static void repack_tiled_q8_0(void * data, const ggml_tensor * t, size_t offset, size_t size) {
     unpack_from_tiled_grid_32<block_q8_0, 1>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_Q8_0,
         [](block_q8_0 * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
+            if (kt >= ne0 / 32) {
+                return;
+            }
+            const int64_t tile_base = (int64_t) ct * 32;
+            const int row_lo = (int) (std::max)(int64_t(0),  start_row - tile_base);
+            const int row_hi = (int) (std::min)(int64_t(32), end_row   - tile_base);
             const ggml_half * scale_src = (const ggml_half *) (tile_src + 1024);
-            for (int row = 0; row < 32; row++) {
-                const int64_t r = ct * 32 + row;
-                if (r >= start_row && r < end_row && kt < ne0 / 32) {
-                    block_q8_0 & b = dst_slice[(r - start_row) * row_stride + kt];
-                    for (int p = 0; p < 8; ++p) {
-                        memcpy(b.qs + p * 4, tile_src + p * 128 + row * 4, 4);
-                    }
-                    b.d = scale_src[row];
+            for (int row = row_lo; row < row_hi; ++row) {
+                const int64_t r = tile_base + row;
+                block_q8_0 & b = dst_slice[(r - start_row) * row_stride + kt];
+                for (int cp = 0; cp < 16; ++cp) {
+                    b.qs[cp * 2 + 0] = (int8_t) tile_src[cp * 64 + 2 * row + 0];
+                    b.qs[cp * 2 + 1] = (int8_t) tile_src[cp * 64 + 2 * row + 1];
                 }
+                b.d = scale_src[row];
             }
         });
 }
@@ -972,13 +1025,19 @@ static inline int q3_K_get_scale(const uint8_t * scales, int j) {
 
 // read-back: find fp16 d and l[j] in [lmin, lmax] with fp16(d * l[j]) == prod[j] for all j, false if none
 static bool hexagon_recover_k_scales(const ggml_half * prod, int n, int lmin, int lmax, ggml_half * d_out, int * l_out) {
+    GGML_ASSERT(n <= 16);
+    float pf[16];
     int jmax = 0;
-    for (int j = 1; j < n; j++) {
-        if (fabsf(GGML_FP16_TO_FP32(prod[j])) > fabsf(GGML_FP16_TO_FP32(prod[jmax]))) {
+    float abs_max = 0.0f;
+    for (int j = 0; j < n; j++) {
+        pf[j] = GGML_FP16_TO_FP32(prod[j]);
+        const float a = fabsf(pf[j]);
+        if (a > abs_max) {
+            abs_max = a;
             jmax = j;
         }
     }
-    const float pmax = GGML_FP16_TO_FP32(prod[jmax]);
+    const float pmax = pf[jmax];
     if (pmax == 0.0f) {
         *d_out = GGML_FP32_TO_FP16(0.0f);
         for (int j = 0; j < n; j++) {
@@ -987,31 +1046,62 @@ static bool hexagon_recover_k_scales(const ggml_half * prod, int n, int lmin, in
         return true;
     }
 
+    // Pick a secondary non-zero index (preferably distinct magnitude) to reject wrong candidates in O(1)
+    int jcheck = -1;
+    float abs_chk = 0.0f;
+    for (int j = 0; j < n; j++) {
+        if (j == jmax) {
+            continue;
+        }
+        const float a = fabsf(pf[j]);
+        if (a > abs_chk && a < abs_max) {
+            abs_chk = a;
+            jcheck = j;
+        }
+    }
+    if (jcheck < 0) {
+        for (int j = 0; j < n; j++) {
+            if (j != jmax && pf[j] != 0.0f) {
+                jcheck = j;
+                break;
+            }
+        }
+    }
+
     // the quantizers put the largest scale at or near the range end, so try large |l| first
     const int lext = (std::max)(-lmin, lmax);
     for (int a = lext; a >= 1; a--) {
-        for (int sign : { 1, -1 }) {
+        for (int sign : { -1, 1 }) {
             const int lj = sign * a;
             if (lj < lmin || lj > lmax) {
                 continue;
             }
             const ggml_half d0 = GGML_FP32_TO_FP16(pmax / (float) lj);
+            uint16_t d0_bits;
+            memcpy(&d0_bits, &d0, sizeof(d0_bits));
             for (int ulp : { 0, -1, 1 }) {
-                ggml_half d = d0;
-                uint16_t bits;
-                memcpy(&bits, &d, sizeof(bits));
-                bits = (uint16_t) (bits + ulp);
-                memcpy(&d, &bits, sizeof(bits));
+                const uint16_t bits = (uint16_t) (d0_bits + ulp);
+                ggml_half d;
+                memcpy(&d, &bits, sizeof(d));
 
                 const float df = GGML_FP16_TO_FP32(d);
                 if (!std::isfinite(df) || df == 0.0f) {
                     continue;
                 }
+                const float inv_df = 1.0f / df;
+                if (jcheck >= 0) {
+                    const int lc = (int) roundf(pf[jcheck] * inv_df);
+                    if (lc < lmin || lc > lmax || GGML_FP32_TO_FP16(df * (float) lc) != prod[jcheck]) {
+                        continue;
+                    }
+                }
                 bool ok = true;
-                for (int j = 0; j < n && ok; j++) {
-                    const int l = (int) roundf(GGML_FP16_TO_FP32(prod[j]) / df);
-                    const ggml_half p = GGML_FP32_TO_FP16(df * (float) l);
-                    ok = l >= lmin && l <= lmax && memcmp(&p, &prod[j], sizeof(p)) == 0;
+                for (int j = 0; j < n; j++) {
+                    const int l = (int) roundf(pf[j] * inv_df);
+                    if (l < lmin || l > lmax || GGML_FP32_TO_FP16(df * (float) l) != prod[j]) {
+                        ok = false;
+                        break;
+                    }
                     l_out[j] = l;
                 }
                 if (ok) {
@@ -1024,28 +1114,157 @@ static bool hexagon_recover_k_scales(const ggml_half * prod, int n, int lmin, in
     return false;
 }
 
+static inline void repack_q3_K_quant_tile(uint8_t * tile, const block_q3_K * b, int row, int kt_local) {
+    uint8_t * lo_pl  = tile;
+    uint8_t * neg_pl = tile + 256;
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    repack_neon_q2_3_k_low2(b->qs, kt_local, lo_pl, row);
+    repack_neon_q3_k_hmask(b->hmask, kt_local, neg_pl, row);
+#else
+    for (int lk = 0; lk < 32; lk++) {
+        const int e   = kt_local * 32 + lk;
+        const int g   = lk >> 2;
+        const int pos = row * 4 + (lk & 3);
+        lo_pl[(g >> 2) * 128 + pos] |= (uint8_t) (q2_3_K_get_low2(b->qs, e) << ((g & 3) * 2));
+        if (!q3_K_get_hbit(b, e)) {
+            neg_pl[pos] |= (uint8_t) (1 << g);
+        }
+    }
+#endif
+}
+
+static inline void unpack_q3_K_quant_tile(block_q3_K & block, const uint8_t * tile, int row, int kt) {
+    const uint8_t * lo0 = tile + row * 4;
+    const uint8_t * lo1 = lo0 + 128;
+    const uint8_t * neg = tile + 256 + row * 4;
+    uint8_t * qs_dst    = block.qs + (kt >> 2) * 32;
+    const int q_shift   = 2 * (kt & 3);
+
+    const uint8_t a0 = lo0[0], a1 = lo0[1], a2 = lo0[2], a3 = lo0[3];
+    const uint8_t b0 = lo1[0], b1 = lo1[1], b2 = lo1[2], b3 = lo1[3];
+    const uint8_t n0 = (uint8_t) ~neg[0], n1 = (uint8_t) ~neg[1];
+    const uint8_t n2 = (uint8_t) ~neg[2], n3 = (uint8_t) ~neg[3];
+
+    for (int g = 0; g < 4; ++g) {
+        const int sh   = 2 * g;
+        const int base = 4 * g;
+        qs_dst[base + 0] |= (uint8_t) (((a0 >> sh) & 3u) << q_shift);
+        qs_dst[base + 1] |= (uint8_t) (((a1 >> sh) & 3u) << q_shift);
+        qs_dst[base + 2] |= (uint8_t) (((a2 >> sh) & 3u) << q_shift);
+        qs_dst[base + 3] |= (uint8_t) (((a3 >> sh) & 3u) << q_shift);
+        block.hmask[base + 0] |= (uint8_t) (((n0 >> g) & 1u) << kt);
+        block.hmask[base + 1] |= (uint8_t) (((n1 >> g) & 1u) << kt);
+        block.hmask[base + 2] |= (uint8_t) (((n2 >> g) & 1u) << kt);
+        block.hmask[base + 3] |= (uint8_t) (((n3 >> g) & 1u) << kt);
+    }
+    for (int g = 0; g < 4; ++g) {
+        const int sh   = 2 * g;
+        const int base = 16 + 4 * g;
+        const int hg   = 4 + g;
+        qs_dst[base + 0] |= (uint8_t) (((b0 >> sh) & 3u) << q_shift);
+        qs_dst[base + 1] |= (uint8_t) (((b1 >> sh) & 3u) << q_shift);
+        qs_dst[base + 2] |= (uint8_t) (((b2 >> sh) & 3u) << q_shift);
+        qs_dst[base + 3] |= (uint8_t) (((b3 >> sh) & 3u) << q_shift);
+        block.hmask[base + 0] |= (uint8_t) (((n0 >> hg) & 1u) << kt);
+        block.hmask[base + 1] |= (uint8_t) (((n1 >> hg) & 1u) << kt);
+        block.hmask[base + 2] |= (uint8_t) (((n2 >> hg) & 1u) << kt);
+        block.hmask[base + 3] |= (uint8_t) (((n3 >> hg) & 1u) << kt);
+    }
+}
+
+// The compact layout is a plain re-packing of Q3_K super-blocks, so its constants
+// must stay in sync with block_q3_K: 32 rows of one 256-value super-block per group,
+// and 8 k32 tiles of (256 B low-2-bit quants + 128 B sign bits) per group.
+static_assert(32 * sizeof(block_q3_K) == HTP_Q3K_COMPACT_GROUP_BYTES,
+              "HTP_Q3K_COMPACT_GROUP_BYTES must match 32 block_q3_K");
+static_assert(8 * (256 + 128) == HTP_Q3K_COMPACT_QUANTS_BYTES,
+              "HTP_Q3K_COMPACT_QUANTS_BYTES must match 8 k32 quant tiles");
+static_assert(HTP_Q3K_COMPACT_QUANTS_BYTES + 32 * sizeof(ggml_half) + 12 * 32 == HTP_Q3K_COMPACT_GROUP_BYTES,
+              "group must be quants + 32 fp16 multipliers + 12x32 scale bytes");
+static_assert(HTP_Q3K_COMPACT_SCALES_OFFSET == HTP_Q3K_COMPACT_QUANTS_BYTES + 32 * sizeof(ggml_half),
+              "HTP_Q3K_COMPACT_SCALES_OFFSET must follow the multipliers");
+
+void htp_repack_q3k_compact(void * dst, const void * raw, int64_t ne0, int64_t ne1) {
+    GGML_ASSERT(ne0 > 0 && ne0 <= UINT32_MAX && ne0 % QK_K == 0 && ne1 > 0);
+    const size_t blocks_per_row = ne0 / QK_K;
+    const size_t slab_size = htp_q3k_compact_slab_size((uint32_t) ne0);
+    const uint64_t slab_count = ((uint64_t) ne1 + 31) / 32;
+    GGML_ASSERT(slab_size > 0 && slab_count <= SIZE_MAX / slab_size);
+
+    const auto * blocks = (const block_q3_K *) raw;
+    auto * slab = (uint8_t *) dst;
+    for (int64_t n = 0; n < ne1; n += 32, slab += slab_size) {
+        const int rows = (int) std::min<int64_t>(32, ne1 - n);
+        memset(slab, 0, slab_size);
+        for (size_t kb = 0; kb < blocks_per_row; kb++) {
+            uint8_t * group = slab + kb * HTP_Q3K_COMPACT_GROUP_BYTES;
+            uint8_t * multipliers = group + HTP_Q3K_COMPACT_QUANTS_BYTES;
+            uint8_t * scales = group + HTP_Q3K_COMPACT_SCALES_OFFSET;
+
+            for (int row = 0; row < rows; row++) {
+                const block_q3_K * b = blocks + ((size_t) n + row) * blocks_per_row + kb;
+                for (int kt = 0; kt < 8; kt++) {
+                    repack_q3_K_quant_tile(group + kt * (HTP_Q3K_COMPACT_QUANTS_BYTES / 8), b, row, kt);
+                }
+                memcpy(multipliers + row * sizeof(b->d), &b->d, sizeof(b->d));
+                for (size_t i = 0; i < sizeof(b->scales); i++) {
+                    scales[i * 32 + row] = b->scales[i];
+                }
+            }
+
+            // A zero signed scale is encoded as 32. Together with a +0 multiplier,
+            // this makes the expanded padding match the tiled layout's +0 scales.
+            if (rows < 32) {
+                for (int i = 8; i < 12; i++) {
+                    memset(scales + i * 32 + rows, 0xAA, 32 - rows);
+                }
+            }
+        }
+    }
+}
+
+void htp_unpack_q3k_compact(void * raw, const ggml_tensor * tensor, size_t offset, size_t size) {
+    GGML_ASSERT(offset <= ggml_nbytes(tensor) && size <= ggml_nbytes(tensor) - offset);
+    const size_t blocks_per_row = tensor->ne[0] / QK_K;
+    const size_t rows_per_slot = tensor->ne[1];
+    const size_t slab_size = htp_q3k_compact_slab_size((uint32_t) tensor->ne[0]);
+    const size_t slot_size = ((rows_per_slot + 31) / 32) * slab_size;
+    auto * dst = static_cast<uint8_t *>(raw);
+    const auto * packed = static_cast<const uint8_t *>(tensor->data);
+
+    while (size != 0) {
+        const size_t block_index = offset / sizeof(block_q3_K);
+        const size_t row_index = block_index / blocks_per_row;
+        const size_t slot = row_index / rows_per_slot;
+        const size_t slot_row = row_index % rows_per_slot;
+        const size_t row = slot_row % 32;
+        const uint8_t * group = packed + slot * slot_size + (slot_row / 32) * slab_size
+            + (block_index % blocks_per_row) * HTP_Q3K_COMPACT_GROUP_BYTES;
+        block_q3_K block = {};
+        for (int kt = 0; kt < 8; kt++) {
+            unpack_q3_K_quant_tile(block, group + kt * (HTP_Q3K_COMPACT_QUANTS_BYTES / 8), row, kt);
+        }
+        memcpy(&block.d, group + HTP_Q3K_COMPACT_QUANTS_BYTES + row * sizeof(block.d), sizeof(block.d));
+        for (size_t i = 0; i < sizeof(block.scales); i++) {
+            block.scales[i] = group[HTP_Q3K_COMPACT_SCALES_OFFSET + i * 32 + row];
+        }
+        const size_t inside = offset % sizeof(block);
+        const size_t bytes = (std::min)(size, sizeof(block) - inside);
+        memcpy(dst, reinterpret_cast<const uint8_t *>(&block) + inside, bytes);
+        dst += bytes;
+        offset += bytes;
+        size -= bytes;
+    }
+}
+
 static void repack_q3_K_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
     repack_kquant_to_tiled_grid<block_q3_K>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q3_K,
         [](uint8_t * tile, const block_q3_K * b, int row, int kt_local) {
             const float d     = GGML_FP16_TO_FP32(b->d);
-            uint8_t * lo_pl   = tile;
-            uint8_t * neg_pl  = tile + 256;
             ggml_half * sc_pl = (ggml_half *) (tile + 384);
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
-            repack_neon_q2_3_k_low2(b->qs, kt_local, lo_pl, row);
-            repack_neon_q3_k_hmask(b->hmask, kt_local, neg_pl, row);
-#else
-            for (int lk = 0; lk < 32; lk++) {
-                const int e   = kt_local * 32 + lk;
-                const int g   = lk >> 2;
-                const int pos = row * 4 + (lk & 3);
-                lo_pl[(g >> 2) * 128 + pos] |= (uint8_t) (q2_3_K_get_low2(b->qs, e) << ((g & 3) * 2));
-                if (!q3_K_get_hbit(b, e)) {
-                    neg_pl[pos] |= (uint8_t) (1 << g);
-                }
-            }
-#endif
+            repack_q3_K_quant_tile(tile, b, row, kt_local);
             for (int sub = 0; sub < 2; sub++) {
                 sc_pl[sub * 32 + row] = GGML_FP32_TO_FP16(d * (float) q3_K_get_scale(b->scales, kt_local * 2 + sub));
             }
@@ -1058,24 +1277,9 @@ static void repack_tiled_q3_K(void * data, const ggml_tensor * t, size_t offset,
             ggml_half sub_scales[16];
             for (int kt_local = 0; kt_local < 8; kt_local++) {
                 const uint8_t *   tile   = sb_tiles + kt_local * tile_size;
-                const uint8_t *   lo_pl  = tile;
-                const uint8_t *   neg_pl = tile + 256;
                 const ggml_half * sc_pl  = (const ggml_half *) (tile + 384);
 
-                for (int lk = 0; lk < 32; lk++) {
-                    const int e   = kt_local * 32 + lk;
-                    const int g   = lk >> 2;
-                    const int pos = row * 4 + (lk & 3);
-                    const uint8_t lo = (lo_pl[(g >> 2) * 128 + pos] >> ((g & 3) * 2)) & 3;
-
-                    const int c = e / 128;
-                    const int j = (e % 128) / 32;
-                    const int l = e % 32;
-                    b->qs[c * 32 + l] |= (uint8_t) (lo << (2 * j));
-                    if (!((neg_pl[pos] >> g) & 1)) {
-                        b->hmask[l] |= (uint8_t) (1 << (c * 4 + j));
-                    }
-                }
+                unpack_q3_K_quant_tile(*b, tile, row, kt_local);
 
                 for (int sub = 0; sub < 2; sub++) {
                     sub_scales[kt_local * 2 + sub] = sc_pl[sub * 32 + row];
@@ -1217,42 +1421,46 @@ static inline void pack_k4_scales_mins(uint8_t * scales, ggml_half * d, ggml_hal
     }
 }
 
-static inline void repack_k4_wb_row(const uint8_t * qs_sub, uint8_t * tile_dst, int row, bool high) {
+template <typename BlockT>
+static inline void repack_k4_quants(uint8_t * tile_dst, const BlockT * b, int row, int kt_local,
+                                    int64_t sb_per_row, bool use_neon) {
 #if defined(__ARM_NEON) || defined(__aarch64__)
-    repack_neon_k4_wb_row(qs_sub, tile_dst, row, high);
-#else
-    const int shift = high ? 4 : 0;
-    for (int p = 0; p < 4; ++p) {
-        for (int j = 0; j < 4; ++j) {
-            const uint8_t lo = (qs_sub[p * 8 + j]     >> shift) & 0x0F;
-            const uint8_t hi = (qs_sub[p * 8 + 4 + j] >> shift) & 0x0F;
-            tile_dst[p * 128 + row * 4 + j] = (uint8_t) ((hi << 4) | lo);
+    if (use_neon) {
+        if ((row & 7) == 0) {
+            const uint8_t * qs[8];
+            for (int rr = 0; rr < 8; ++rr) {
+                qs[rr] = b[rr * sb_per_row].qs + (kt_local / 2) * 32;
+            }
+            repack_neon_k4_rows(qs, tile_dst, row, (kt_local & 1) != 0);
         }
+        return;
     }
+#else
+    GGML_UNUSED(sb_per_row);
+    GGML_UNUSED(use_neon);
 #endif
-}
+    const uint8_t * qs_sub = b->qs + (kt_local / 2) * 32;
+    const int shift = (kt_local & 1) ? 4 : 0;
 
-static inline void unpack_k4_wb_row(uint8_t * qs_sub, const uint8_t * tile_src, int row, bool high) {
-    const int shift = high ? 4 : 0;
-    for (int p = 0; p < 4; ++p) {
-        for (int j = 0; j < 4; ++j) {
-            const uint8_t val = tile_src[p * 128 + row * 4 + j];
-            qs_sub[p * 8 + j]     |= (uint8_t) ((val & 0x0F) << shift);
-            qs_sub[p * 8 + 4 + j] |= (uint8_t) ((val >> 4)   << shift);
-        }
+    for (int cp = 0; cp < 16; cp++) {
+        const uint8_t q0 = (qs_sub[2 * cp + 0] >> shift) & 0x0F;
+        const uint8_t q1 = (qs_sub[2 * cp + 1] >> shift) & 0x0F;
+        tile_dst[cp * 32 + row] = (uint8_t) ((q1 << 4) | q0);
     }
 }
 
 static void repack_q4_K_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    const int64_t sb_per_row = t->ne[0] / QK_K;
+    const bool    use_neon   = (t->ne[1] % 8 == 0);
     repack_kquant_to_tiled_grid<block_q4_K>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q4_K,
-        [](uint8_t * tile_dst, const block_q4_K * b, int row, int kt_local) {
+        [sb_per_row, use_neon](uint8_t * tile_dst, const block_q4_K * b, int row, int kt_local) {
             const float d    = GGML_FP16_TO_FP32(b->d);
             const float dmin = GGML_FP16_TO_FP32(b->dmin);
 
             uint8_t sc, m;
             get_scale_min_k4(kt_local, b->scales, &sc, &m);
 
-            repack_k4_wb_row(b->qs + (kt_local / 2) * 32, tile_dst, row, (kt_local & 1) != 0);
+            repack_k4_quants(tile_dst, b, row, kt_local, sb_per_row, use_neon);
 
             ggml_half * scale_dst = (ggml_half *) (tile_dst + 512);
             scale_dst[2 * row + 0] = GGML_FP32_TO_FP16(d * (float) sc);
@@ -1270,7 +1478,14 @@ static void repack_tiled_q4_K(void * data, const ggml_tensor * t, size_t offset,
                 const uint8_t *   tile_src  = sb_tiles + kt_local * tile_size;
                 const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
 
-                unpack_k4_wb_row(b->qs + (kt_local / 2) * 32, tile_src, row, (kt_local & 1) != 0);
+                uint8_t * qs_sub = b->qs + (kt_local / 2) * 32;
+                const int shift  = (kt_local & 1) ? 4 : 0;
+
+                for (int cp = 0; cp < 16; cp++) {
+                    const uint8_t val = tile_src[cp * 32 + row];
+                    qs_sub[2 * cp + 0] |= (uint8_t) ((val & 0x0F) << shift);
+                    qs_sub[2 * cp + 1] |= (uint8_t) ((val >> 4)   << shift);
+                }
 
                 const float D = GGML_FP16_TO_FP32(scale_src[2 * row + 0]);
                 const float M = GGML_FP16_TO_FP32(scale_src[2 * row + 1]);
@@ -1283,8 +1498,10 @@ static void repack_tiled_q4_K(void * data, const ggml_tensor * t, size_t offset,
 }
 
 static void repack_q5_K_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    const int64_t sb_per_row = t->ne[0] / QK_K;
+    const bool    use_neon   = (t->ne[1] % 8 == 0);
     repack_kquant_to_tiled_grid<block_q5_K>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_Q5_K,
-        [](uint8_t * tile_dst, const block_q5_K * b, int row, int kt_local) {
+        [sb_per_row, use_neon](uint8_t * tile_dst, const block_q5_K * b, int row, int kt_local) {
             const float d     = GGML_FP16_TO_FP32(b->d);
             const float dmin  = GGML_FP16_TO_FP32(b->dmin);
             uint8_t * plane   = tile_dst + 640;
@@ -1292,20 +1509,21 @@ static void repack_q5_K_tiled(ggml_tensor * t, const void * data, size_t offset,
             uint8_t sc, m;
             get_scale_min_k4(kt_local, b->scales, &sc, &m);
 
-            repack_k4_wb_row(b->qs + (kt_local / 2) * 32, tile_dst, row, (kt_local & 1) != 0);
+            repack_k4_quants(tile_dst, b, row, kt_local, sb_per_row, use_neon);
 
             const uint8_t hbit = (uint8_t) (1 << kt_local);
 #if defined(__ARM_NEON) || defined(__aarch64__)
             repack_neon_q5_k_qh(b->qh, hbit, plane, row);
 #else
-            for (int j = 0; j < 4; ++j) {
-                uint8_t v = 0;
-                for (int g = 0; g < 8; ++g) {
-                    if (b->qh[4 * g + j] & hbit) {
-                        v |= (uint8_t) (1u << g);
-                    }
+            for (int cp = 0; cp < 16; cp++) {
+                const int i    = cp / 4;
+                const int lane = (cp % 4) * 32 + row;
+                if (b->qh[2 * cp + 0] & hbit) {
+                    plane[lane] |= (uint8_t) (1 << (2 * i));
                 }
-                plane[row * 4 + j] = v;
+                if (b->qh[2 * cp + 1] & hbit) {
+                    plane[lane] |= (uint8_t) (1 << (2 * i + 1));
+                }
             }
 #endif
 
@@ -1326,15 +1544,22 @@ static void repack_tiled_q5_K(void * data, const ggml_tensor * t, size_t offset,
                 const uint8_t *   plane     = tile_src + 640;
                 const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
 
-                unpack_k4_wb_row(b->qs + (kt_local / 2) * 32, tile_src, row, (kt_local & 1) != 0);
-
+                uint8_t * qs_sub   = b->qs + (kt_local / 2) * 32;
+                const int shift    = (kt_local & 1) ? 4 : 0;
                 const uint8_t hbit = (uint8_t) (1 << kt_local);
-                for (int j = 0; j < 4; ++j) {
-                    const uint8_t v = plane[row * 4 + j];
-                    for (int g = 0; g < 8; ++g) {
-                        if (v & (1u << g)) {
-                            b->qh[4 * g + j] |= hbit;
-                        }
+
+                for (int cp = 0; cp < 16; cp++) {
+                    const uint8_t val = tile_src[cp * 32 + row];
+                    qs_sub[2 * cp + 0] |= (uint8_t) ((val & 0x0F) << shift);
+                    qs_sub[2 * cp + 1] |= (uint8_t) ((val >> 4)   << shift);
+
+                    const int i    = cp / 4;
+                    const int lane = (cp % 4) * 32 + row;
+                    if (plane[lane] & (1 << (2 * i))) {
+                        b->qh[2 * cp + 0] |= hbit;
+                    }
+                    if (plane[lane] & (1 << (2 * i + 1))) {
+                        b->qh[2 * cp + 1] |= hbit;
                     }
                 }
 
@@ -1436,16 +1661,15 @@ static void repack_tiled_q1_0(void * data, const ggml_tensor * t, size_t offset,
         const uint8_t * matrix_src = (const uint8_t *) t->data + slice_idx * matrix_size;
 
         for (int ct = start_row / 32; ct < (end_row + 31) / 32; ct++) {
+            const int64_t tile_base = (int64_t) ct * 32;
+            const int row_lo = (int) (std::max)(int64_t(0),  start_row - tile_base);
+            const int row_hi = (int) (std::min)(int64_t(32), end_row   - tile_base);
             for (int kt = 0; kt < n_k_tiles; kt++) {
                 const uint8_t * tile_src = matrix_src + ((size_t) ct * n_k_tiles + kt) * tile_size;
                 const ggml_half * scale_src = (const ggml_half *) (tile_src + 512);
 
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = ct * 32 + row;
-                    if (r < start_row || r >= end_row) {
-                        continue;
-                    }
-
+                for (int row = row_lo; row < row_hi; row++) {
+                    const int64_t r = tile_base + row;
                     block_q1_0 & block = dst_slice[(r - start_row) * n_k_tiles + kt];
                     memset(block.qs, 0, sizeof(block.qs));
                     block.d = scale_src[row];
@@ -1463,188 +1687,41 @@ static void repack_tiled_q1_0(void * data, const ggml_tensor * t, size_t offset,
     }
 }
 
-// --- IQ2_XXS (lossless 264 B tile: 32 rows x 8 B of qs + 4 FP16 d for rows 4*kt_local..4*kt_local+3) ---
-
-#define IQ2_XXS_QS_PER_KT   4
-#define IQ2_XXS_QS_PL_BYTES 256
-#define IQ2_XXS_D_PER_KT    4
-
-static void repack_iq2_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    repack_kquant_to_tiled_grid<block_iq2_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XXS,
-        [](uint8_t * tile, const block_iq2_xxs * b, int row, int kt_local) {
-            ggml_half * dd_pl = (ggml_half *) (tile + IQ2_XXS_QS_PL_BYTES);
-            memcpy(tile + row * sizeof(uint16_t) * IQ2_XXS_QS_PER_KT, &b->qs[kt_local * IQ2_XXS_QS_PER_KT],
-                   sizeof(uint16_t) * IQ2_XXS_QS_PER_KT);
-            if (row / IQ2_XXS_D_PER_KT == kt_local) {
-                dd_pl[row % IQ2_XXS_D_PER_KT] = b->d;
+// IQ3_XXS tiled layout (392 B per 32x32 tile; 8 tiles = 3136 B = 32 x 98 B, zero byte inflation):
+//   [  0..127]: qs grid indices for groups g=0..3 (byte g*32 + row)
+//   [128..255]: qs grid indices for groups g=4..7 (byte (g-4)*32 + row)
+//   [256..383]: scales_and_signs uint32_t for row 0..31 (4 B/row)
+//   [384..391]: fp16 super-block scale d for 4 rows per tile (row = kt_local*4 + 0..3)
+static void repack_iq3_xxs_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    repack_kquant_to_tiled_grid<block_iq3_xxs>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_XXS,
+        [](uint8_t * tile, const block_iq3_xxs * b, int row, int kt_local) {
+            const uint8_t * qs  = b->qs + kt_local * 8;
+            const uint8_t * sas = b->qs + QK_K / 4 + kt_local * 4;
+            for (int g = 0; g < 4; g++) {
+                tile[g * 32 + row]       = qs[g];
+                tile[128 + g * 32 + row] = qs[4 + g];
+            }
+            memcpy(tile + 256 + row * 4, sas, 4);
+            if (row / 4 == kt_local) {
+                memcpy(tile + 384 + (row % 4) * 2, &b->d, sizeof(b->d));
             }
         });
 }
 
-static void repack_tiled_iq2_xxs(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    unpack_kquant_from_tiled_grid<block_iq2_xxs>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ2_XXS,
-        [](block_iq2_xxs * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
-            for (int kt_local = 0; kt_local < QK_K / 32; kt_local++) {
-                const uint8_t *   tile  = sb_tiles + kt_local * tile_size;
-                const ggml_half * dd_pl = (const ggml_half *) (tile + IQ2_XXS_QS_PL_BYTES);
-                memcpy(&b->qs[kt_local * IQ2_XXS_QS_PER_KT], tile + row * sizeof(uint16_t) * IQ2_XXS_QS_PER_KT,
-                       sizeof(uint16_t) * IQ2_XXS_QS_PER_KT);
-                if (row / IQ2_XXS_D_PER_KT == kt_local) {
-                    b->d = dd_pl[row % IQ2_XXS_D_PER_KT];
+static void repack_tiled_iq3_xxs(void * data, const ggml_tensor * t, size_t offset, size_t size) {
+    unpack_kquant_from_tiled_grid<block_iq3_xxs>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_IQ3_XXS,
+        [](block_iq3_xxs * b, const uint8_t * sb_tiles, size_t tile_size, int row) {
+            for (int kt_local = 0; kt_local < 8; kt_local++) {
+                const uint8_t * tile = sb_tiles + kt_local * tile_size;
+                uint8_t * qs  = b->qs + kt_local * 8;
+                uint8_t * sas = b->qs + QK_K / 4 + kt_local * 4;
+                for (int g = 0; g < 4; g++) {
+                    qs[g]     = tile[g * 32 + row];
+                    qs[4 + g] = tile[128 + g * 32 + row];
                 }
-            }
-        });
-}
-
-// --- NVFP4 (576 B tile: 4-K-grouped wb nibbles + 2 UE4M3 scales per row, one block-64 = 2 k-tiles) ---
-
-#define NVFP4_TILE_NIBBLE_BYTES 512
-#define NVFP4_KT_PER_BLOCK      (QK_NVFP4 / 32)
-#define NVFP4_SUB_PER_KT        (32 / QK_NVFP4_SUB)
-
-static inline void repack_nvfp4_wb_row(const uint8_t * qs, uint8_t * tile_dst, int row) {
-    for (int u = 0; u < NVFP4_SUB_PER_KT; ++u) {
-        const uint8_t * qs_sub = qs + u * (QK_NVFP4_SUB / 2);
-        for (int j = 0; j < 4; ++j) {
-            tile_dst[(2 * u + 0) * 128 + row * 4 + j] = (uint8_t) (((qs_sub[4 + j] & 0x0F) << 4) | (qs_sub[j] & 0x0F));
-            tile_dst[(2 * u + 1) * 128 + row * 4 + j] = (uint8_t) ((qs_sub[4 + j] & 0xF0) | (qs_sub[j] >> 4));
-        }
-    }
-}
-
-static inline void unpack_nvfp4_wb_row(uint8_t * qs, const uint8_t * tile_src, int row) {
-    for (int u = 0; u < NVFP4_SUB_PER_KT; ++u) {
-        uint8_t * qs_sub = qs + u * (QK_NVFP4_SUB / 2);
-        for (int j = 0; j < 4; ++j) {
-            const uint8_t p0 = tile_src[(2 * u + 0) * 128 + row * 4 + j];
-            const uint8_t p1 = tile_src[(2 * u + 1) * 128 + row * 4 + j];
-            qs_sub[j]     = (uint8_t) ((p0 & 0x0F) | ((p1 & 0x0F) << 4));
-            qs_sub[4 + j] = (uint8_t) ((p0 >> 4)   | (p1 & 0xF0));
-        }
-    }
-}
-
-static void repack_nvfp4_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    GGML_ASSERT(offset == 0);
-    GGML_ASSERT(t->ne[0] % QK_NVFP4 == 0);
-    GGML_UNUSED(size);
-
-    const block_nvfp4 * src = (const block_nvfp4 *) data;
-    const int64_t blocks_per_row = t->ne[0] / QK_NVFP4;
-    const int64_t n_k_tiles      = blocks_per_row * NVFP4_KT_PER_BLOCK;
-    const int64_t n_col_tiles    = hex_round_up(t->ne[1], 32) / 32;
-    const size_t  matrix_size    = (size_t) n_col_tiles * n_k_tiles * HTP_TENSOR_TILE_SIZE_NVFP4;
-    const size_t  ct_bytes       = (size_t) n_k_tiles * HTP_TENSOR_TILE_SIZE_NVFP4;
-
-    for (int64_t slice = 0; slice < t->ne[2] * t->ne[3]; ++slice) {
-        const block_nvfp4 * src_slice = src + slice * t->ne[1] * blocks_per_row;
-        uint8_t * dst_slice = (uint8_t *) t->data + slice * matrix_size;
-
-        repack_parallel_for_ct(matrix_size, (int) n_col_tiles, [&](int ct0, int ct1) {
-            // Padding rows require zeroed tiles
-            memset(dst_slice + (size_t) ct0 * ct_bytes, 0, (size_t) (ct1 - ct0) * ct_bytes);
-
-            const int64_t r0 = (int64_t) ct0 * 32;
-            const int64_t r1 = (std::min)((int64_t) ct1 * 32, t->ne[1]);
-            for (int64_t r = r0; r < r1; ++r) {
-                const int64_t ct  = r / 32;
-                const int     row = (int) (r % 32);
-                for (int64_t blk = 0; blk < blocks_per_row; ++blk) {
-                    const block_nvfp4 & b = src_slice[r * blocks_per_row + blk];
-                    for (int h = 0; h < NVFP4_KT_PER_BLOCK; ++h) {
-                        uint8_t * tile = dst_slice + (ct * n_k_tiles + blk * NVFP4_KT_PER_BLOCK + h) * HTP_TENSOR_TILE_SIZE_NVFP4;
-                        repack_nvfp4_wb_row(b.qs + h * 16, tile, row);
-                        for (int u = 0; u < NVFP4_SUB_PER_KT; ++u) {
-                            tile[NVFP4_TILE_NIBBLE_BYTES + u * 32 + row] = b.d[h * NVFP4_SUB_PER_KT + u];
-                        }
-                    }
-                }
-            }
-        });
-    }
-}
-
-static void repack_tiled_nvfp4(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    GGML_ASSERT(t->ne[0] % QK_NVFP4 == 0);
-    GGML_ASSERT(offset + size <= ggml_nbytes(t));
-
-    const size_t blocks_per_row   = t->ne[0] / QK_NVFP4;
-    const size_t blocks_per_slice = t->ne[1] * blocks_per_row;
-    const size_t n_k_tiles        = blocks_per_row * NVFP4_KT_PER_BLOCK;
-    const size_t n_col_tiles      = hex_round_up(t->ne[1], 32) / 32;
-    const size_t matrix_size      = n_col_tiles * n_k_tiles * HTP_TENSOR_TILE_SIZE_NVFP4;
-
-    const size_t first_block = offset / sizeof(block_nvfp4);
-    const size_t end_block   = (offset + size + sizeof(block_nvfp4) - 1) / sizeof(block_nvfp4);
-
-    for (size_t block_index = first_block; block_index < end_block; ++block_index) {
-        const size_t slice    = block_index / blocks_per_slice;
-        const size_t in_slice = block_index % blocks_per_slice;
-        const size_t r        = in_slice / blocks_per_row;
-        const size_t blk      = in_slice % blocks_per_row;
-        const size_t ct       = r / 32;
-        const int    row      = (int) (r % 32);
-
-        block_nvfp4 b = {};
-        for (int h = 0; h < NVFP4_KT_PER_BLOCK; ++h) {
-            const uint8_t * tile = (const uint8_t *) t->data + slice * matrix_size +
-                (ct * n_k_tiles + blk * NVFP4_KT_PER_BLOCK + h) * HTP_TENSOR_TILE_SIZE_NVFP4;
-            unpack_nvfp4_wb_row(b.qs + h * 16, tile, row);
-            for (int u = 0; u < NVFP4_SUB_PER_KT; ++u) {
-                b.d[h * NVFP4_SUB_PER_KT + u] = tile[NVFP4_TILE_NIBBLE_BYTES + u * 32 + row];
-            }
-        }
-
-        const size_t block_begin = block_index * sizeof(block_nvfp4);
-        const size_t copy_begin  = (std::max)(block_begin, offset);
-        const size_t copy_end    = (std::min)(block_begin + sizeof(block_nvfp4), offset + size);
-        memcpy((uint8_t *) data + copy_begin - offset, (const uint8_t *) &b + copy_begin - block_begin, copy_end - copy_begin);
-    }
-}
-
-// --- F8_E4M3 (1024 B tile: 32x32 in 4-K-grouped vrmpy byte order, lossless) ---
-
-static void repack_f8_e4m3_to_tiled(ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    repack_to_tiled_grid_32<uint8_t, 32>(t, data, offset, size, HTP_TENSOR_TILE_SIZE_F8_E4M3,
-        [](uint8_t * tile_dst, const uint8_t * src_slice, int64_t ne0, int64_t ne1, int64_t row_stride, int ct, int kt) {
-            for (int p = 0; p < 8; p++) {
-                const int64_t c_base = (int64_t) kt * 32 + p * 4;
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = (int64_t) ct * 32 + row;
-                    const uint8_t * r_ptr = (r < ne1) ? &src_slice[r * row_stride] : nullptr;
-                    uint8_t * dst = tile_dst + p * 128 + row * 4;
-                    if (r_ptr && c_base + 4 <= ne0) {
-                        memcpy(dst, r_ptr + c_base, 4);
-                    } else {
-                        for (int j = 0; j < 4; j++) {
-                            dst[j] = (r_ptr && c_base + j < ne0) ? r_ptr[c_base + j] : 0;
-                        }
-                    }
-                }
-            }
-        });
-}
-
-static void unpack_f8_e4m3_from_tiled(void * data, const ggml_tensor * t, size_t offset, size_t size) {
-    unpack_from_tiled_grid_32<uint8_t, 32>(data, t, offset, size, HTP_TENSOR_TILE_SIZE_F8_E4M3,
-        [](uint8_t * dst_slice, const uint8_t * tile_src, int64_t ne0, int64_t start_row, int64_t end_row, int64_t row_stride, int ct, int kt) {
-            for (int p = 0; p < 8; p++) {
-                const int64_t c_base = (int64_t) kt * 32 + p * 4;
-                for (int row = 0; row < 32; row++) {
-                    const int64_t r = (int64_t) ct * 32 + row;
-                    if (r >= start_row && r < end_row) {
-                        uint8_t * r_ptr = dst_slice + (r - start_row) * row_stride;
-                        const uint8_t * src = tile_src + p * 128 + row * 4;
-                        if (c_base + 4 <= ne0) {
-                            memcpy(r_ptr + c_base, src, 4);
-                        } else {
-                            for (int j = 0; j < 4; j++) {
-                                if (c_base + j < ne0) {
-                                    r_ptr[c_base + j] = src[j];
-                                }
-                            }
-                        }
-                    }
+                memcpy(sas, tile + 256 + row * 4, 4);
+                if (row / 4 == kt_local) {
+                    memcpy(&b->d, tile + 384 + (row % 4) * 2, sizeof(b->d));
                 }
             }
         });
@@ -1664,32 +1741,35 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
         case GGML_TYPE_Q4_1:
             repack_q4_1_tiled(tensor, data, 0, size);
             break;
-        case GGML_TYPE_Q5_0:
-            repack_q5_0_tiled(tensor, data, 0, size);
-            break;
-        case GGML_TYPE_Q5_1:
-            repack_q5_1_tiled(tensor, data, 0, size);
-            break;
         case GGML_TYPE_Q8_0:
             repack_q8_0_tiled(tensor, data, 0, size);
             break;
         case GGML_TYPE_MXFP4:
             repack_mxfp4_tiled(tensor, data, 0, size);
             break;
-        case GGML_TYPE_NVFP4:
-            repack_nvfp4_tiled(tensor, data, 0, size);
-            break;
-        case GGML_TYPE_F8_E4M3:
-            repack_f8_e4m3_to_tiled(tensor, data, 0, size);
-            break;
-        case GGML_TYPE_IQ2_XXS:
-            repack_iq2_xxs_tiled(tensor, data, 0, size);
-            break;
         case GGML_TYPE_Q2_0:
             repack_q2_0_tiled(tensor, data, 0, size);
             break;
+        case GGML_TYPE_IQ2_NL:
+            GGML_ABORT("IQ*_NL tiled repack not in this build (donor quant family)");
+            break;
+        case GGML_TYPE_IQ3_NL:
+            GGML_ABORT("IQ*_NL tiled repack not in this build (donor quant family)");
+            break;
+        case GGML_TYPE_IQ2_NL_G16:
+            GGML_ABORT("IQ*_NL tiled repack not in this build (donor quant family)");
+            break;
+        case GGML_TYPE_IQ3_NL_G16:
+            GGML_ABORT("IQ*_NL tiled repack not in this build (donor quant family)");
+            break;
+        case GGML_TYPE_IQ5_NL_G16:
+            GGML_ABORT("IQ*_NL tiled repack not in this build (donor quant family)");
+            break;
         case GGML_TYPE_Q2_K:
             repack_q2_K_tiled(tensor, data, 0, size);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            repack_iq3_xxs_tiled(tensor, data, 0, size);
             break;
         case GGML_TYPE_Q3_K:
             repack_q3_K_tiled(tensor, data, 0, size);
@@ -1720,6 +1800,15 @@ void htp_repack_tensor_tiled(ggml_tensor * tensor, const void * data, size_t siz
     }
 }
 
+void htp_repack_tensor_tiled_st(ggml_tensor * tensor, const void * data, size_t size) {
+    struct guard {
+        bool prev;
+        guard() : prev(g_repack_single_thread) { g_repack_single_thread = true; }
+        ~guard() { g_repack_single_thread = prev; }
+    } g;
+    htp_repack_tensor_tiled(tensor, data, size);
+}
+
 void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t offset, size_t size) {
     GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
 
@@ -1734,32 +1823,25 @@ void htp_unpack_tensor_tiled(void * data, const ggml_tensor * tensor, size_t off
         case GGML_TYPE_Q4_1:
             repack_tiled_q4_1(data, tensor, offset, size);
             break;
-        case GGML_TYPE_Q5_0:
-            repack_tiled_q5_0(data, tensor, offset, size);
-            break;
-        case GGML_TYPE_Q5_1:
-            repack_tiled_q5_1(data, tensor, offset, size);
-            break;
         case GGML_TYPE_Q8_0:
             repack_tiled_q8_0(data, tensor, offset, size);
             break;
         case GGML_TYPE_MXFP4:
             repack_tiled_mxfp4(data, tensor, offset, size);
             break;
-        case GGML_TYPE_NVFP4:
-            repack_tiled_nvfp4(data, tensor, offset, size);
-            break;
-        case GGML_TYPE_F8_E4M3:
-            unpack_f8_e4m3_from_tiled(data, tensor, offset, size);
-            break;
-        case GGML_TYPE_IQ2_XXS:
-            repack_tiled_iq2_xxs(data, tensor, offset, size);
-            break;
         case GGML_TYPE_Q2_0:
             repack_tiled_q2_0(data, tensor, offset, size);
             break;
+        
+        
+        
+        
+        
         case GGML_TYPE_Q2_K:
             repack_tiled_q2_K(data, tensor, offset, size);
+            break;
+        case GGML_TYPE_IQ3_XXS:
+            repack_tiled_iq3_xxs(data, tensor, offset, size);
             break;
         case GGML_TYPE_Q3_K:
             repack_tiled_q3_K(data, tensor, offset, size);

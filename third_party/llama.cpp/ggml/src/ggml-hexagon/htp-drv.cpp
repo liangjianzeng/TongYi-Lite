@@ -26,6 +26,7 @@
 
 #include "ggml-impl.h"
 #include "htp-drv.h"
+#include "ggml-hexagon-config.h"
 #include "libdl.h"
 
 #include <domain.h>
@@ -41,7 +42,6 @@ extern int opt_verbose;
 // Driver API types
 //
 
-typedef void   (*rpcmem_init_pfn_t)(void);
 typedef void * (*rpcmem_alloc_pfn_t)(int heapid, uint32_t flags, int size);
 typedef void * (*rpcmem_alloc2_pfn_t)(int heapid, uint32_t flags, size_t size);
 typedef void   (*rpcmem_free_pfn_t)(void * po);
@@ -89,7 +89,6 @@ typedef int (*remote_system_request_pfn_t)(system_req_payload * req);
 // Driver API pfns
 //
 
-rpcmem_init_pfn_t   rpcmem_init_pfn   = nullptr;
 rpcmem_alloc_pfn_t  rpcmem_alloc_pfn  = nullptr;
 rpcmem_alloc2_pfn_t rpcmem_alloc2_pfn = nullptr;
 rpcmem_free_pfn_t   rpcmem_free_pfn   = nullptr;
@@ -151,11 +150,11 @@ AEEResult dspqueue_create(int                 domain,
                           uint32_t            req_queue_size,
                           uint32_t            resp_queue_size,
                           dspqueue_callback_t packet_callback,
-                          dspqueue_callback_t error_callback,
+                          dspqueue_error_callback_t error_callback,
                           void *              callback_context,
                           dspqueue_t *        queue) {
-    return dspqueue_create_pfn(domain, flags, req_queue_size, resp_queue_size, packet_callback, error_callback,
-                               callback_context, queue);
+    return dspqueue_create_pfn(domain, flags, req_queue_size, resp_queue_size, packet_callback,
+                               (dspqueue_callback_t) error_callback, callback_context, queue);
 }
 
 AEEResult dspqueue_close(dspqueue_t queue) {
@@ -176,10 +175,6 @@ AEEResult dspqueue_write(dspqueue_t               queue,
     return dspqueue_write_pfn(queue, flags, num_buffers, buffers, message_length, message, timeout_us);
 }
 
-bool htpdrv_has_read_noblock(void) {
-    return dspqueue_read_noblock_pfn != nullptr;
-}
-
 AEEResult dspqueue_read(dspqueue_t               queue,
                         uint32_t *               flags,
                         uint32_t                 max_buffers,
@@ -189,9 +184,11 @@ AEEResult dspqueue_read(dspqueue_t               queue,
                         uint32_t *               message_length,
                         uint8_t *                message,
                         uint32_t                 timeout_us) {
-    if (timeout_us == 0 && dspqueue_read_noblock_pfn != nullptr) {
+    // Avoid the timed-read error path for empty polls where the driver offers
+    // a dedicated nonblocking read. Older drivers retain the timed-read path.
+    if (timeout_us == 0 && dspqueue_read_noblock_pfn) {
         return dspqueue_read_noblock_pfn(queue, flags, max_buffers, num_buffers, buffers, max_message_length,
-                                         message_length, message);
+                                     message_length, message);
     }
     return dspqueue_read_pfn(queue, flags, max_buffers, num_buffers, buffers, max_message_length, message_length,
                              message, timeout_us);
@@ -342,7 +339,6 @@ static std::string get_driver_path() {
 using dl_handle_ptr = std::unique_ptr<dl_handle, dl_handle_deleter>;
 
 int htpdrv_init() {
-    static dl_handle_ptr lib_cdsp_rpc_handle = nullptr;
     static bool initialized = false;
 #ifdef _WIN32
     std::string drv_path = get_driver_path() + "\\" + "libcdsprpc.dll";
@@ -371,7 +367,6 @@ int htpdrv_init() {
         }                                                                   \
     } while (0)
 
-    dlsym(handle.get(), rpcmem_init_pfn_t, rpcmem_init_pfn, rpcmem_init, true);
     dlsym(handle.get(), rpcmem_alloc_pfn_t, rpcmem_alloc_pfn, rpcmem_alloc, false);
     dlsym(handle.get(), rpcmem_alloc2_pfn_t, rpcmem_alloc2_pfn, rpcmem_alloc2, true);
     dlsym(handle.get(), rpcmem_free_pfn_t, rpcmem_free_pfn, rpcmem_free, false);
@@ -383,7 +378,7 @@ int htpdrv_init() {
     dlsym(handle.get(), dspqueue_export_pfn_t, dspqueue_export_pfn, dspqueue_export, false);
     dlsym(handle.get(), dspqueue_write_pfn_t, dspqueue_write_pfn, dspqueue_write, false);
     dlsym(handle.get(), dspqueue_read_pfn_t, dspqueue_read_pfn, dspqueue_read, false);
-    dlsym(handle.get(), dspqueue_read_noblock_pfn_t, dspqueue_read_noblock_pfn, dspqueue_read_noblock, true);
+    dlsym(handle.get(), dspqueue_read_noblock_pfn_t, dspqueue_read_noblock_pfn, dspqueue_read_noblock, false);
     dlsym(handle.get(), remote_handle64_open_pfn_t, remote_handle64_open_pfn, remote_handle64_open, false);
     dlsym(handle.get(), remote_handle64_invoke_pfn_t, remote_handle64_invoke_pfn, remote_handle64_invoke, false);
     dlsym(handle.get(), remote_handle_control_pfn_t, remote_handle_control_pfn, remote_handle_control, false);
@@ -392,16 +387,9 @@ int htpdrv_init() {
     dlsym(handle.get(), remote_handle64_close_pfn_t, remote_handle64_close_pfn, remote_handle64_close, false);
     dlsym(handle.get(), remote_system_request_pfn_t, remote_system_request_pfn, remote_system_request, true);
 
-    // Initialize the RPCMEM / DMA-BUF heap machinery once, before any allocation.
-    // No-op where the target sets the heap table up implicitly; required on some
-    // Android targets (e.g. Android 16 CDSP) where rpcmem_alloc alone yields a
-    // buffer whose fd fastrpc_mmap rejects.
-    if (rpcmem_init_pfn) {
-        GGML_LOG_INFO("ggml-hex: rpcmem_init\n");
-        rpcmem_init_pfn();
-    }
-
-    lib_cdsp_rpc_handle = std::move(handle);
+    // Backend registry sessions live until process exit. Keep their driver loaded
+    // so static teardown cannot unload FastRPC after Binder has been destroyed.
+    handle.release(); // NOLINT
     initialized         = true;
 
     return AEE_SUCCESS;
@@ -455,7 +443,7 @@ std::string htp_lib_dir() {
 
     std::vector<fs::path> candidates;
 
-    const char * env_dir = getenv("GGML_HEXAGON_LIBHTP_DIR");
+    const char * env_dir = ggml_hexagon_cfg_resolve_libhtp_dir();
     if (env_dir && *env_dir) {
         std::error_code ec;
         fs::path p = fs::absolute(env_dir, ec);

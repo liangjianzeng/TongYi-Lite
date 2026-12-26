@@ -21,22 +21,44 @@ extern size_t opt_mbuf_static;
 extern size_t opt_mbuf_total;
 
 extern int    opt_mm_select;
-extern int    opt_mm_fwht;
+extern bool   opt_moe_hmx_pipeline;
+extern bool   opt_moe_hmx_serial;
+// MUL_MAT_ID HVX-first window (n_tokens <= value goes HVX first; HMX stays the
+// fallback for shapes HVX cannot stage). 0 = derive from the session's HVX count.
+extern int    opt_mm_moe_hvx_first_max_nrows;
+// HVX-first attempt cap for MUL_MAT_ID: with >= HTP_MOE_HVX_WINDOW_NHVX_PLATEAU HVX
+// contexts, batches up to HTP_MOE_HVX_WINDOW_PLATEAU tokens try HVX first; fewer contexts
+// keep HTP_MM_MOE_HMX_MIN_NROWS as a conservative fallback. The plateau is the smallest
+// measured HVX-context count for the 32-token window: v79/SM8750 reports 6 and v81/SM8850
+// reports 8, and both are faster on HVX at n=18/32 (nubia v79 same-binary A/B: -76.1% /
+// -67.4%; n=64 unchanged). This is a session-derived heuristic for *which solver to try
+// first*; whether a concrete shape fits the VTCM budget is decided by the HVX layout
+// solver, whose UNSUPPORTED verdict falls back to HMX (also for shapes above the window).
+// One policy function so the kparams solver and the session log can never disagree.
+#define HTP_MOE_HVX_WINDOW_NHVX_PLATEAU 6
+#define HTP_MOE_HVX_WINDOW_PLATEAU      32
+int htp_moe_hvx_first_window(uint32_t n_hvx);
+// PR-06: dense MUL_MAT narrow-batch window (-1 = derive from n_hvx, 0 = never,
+// >0 = explicit m limit).  Independent of the MUL_MAT_ID window above.
+extern int    opt_mm_dense_hvx_max_rows;
 extern int    opt_fa_select;
 extern int    opt_fa_split;
 extern int    opt_li_select;
 extern int    opt_gdn_select;
-extern int    opt_ssm_select;
 extern int    opt_ar_select;
 extern int    opt_ar_scatter;
 
-extern int    opt_opbatch;
-extern int    opt_opqueue;
-extern int    opt_optrace;
-extern int    opt_oppoll;
-extern int    opt_opfusion;
-extern int    opt_oplower;
-extern int    opt_rt_repack;
+extern int      opt_opbatch;
+extern int      opt_opqueue;
+extern int      opt_optrace;
+extern int      opt_oppoll;
+extern uint64_t opt_opfusion;
+extern int      opt_vtcm_pin;
+extern int      opt_rt_repack;
+
+// Host-only flag stored in ggml_tensor::extra (never sent verbatim on wire; mapped to
+// HTP_TENSOR_FUSEABLE in htp_tensor::flags only when opt_vtcm_pin != 0 on single-HTP).
+#define HTP_TENSOR_HOST_PINNABLE (1U << 29)
 
 #ifndef HEX_VERBOSE
 #define HEX_VERBOSE(...) \
@@ -63,64 +85,52 @@ static inline bool ggml_hexagon_tensor_is_tiled(const struct ggml_tensor * t) {
     return (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_TILED) != 0;
 }
 
-static inline const struct ggml_tensor * htp_tensor_root(const struct ggml_tensor * t) {
-    while (t && t->view_src) {
-        t = t->view_src;
+// `extra` is shared with every other ggml backend. Only interpret it as Hexagon
+// flags when the tensor's storage is owned by this backend's device or
+// alloc-only buffer type. Tensors that are not allocated yet can only carry a
+// marker written by ggml_backend_mark_moe_expert_compact(); the marker is
+// converted to real flags in buffer_init_tensor().
+bool ggml_hexagon_tensor_extra_is_owned(const struct ggml_tensor * t);
+bool ggml_hexagon_tensor_is_pending_compact(const struct ggml_tensor * t);
+void ggml_hexagon_tensor_mark_pending_compact(struct ggml_tensor * t);
+void ggml_hexagon_tensor_forget_pending_compact(struct ggml_tensor * t);
+
+static inline bool ggml_hexagon_tensor_is_q3k_compact(const struct ggml_tensor * t) {
+    if (!t || t->type != GGML_TYPE_Q3_K) {
+        return false;
     }
-    return t;
-}
-
-static inline void ggml_hexagon_tensor_clear_lowered(struct ggml_tensor * t) {
-    for (; t != nullptr; t = t->view_src) {
-        ggml_hexagon_tensor_clear_flags(t, HTP_TENSOR_LOWERED_F16);
+    const auto * bank = t->view_src ? t->view_src : t;
+    // A pending mark is a token, not a flag word. It must be recognized before
+    // the buffer is attached; buffer_init_tensor() consumes it and writes the
+    // real HTP_TENSOR_Q3K_COMPACT flag afterwards.
+    if (ggml_hexagon_tensor_is_pending_compact(bank)) {
+        return true;
     }
-}
-
-static inline bool ggml_hexagon_tensor_is_lowered_f16(const struct ggml_tensor * t) {
-    return t && (ggml_hexagon_tensor_get_flags(t) & HTP_TENSOR_LOWERED_F16) != 0;
-}
-
-static inline bool htp_tensor_is_stored_f16(const struct ggml_tensor * t) {
-    return t && t->type == GGML_TYPE_F32 &&
-           (ggml_hexagon_tensor_is_lowered_f16(t) || ggml_hexagon_tensor_is_lowered_f16(htp_tensor_root(t)));
-}
-
-static inline enum ggml_type htp_effective_type(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? GGML_TYPE_F16 : t->type;
-}
-
-static inline uint8_t * htp_tensor_data_ptr(const struct ggml_tensor * t) {
-    if (!ggml_hexagon_tensor_is_lowered_f16(t) || !t->view_src) {
-        return (uint8_t *) t->data;
+    if (!ggml_hexagon_tensor_extra_is_owned(bank)) {
+        // A foreign buffer may keep a private pointer or integer in `extra`.
+        // Never decode those bits as Hexagon flags (and never abort on them).
+        return false;
     }
-    const struct ggml_tensor * root = htp_tensor_root(t);
-    return (uint8_t *) root->data + ((const uint8_t *) t->data - (const uint8_t *) root->data) / 2;
-}
-
-static inline size_t htp_tensor_nbytes(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_lowered_f16(t) ? (ggml_nbytes(t) / 2) : ggml_nbytes(t);
-}
-
-// Lower a tagged F32 tensor to F16 on the stack and clear HTP_TENSOR_LOWERED_F16 so lowering is idempotent.
-static inline struct ggml_tensor htp_tensor_lower_f16(const struct ggml_tensor * t) {
-    struct ggml_tensor m = *t;
-    if (ggml_hexagon_tensor_is_lowered_f16(t)) {
-        m.type = GGML_TYPE_F16;
-        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-            m.nb[d] /= 2;
-        }
-        m.view_offs /= 2;
-        m.data       = htp_tensor_data_ptr(t);
-        m.extra      = (void *) (uintptr_t) (ggml_hexagon_tensor_get_flags(t) & ~HTP_TENSOR_LOWERED_F16);
+    const uintptr_t flags = (uintptr_t) bank->extra;
+    constexpr uintptr_t allowed = HTP_TENSOR_WEIGHT | HTP_TENSOR_TILED | HTP_TENSOR_FENCE |
+                                  HTP_TENSOR_FUSEABLE | HTP_TENSOR_Q3K_COMPACT |
+                                  HTP_TENSOR_HOST_PINNABLE;
+    if ((flags & HTP_TENSOR_Q3K_COMPACT) == 0) {
+        return false;
     }
-    return m;
+    // The op encoding forwards the compact flag to the DSP, so a tensor with the
+    // compact bit plus unknown flag bits would have the host write it as tiled
+    // while the DSP reads it as compact. Refuse to guess: report and stop.
+    if ((flags & ~allowed) != 0) {
+        GGML_LOG_ERROR("ggml-hex: tensor %s : compact Q3_K set with unexpected flags %#x\n",
+                       t->name, (unsigned) (flags & ~allowed));
+        GGML_ABORT("ggml-hex: compact Q3_K tensor carries unknown flag bits");
+    }
+    return true;
 }
 
 static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
     if (opt_rt_repack == 0) {
-        return false;
-    }
-    if (!ggml_op_is_empty(t->op)) {
         return false;
     }
     if (t->buffer) {
@@ -133,16 +143,23 @@ static inline bool ggml_hexagon_tensor_can_tile(const struct ggml_tensor * t) {
 }
 
 static inline bool ggml_hexagon_tensor_will_tile(const struct ggml_tensor * t) {
-    return ggml_hexagon_tensor_is_tiled(t) || ggml_hexagon_tensor_can_tile(t);
+    return ggml_hexagon_tensor_is_tiled(t) || ggml_hexagon_tensor_is_q3k_compact(t) || ggml_hexagon_tensor_can_tile(t);
 }
 
 static inline bool htp_tensors_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
-    const uintptr_t a0 = (uintptr_t) htp_tensor_data_ptr(a);
-    const uintptr_t b0 = (uintptr_t) htp_tensor_data_ptr(b);
-    const uintptr_t a1 = a0 + htp_tensor_nbytes(a);
-    const uintptr_t b1 = b0 + htp_tensor_nbytes(b);
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
 
     return a0 < b1 && b0 < a1;
+}
+
+static inline bool htp_can_row_partition(const struct ggml_tensor * t) {
+    if (t->ne[1] > 1 && (t->nb[1] & 127) != 0) return false;
+    if (t->ne[2] > 1 && (t->nb[2] & 127) != 0) return false;
+    if (t->ne[3] > 1 && (t->nb[3] & 127) != 0) return false;
+    return true;
 }
 
 struct ggml_hexagon_session;
@@ -152,41 +169,36 @@ size_t       htp_session_vtcm_size(const struct ggml_hexagon_session * sess);
 uint32_t     htp_session_n_hvx(const struct ggml_hexagon_session * sess);
 uint32_t     htp_session_n_hmx(const struct ggml_hexagon_session * sess);
 uint32_t     htp_session_mdev_count(const struct ggml_hexagon_session * sess);
+bool         htp_session_has_capability(const struct ggml_hexagon_session * sess, uint32_t cap);
+// True when the tensor's buffer will be mapped with the extended (DMA64) mapping, which the
+// fused ROWNORM kernel cannot access. Uses the same decision as the enqueue path.
+bool         htp_session_tensor_is_extended(const struct ggml_hexagon_session * sess, const struct ggml_tensor * t);
+
+#include "ggml-hexagon.h"
+
+static inline const struct ggml_hexagon_moe_slot_map_desc * ggml_hexagon_get_moe_slot_map_desc(const struct ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return nullptr;
+    }
+    if ((uint32_t) op->op_params[15] != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC) {
+        return nullptr;
+    }
+    struct ggml_custom_op_params cp;
+    memcpy(&cp, op->op_params, sizeof(cp));
+    if (!cp.userdata) {
+        return nullptr;
+    }
+    const auto * desc = static_cast<const struct ggml_hexagon_moe_slot_map_desc *>(cp.userdata);
+    if (desc->magic != GGML_HEXAGON_MOE_SLOT_MAP_MAGIC || !desc->on_miss || desc->n_slots == 0) {
+        return nullptr;
+    }
+    return desc;
+}
+
+static inline bool ggml_hexagon_is_moe_slot_map_op(const struct ggml_tensor * op) {
+    return ggml_hexagon_get_moe_slot_map_desc(op) != nullptr;
+}
 
 htp_op_code  htp_op_remap(const struct ggml_tensor * t);
-
-enum htp_mm_scale_mode {
-    HTP_MM_SCALE_NONE = 0,
-    HTP_MM_SCALE_PER_TENSOR,
-    HTP_MM_SCALE_PER_CHANNEL,
-    HTP_MM_SCALE_PER_EXPERT,
-    HTP_MM_SCALE_PER_CHANNEL_EXPERT,
-};
-
-// classify weight scale (src_scale(op, 0)) of GGML_OP_MUL_MAT / GGML_OP_MUL_MAT_ID
-static inline enum htp_mm_scale_mode htp_get_mm_scale_mode(const struct ggml_tensor * op) {
-    const struct ggml_tensor * scale = ggml_get_src_scale(op, 0);
-    if (!scale) {
-        return HTP_MM_SCALE_NONE;
-    }
-    if (ggml_is_scalar(scale)) {
-        return HTP_MM_SCALE_PER_TENSOR;
-    }
-    if (op->op == GGML_OP_MUL_MAT_ID) {
-        const int64_t n_out    = op->src[0]->ne[1];
-        const int64_t n_expert = op->src[0]->ne[2];
-        if (scale->ne[0] == n_out && scale->ne[1] == n_expert && scale->ne[2] == 1 && scale->ne[3] == 1) {
-            return HTP_MM_SCALE_PER_CHANNEL_EXPERT;
-        }
-        if (ggml_is_vector(scale) && scale->ne[0] == n_expert) {
-            return HTP_MM_SCALE_PER_EXPERT;
-        }
-        GGML_ABORT("invalid MUL_MAT_ID weight scale shape");
-    }
-    if (ggml_is_vector(scale) && scale->ne[0] == op->src[0]->ne[1]) {
-        return HTP_MM_SCALE_PER_CHANNEL;
-    }
-    GGML_ABORT("invalid MUL_MAT weight scale shape");
-}
 
 #endif // HTP_COMMON_H

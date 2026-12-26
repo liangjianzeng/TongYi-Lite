@@ -10,33 +10,95 @@
 #include "htp-ops.h"
 #include "htp-vtcm.h"
 
+// Opt-in variants selected through the op's op_params[15] (ggml zeroes op_params for ADD/SUB/MUL/DIV,
+// so 0 always means "plain binary op"). Used by the MoE weight-normalisation fusion.
+#define HTP_BINARY_VARIANT_NONE          0
+#define HTP_BINARY_VARIANT_ROWNORM       2   // dst = src0 / clamp(sum_rows(src0)); min/max in op_params[0]/[1]
+#define HTP_BINARY_VARIANT_WEIGHTED_SUM       3  // dst[D,T] = sum_k src0[D,K,T] * src1[1,K,T] (fused MoE MUL + ADD_NX)
+#define HTP_BINARY_VARIANT_MUL_SCALAR_ADD     4  // dst[D,T] = src0[D,T] + src1[D,T] * src2[1,T] (fused shared-expert gate + add)
+#define HTP_BINARY_VARIANT_WEIGHTED_SUM_SHEXP 5  // dst[D,T] = sum_k src0[D,K,T]*src1[1,K,T] + src2[D,T]*src3[1,T] (+ optional src4[D,T])
+#define HTP_BINARY_VARIANT_DFLASH2_CONV       6  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t])
+#define HTP_BINARY_VARIANT_DFLASH2_CONV_ADD   7  // dst[H,T] = sum_{tap<K} x[p-tap]*(base[tap] + dyn[g,tap,t]) + res[H,T]
+#define HTP_BINARY_VARIANT_RESIDUAL_PROJ      8  // dst[D,T] = src0[D,T] + alpha * B @ (B^T @ src0); B=src1[D,r], alpha=params[0]
+#define HTP_DFLASH2_CONV_MAX_KERNEL           8
+#define HTP_RESIDUAL_PROJ_MAX_RANK            8
+
+static inline size_t htp_residual_proj_vtcm_bytes(uint32_t D, uint32_t r, uint32_t n_hvx, uint32_t batch_toks) {
+    const size_t row_aligned = ((size_t) D * sizeof(float) + 127u) & ~127u;
+    const size_t b_bytes     = ((size_t) r * row_aligned + 255u) & ~255u;
+    const size_t slot_bytes  = ((size_t) batch_toks * row_aligned + 255u) & ~255u;
+    const size_t hvx_stride  = 4u * slot_bytes; // 2 in + 2 out double-buffered slots per HVX thread
+    return b_bytes + (size_t) n_hvx * hvx_stride;
+}
+
+struct htp_dflash2_conv_vtcm_layout {
+    size_t off_base;
+    size_t off_dyn;
+    size_t off_x;
+    size_t off_y;
+    size_t off_res;
+    size_t dyn_row_bytes;
+    size_t dyn_row_aligned;
+    size_t row_bytes;
+    size_t total_bytes;
+};
+
+static inline void htp_dflash2_conv_vtcm_layout_build(
+        struct htp_dflash2_conv_vtcm_layout * L,
+        uint32_t H,
+        uint32_t n_groups,
+        uint32_t K,
+        uint32_t T) {
+    memset(L, 0, sizeof(*L));
+    const size_t row_bytes       = (size_t) H * sizeof(float);
+    const size_t base_bytes      = ((size_t) K * row_bytes + 255u) & ~255u;
+    const size_t dyn_row_bytes   = (size_t) K * n_groups * sizeof(float);
+    const size_t dyn_row_aligned = (dyn_row_bytes + 127u) & ~127u;
+    const size_t dyn_bytes       = ((size_t) T * dyn_row_aligned + 255u) & ~255u;
+    const size_t xy_bytes        = ((size_t) T * row_bytes + 255u) & ~255u;
+
+    L->row_bytes       = row_bytes;
+    L->dyn_row_bytes   = dyn_row_bytes;
+    L->dyn_row_aligned = dyn_row_aligned;
+    L->off_base        = 0;
+    L->off_dyn         = base_bytes;
+    L->off_x           = L->off_dyn + dyn_bytes;
+    L->off_y           = L->off_x + xy_bytes;
+    L->off_res         = 0;
+    L->total_bytes     = L->off_y + xy_bytes;
+}
+
+static inline void htp_dflash2_conv_add_vtcm_layout_build(
+        struct htp_dflash2_conv_vtcm_layout * L,
+        uint32_t H,
+        uint32_t n_groups,
+        uint32_t K,
+        uint32_t T) {
+    htp_dflash2_conv_vtcm_layout_build(L, H, n_groups, K, T);
+    const size_t xy_bytes = ((size_t) T * L->row_bytes + 255u) & ~255u;
+    L->off_res     = L->total_bytes;
+    L->total_bytes = L->off_res + xy_bytes;
+}
+
 enum htp_binary_kernel_type {
     HTP_BINARY_KERNEL_SAME_SHAPE = 0,
     HTP_BINARY_KERNEL_ROW_BCAST,
     HTP_BINARY_KERNEL_SCALAR,
     HTP_BINARY_KERNEL_ADD_ID,
-    HTP_BINARY_KERNEL_MUL_ID,
-    HTP_BINARY_KERNEL_MUL_ID_SCALAR,
     HTP_BINARY_KERNEL_COMPLEX,
     HTP_BINARY_KERNEL_REPEAT,
     HTP_BINARY_KERNEL_CHUNKED,
 };
 
-enum htp_binary_flags {
-    HTP_BINARY_FLAG_SPLIT_NE01   = (1u << 0),
-    HTP_BINARY_FLAG_SPLIT_NE02   = (1u << 1),
-    HTP_BINARY_FLAG_SRC1_STRIDED = (1u << 2),
-    HTP_BINARY_FLAG_SCALAR       = (1u << 3),
-};
-
 struct htp_binary_kernel_params {
     uint8_t  kernel_type;
-    uint8_t  flags;              // bitmask of enum htp_binary_flags
-    uint8_t  n_srcs;
-    uint8_t  src0_elem_size;
+    uint8_t  split_at_ne01;
+    uint8_t  split_at_ne02;
+    uint8_t  src1_strided;
 
-    uint8_t  src1_elem_size;
-    uint8_t  dst_elem_size;
+    uint8_t  n_srcs;
+    uint8_t  is_scalar;
+    uint8_t  pad[2];
 
     uint32_t n_hvx;
     uint32_t rows_per_buffer;
@@ -50,8 +112,10 @@ struct htp_binary_kernel_params {
     uint32_t vtcm_size;
 
     uint32_t chunk_size;
+    uint32_t chunk_bytes;
 
     struct fastdiv_values div_ne01;
+    struct fastdiv_values div_ne02;
     struct fastdiv_values div_ne012;
 
     struct fastdiv_values div_ne11;
@@ -67,18 +131,16 @@ static inline bool htp_binary_strides_safe(
     const struct ggml_tensor * src0,
     const struct ggml_tensor * src1,
     const struct ggml_tensor * dst,
-    size_t src0_elem_size,
-    size_t src1_elem_size,
-    size_t dst_elem_size
+    size_t elem_size
 ) {
-    (void) src1;
-    (void) src1_elem_size;
-    if ((src0->ne[0] != 1 && src0->nb[0] != src0_elem_size) ||
-        (dst->ne[0]  != 1 && dst->nb[0]  != dst_elem_size)) {
+    if ((src0->ne[0] != 1 && src0->nb[0] != elem_size) ||
+        (src1->ne[0] != 1 && src1->nb[0] != elem_size) ||
+        (dst->ne[0]  != 1 && dst->nb[0]  != elem_size)) {
         return false;
     }
-    if ((src0->ne[1] > 1 && src0->nb[1] < src0->ne[0] * src0_elem_size) ||
-        (dst->ne[1]  > 1 && dst->nb[1]  < dst->ne[0]  * dst_elem_size)) {
+    if ((src0->ne[1] > 1 && src0->nb[1] < src0->ne[0] * elem_size) ||
+        (src1->ne[1] > 1 && src1->nb[1] < src1->ne[0] * elem_size) ||
+        (dst->ne[1]  > 1 && dst->nb[1]  < dst->ne[0]  * elem_size)) {
         return false;
     }
     return true;
@@ -122,28 +184,24 @@ static inline void htp_binary_vtcm_layout_build(
     const uint32_t n_srcs = kparams->n_srcs > 2 ? kparams->n_srcs : 2;
 
     if (kparams->kernel_type == HTP_BINARY_KERNEL_CHUNKED) {
-        const size_t src0_chunk_bytes = hex_round_up((size_t) kparams->chunk_size * kparams->src0_elem_size, 128);
-        const size_t src1_chunk_bytes = hex_round_up((size_t) kparams->chunk_size * kparams->src1_elem_size, 128);
-        const size_t dst_chunk_bytes  = hex_round_up((size_t) kparams->chunk_size * kparams->dst_elem_size, 128);
-        if (src0_chunk_bytes == 0 || src1_chunk_bytes == 0 || dst_chunk_bytes == 0) {
+        const size_t chunk_bytes = kparams->chunk_bytes;
+        if (chunk_bytes == 0) {
             return;
         }
 
-        const bool is_scalar = (kparams->flags & HTP_BINARY_FLAG_SCALAR) != 0;
+        L->src0_bytes_per_hvx = 2 * chunk_bytes;
+        L->src1_bytes_per_hvx = kparams->is_scalar ? 0 : (2 * (n_srcs - 1) * chunk_bytes);
+        L->dst_bytes_per_hvx  = 2 * chunk_bytes;
 
-        L->src0_bytes_per_hvx = 2 * src0_chunk_bytes;
-        L->src1_bytes_per_hvx = is_scalar ? 0 : (2 * (n_srcs - 1) * src1_chunk_bytes);
-        L->dst_bytes_per_hvx  = 2 * dst_chunk_bytes;
-
-        L->src0_spad_half_size = src0_chunk_bytes;
-        L->src1_spad_half_size = is_scalar ? 0 : src1_chunk_bytes;
-        L->dst_spad_half_size  = dst_chunk_bytes;
+        L->src0_spad_half_size = chunk_bytes;
+        L->src1_spad_half_size = kparams->is_scalar ? 0 : chunk_bytes;
+        L->dst_spad_half_size  = chunk_bytes;
 
         L->rows_per_buffer = 1;
         L->src1_size = 0;
 
         const size_t src0_total = n_hvx * L->src0_bytes_per_hvx;
-        const size_t src1_total = is_scalar ? 128 : (n_hvx * L->src1_bytes_per_hvx);
+        const size_t src1_total = kparams->is_scalar ? 128 : (n_hvx * L->src1_bytes_per_hvx);
         const size_t dst_total  = n_hvx * L->dst_bytes_per_hvx;
 
         size_t off = 0;
@@ -211,18 +269,13 @@ static inline bool htp_binary_solve_chunked(
     struct htp_binary_vtcm_layout * L,
     struct htp_binary_kernel_params * kparams,
     uint32_t total_elems,
-    uint32_t src0_elem_size,
-    uint32_t src1_elem_size,
-    uint32_t dst_elem_size,
+    uint32_t elem_size,
     uint32_t max_hvx,
     uint32_t n_srcs,
     bool is_scalar,
     size_t vtcm_size
 ) {
     const size_t n_bufs = is_scalar ? 2 : (size_t) n_srcs + 1;
-    const uint32_t elem_size = src0_elem_size > src1_elem_size ?
-        (src0_elem_size > dst_elem_size ? src0_elem_size : dst_elem_size) :
-        (src1_elem_size > dst_elem_size ? src1_elem_size : dst_elem_size);
     const size_t scalar_bytes = is_scalar ? 128 : 0;
     const size_t budget_per_buf = (max_hvx > 0 && vtcm_size > scalar_bytes)
         ? hex_align_down((vtcm_size - scalar_bytes) / (2 * max_hvx * n_bufs), 128)
@@ -238,6 +291,7 @@ static inline bool htp_binary_solve_chunked(
     const uint32_t chunk_size  = (target_chunk_elems < min_chunk_elems) ? min_chunk_elems
                                : (target_chunk_elems > max_chunk_elems) ? max_chunk_elems
                                : target_chunk_elems;
+    const uint32_t chunk_bytes  = hex_round_up(chunk_size * elem_size, 128);
     const uint32_t total_chunks = (total_elems + chunk_size - 1) / chunk_size;
     const uint32_t n_hvx        = (total_chunks >= 2) ? (max_hvx < total_chunks ? max_hvx : total_chunks) : 1;
 
@@ -245,16 +299,11 @@ static inline bool htp_binary_solve_chunked(
     kparams->n_hvx                 = n_hvx;
     kparams->n_srcs                = (uint8_t) n_srcs;
     kparams->rows_per_buffer       = 1;
-    kparams->src0_elem_size        = (uint8_t) src0_elem_size;
-    kparams->src1_elem_size        = (uint8_t) src1_elem_size;
-    kparams->dst_elem_size         = (uint8_t) dst_elem_size;
+    kparams->src1_row_size_aligned = is_scalar ? 0 : kparams->src0_row_size_aligned;
     kparams->src1_size             = 0;
     kparams->chunk_size            = chunk_size;
-    if (is_scalar) {
-        kparams->flags |= HTP_BINARY_FLAG_SCALAR;
-    } else {
-        kparams->flags &= ~HTP_BINARY_FLAG_SCALAR;
-    }
+    kparams->chunk_bytes           = chunk_bytes;
+    kparams->is_scalar             = is_scalar ? 1 : 0;
 
     htp_binary_vtcm_layout_build(L, kparams, vtcm_size);
     if (L->total_bytes == 0 || L->total_bytes > vtcm_size) {

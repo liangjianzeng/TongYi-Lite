@@ -8,7 +8,6 @@
 
 #include "hex-utils.h"
 #include "hvx-base.h"
-#include "hvx-repl.h"
 #include "hvx-types.h"
 
 static inline HVX_Vector hvx_vec_reduce_sum_n_i32(HVX_Vector in, unsigned int n) {
@@ -175,6 +174,21 @@ static inline HVX_Vector hvx_vec_reduce_max_f32(HVX_Vector in) {
     }
 
     return _max;
+}
+
+static inline HVX_Vector hvx_vec_reduce_max_f32x4(HVX_Vector_x4 in) {
+    HVX_VectorPair max_p01 = Q6_W_vshuff_VVR(in.v[1], in.v[0], 4);
+    HVX_VectorPair max_p23 = Q6_W_vshuff_VVR(in.v[3], in.v[2], 4);
+    HVX_Vector     max_sf01 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(max_p01), Q6_V_hi_W(max_p01));
+    HVX_Vector     max_sf23 = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(max_p23), Q6_V_hi_W(max_p23));
+
+    HVX_VectorPair max_p0123 = Q6_W_vshuff_VVR(max_sf23, max_sf01, 8);
+    HVX_Vector     max_sf    = Q6_Vsf_vmax_VsfVsf(Q6_V_lo_W(max_p0123), Q6_V_hi_W(max_p0123));
+
+    max_sf = Q6_Vsf_vmax_VsfVsf(max_sf, Q6_V_vror_VR(max_sf, VLEN / 2));
+    max_sf = Q6_Vsf_vmax_VsfVsf(max_sf, Q6_V_vror_VR(max_sf, VLEN / 4));
+    max_sf = Q6_Vsf_vmax_VsfVsf(max_sf, Q6_V_vror_VR(max_sf, VLEN / 8));
+    return max_sf;
 }
 
 static inline HVX_Vector hvx_vec_reduce_max2_f32(HVX_Vector in, HVX_Vector _max) {
@@ -398,19 +412,6 @@ static inline void hvx_argmax_f32(
 
     *out_val = best_val;
     *out_idx = best_idx;
-}
-
-// Reduce abs-max independently across low 32 and high 32 F16 lanes
-static inline HVX_Vector hvx_vec_reduce_abs_max_half_f16(HVX_Vector v) {
-    HVX_Vector m = hvx_vec_abs_f16(v);
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 2));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 4));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 8));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 16));
-    m = Q6_Vhf_vmax_VhfVhf(m, Q6_V_vror_VR(m, 32));
-    HVX_Vector m_lo = hvx_vec_repl_f16(m);
-    HVX_Vector m_hi = hvx_vec_repl_f16(Q6_V_vror_VR(m, 64));
-    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), m_lo, m_hi);
 }
 
 #undef hvx_reduce_loop_body

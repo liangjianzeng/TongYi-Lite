@@ -408,8 +408,76 @@ static __inline int _stub_method_5(remote_handle64 _handle, uint32_t _mid, uint3
    return _nErr;
 }
 __QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_hwinfo)(remote_handle64 _handle, uint32* n_threads, uint32* n_hvx, uint32* n_hmx, uint64* vtcm_size) __QAIC_STUB_ATTRIBUTE {
-   uint32_t _mid = 8;
-   return _stub_method_5(_handle, _mid, (uint32_t*)n_threads, (uint32_t*)n_hvx, (uint32_t*)n_hmx, (uint64_t*)vtcm_size);
+    uint32_t _mid = 8;
+    return _stub_method_5(_handle, _mid, (uint32_t*)n_threads, (uint32_t*)n_hvx, (uint32_t*)n_hmx, (uint64_t*)vtcm_size);
+}
+/* --- hand-extended (qaic-faithful) stubs for htp_iface.idl appends.
+ * Method ids pinned: capabilities=9, mmap_stats=10, slab_table=11, hap_cmd=12,
+ * mmap_extended=13, abi_version=14. Mirror of htp_iface.h declarations;
+ * regenerate with qaic when the Hexagon SDK toolchain is available.
+ */
+static __inline int _stub_method_6(remote_handle64 _handle, uint32_t _mid, uint32_t _rout0[1]) {
+    int _numIn[1] = {0};
+    remote_arg _pra[1] = {0};
+    uint64_t _primROut[1]= {0};
+    int _nErr = 0;
+    _numIn[0] = 0;
+    _pra[(_numIn[0] + 0)].buf.pv = (void*)_primROut;
+    _pra[(_numIn[0] + 0)].buf.nLen = sizeof(_primROut);
+    _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _pra));
+    _COPY(_rout0, 0, _primROut, 0, 4);
+    _CATCH_FARF(_nErr) {
+       _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _mid, __func__);
+    }
+    return _nErr;
+}
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_capabilities)(remote_handle64 _handle, uint32* flags) __QAIC_STUB_ATTRIBUTE {
+    uint32_t _mid = 9;
+    return _stub_method_6(_handle, _mid, (uint32_t*)flags);
+}
+static __inline int _stub_method_7(remote_handle64 _handle, uint32_t _mid, void* _routBuf, size_t _routLen) {
+    remote_arg _pra[1] = {0};
+    int _nErr = 0;
+    _pra[0].buf.pv = _routBuf;
+    _pra[0].buf.nLen = _routLen;
+    _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _pra));
+    _CATCH_FARF(_nErr) {
+       _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _mid, __func__);
+    }
+    return _nErr;
+}
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_mmap_stats)(remote_handle64 _handle, htp_iface_mmap_counters* stats) __QAIC_STUB_ATTRIBUTE {
+    uint32_t _mid = 10;
+    return _stub_method_7(_handle, _mid, (void*)stats, sizeof(htp_iface_mmap_counters));
+}
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_slab_table)(remote_handle64 _handle, htp_iface_slab_table_stats* stats) __QAIC_STUB_ATTRIBUTE {
+    uint32_t _mid = 11;
+    return _stub_method_7(_handle, _mid, (void*)stats, sizeof(htp_iface_slab_table_stats));
+}
+static __inline int _stub_method_8(remote_handle64 _handle, uint32_t _mid, const void* _inBuf, size_t _inLen, void* _routBuf, size_t _routLen) {
+    remote_arg _pra[2] = {0};
+    int _nErr = 0;
+    _pra[0].buf.pv = (void*)_inBuf;
+    _pra[0].buf.nLen = _inLen;
+    _pra[1].buf.pv = _routBuf;
+    _pra[1].buf.nLen = _routLen;
+    _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 1, 1, 0, 0), _pra));
+    _CATCH_FARF(_nErr) {
+       _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 1, 1, 0, 0), _mid, __func__);
+    }
+    return _nErr;
+}
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_hap_cmd)(remote_handle64 _handle, const htp_iface_hap_payload* cmd, htp_iface_hap_payload* out_cmd) __QAIC_STUB_ATTRIBUTE {
+    uint32_t _mid = 12;
+    return _stub_method_8(_handle, _mid, (const void*)cmd, sizeof(htp_iface_hap_payload), (void*)out_cmd, sizeof(htp_iface_hap_payload));
+}
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_mmap_extended)(remote_handle64 _handle, uint32 fd, uint64 size) __QAIC_STUB_ATTRIBUTE {
+    uint32_t _mid = 13;
+    return _stub_method_2(_handle, _mid, (uint32_t*)&fd, (uint64_t*)&size);
+}
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_abi_version)(remote_handle64 _handle, uint32* abi_version) __QAIC_STUB_ATTRIBUTE {
+    uint32_t _mid = 14;
+    return _stub_method_6(_handle, _mid, (uint32_t*)abi_version);
 }
 #ifdef __cplusplus
 }

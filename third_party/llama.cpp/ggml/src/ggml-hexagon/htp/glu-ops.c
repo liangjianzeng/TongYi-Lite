@@ -1,11 +1,15 @@
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-but-set-variable"
+
 #include <HAP_farf.h>
 
 #include <math.h>
 #include <string.h>
 
 #include "dma-queue.h"
-#include "dma-pipeline.h"
 #include "hvx-utils.h"
+#include "hvx-norm.h"
 
 #define GGML_COMMON_DECL_C
 #include "ggml-common.h"
@@ -104,6 +108,10 @@ struct htp_glu_context {
     size_t                   vtcm_src0_size_per_hvx;
     size_t                   vtcm_src1_size_per_hvx;
     size_t                   vtcm_dst_size_per_hvx;
+
+    const float *            vtcm_weight;
+    float                    rms_eps;
+    float                    rms_scale;
 };
 
 #define htp_glu_op_preamble                                            \
@@ -112,7 +120,87 @@ struct htp_glu_context {
     const size_t dst_row_size_aligned  = gctx->dst_row_size_aligned;   \
     const int    nc                    = gctx->nc;
 
-// swiglu(x) = x1 * sigmoid(x0)
+static __attribute__((noinline)) void hvx_swiglu_f32_tail(HVX_Vector * restrict vdst,
+                                                          const HVX_Vector * restrict vsrc0,
+                                                          const HVX_Vector * restrict vsrc1,
+                                                          uint32_t i, uint32_t nvec) {
+    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+    _Pragma("clang loop unroll(disable)")
+    for (; i < nvec; i++) {
+        HVX_Vector x0  = vsrc0[i];
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(x0, v_one, v_max_exp, v_min_exp);
+        HVX_Vector v1  = hvx_vec_mul_f32_f32(x0, sig);
+        vdst[i]        = hvx_vec_mul_f32_f32(v1, vsrc1[i]);
+    }
+}
+
+// swiglu(x0, x1) = x0 * sigmoid(x0) * x1
+static __attribute__((noinline)) void hvx_swiglu_f32_vec(HVX_Vector * restrict vdst,
+                                                         const HVX_Vector * restrict vsrc0,
+                                                         const HVX_Vector * restrict vsrc1,
+                                                         uint32_t nvec) {
+    uint32_t i = 0;
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (; i + 4u <= nvec; i += 4u) {
+        HVX_Vector s0, s1, s2, s3;
+        hvx_vec_sigmoid_f32x4(vsrc0[i + 0], vsrc0[i + 1], vsrc0[i + 2], vsrc0[i + 3], &s0, &s1, &s2, &s3);
+
+        const HVX_Vector min_exp = hvx_vec_splat_f32(-85.0f);
+        const HVX_Vector v_zero  = Q6_V_vzero();
+        const HVX_Vector x0 = vsrc0[i + 0], x1 = vsrc0[i + 1], x2 = vsrc0[i + 2], x3 = vsrc0[i + 3];
+        const HVX_Vector u0 = vsrc1[i + 0], u1 = vsrc1[i + 1], u2 = vsrc1[i + 2], u3 = vsrc1[i + 3];
+        const HVX_Vector gu0 = Q6_Vqf32_vmpy_VsfVsf(x0, u0);
+        const HVX_Vector gu1 = Q6_Vqf32_vmpy_VsfVsf(x1, u1);
+        const HVX_Vector gu2 = Q6_Vqf32_vmpy_VsfVsf(x2, u2);
+        const HVX_Vector gu3 = Q6_Vqf32_vmpy_VsfVsf(x3, u3);
+
+        vdst[i + 0] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x0, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(gu0, Q6_Vqf32_vadd_VsfVsf(s0, v_zero))), v_zero);
+        vdst[i + 1] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x1, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(gu1, Q6_Vqf32_vadd_VsfVsf(s1, v_zero))), v_zero);
+        vdst[i + 2] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x2, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(gu2, Q6_Vqf32_vadd_VsfVsf(s2, v_zero))), v_zero);
+        vdst[i + 3] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(x3, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(gu3, Q6_Vqf32_vadd_VsfVsf(s3, v_zero))), v_zero);
+    }
+
+    if (__builtin_expect(i < nvec, 0)) {
+        hvx_swiglu_f32_tail(vdst, vsrc0, vsrc1, i, nvec);
+    }
+}
+
+static __attribute__((noinline)) void glu_sigmoid_f32_row(uint8_t * dst, const uint8_t * src, uint32_t n) {
+    hvx_sigmoid_f32_aa(dst, src, n);
+}
+
+static __attribute__((noinline)) void glu_mul_mul_f32_row(uint8_t * dst,
+                                                          const uint8_t * src0,
+                                                          const uint8_t * src1,
+                                                          const uint8_t * src2,
+                                                          uint32_t n) {
+    hvx_mul_mul_f32_aa(dst, src0, src1, src2, n);
+}
+
+static __attribute__((noinline)) void glu_oai_prep_f32_row(uint8_t * restrict dst,
+                                                           uint8_t * restrict src0,
+                                                           uint8_t * restrict src1,
+                                                           uint32_t n,
+                                                           float alpha,
+                                                           float limit) {
+    hvx_min_scalar_f32(src0, src0, limit, n);
+    hvx_clamp_scalar_f32(src1, src1, -limit, limit, n);
+    hvx_add_scalar_f32(src1, src1, 1.0f, n);
+    hvx_mul_scalar_f32(dst, src0, alpha, n);
+}
+
+static __attribute__((noinline)) void glu_clamp_prep_f32_row(uint8_t * restrict src0,
+                                                             uint8_t * restrict src1,
+                                                             uint32_t n,
+                                                             float limit) {
+    hvx_min_scalar_f32(src0, src0, limit, n);
+    hvx_clamp_scalar_f32(src1, src1, -limit, limit, n);
+}
+
 static void swiglu_f32(const float * restrict src0,
                                                  const float * restrict src1,
                                                  float * restrict dst,
@@ -120,13 +208,23 @@ static void swiglu_f32(const float * restrict src0,
                                                  const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
 
+    const uint32_t epv = 128 / sizeof(float);
+    if ((nc & (epv - 1)) == 0 &&
+        src0_row_size_aligned == (size_t) nc * sizeof(float) &&
+        src1_row_size_aligned == (size_t) nc * sizeof(float) &&
+        dst_row_size_aligned  == (size_t) nc * sizeof(float)) {
+        hvx_swiglu_f32_vec((HVX_Vector *) dst, (const HVX_Vector *) src0, (const HVX_Vector *) src1,
+                           num_rows * ((uint32_t) nc / epv));
+        return;
+    }
+
     for (uint32_t ib = 0; ib < num_rows; ib++) {
         const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
         const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
         uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        hvx_sigmoid_f32_aa(dst_ptr, src0_ptr, nc);
-        hvx_mul_mul_f32_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        glu_sigmoid_f32_row(dst_ptr, src0_ptr, nc);
+        glu_mul_mul_f32_row(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
     }
 }
 
@@ -141,22 +239,13 @@ static void swiglu_oai_f32(const float * restrict src0,
     const float limit = ((const float *) (gctx->octx->op_params))[3];
 
     for (uint32_t ib = 0; ib < num_rows; ib++) {
-        const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
-        const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
-        uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
+        uint8_t * restrict src0_ptr = (uint8_t *) src0 + (ib * src0_row_size_aligned);
+        uint8_t * restrict src1_ptr = (uint8_t *) src1 + (ib * src1_row_size_aligned);
+        uint8_t * restrict dst_ptr  = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        // x (src0_ptr) = std::min(src0_p[k], limit);
-        hvx_min_scalar_f32((uint8_t *) src0_ptr, src0_ptr, limit, nc);
-        // y1 (src1_ptr) = std::clamp(src1_p[k], -limit, limit);
-        hvx_clamp_scalar_f32((uint8_t *) src1_ptr, src1_ptr, -limit, limit, nc);
-        // y (src1_ptr) = y1 + 1.f
-        hvx_add_scalar_f32((uint8_t *) src1_ptr, src1_ptr, 1.0, nc);
-        // x1 (dst_ptr) = alpha * x
-        hvx_mul_scalar_f32(dst_ptr, src0_ptr, alpha, nc);
-        // x2 (dst_ptr) = sigmoid(x1) = 1/(1+exp(-x1))
-        hvx_sigmoid_f32_aa(dst_ptr, dst_ptr, nc);
-        // out = x * sigmoid(alpha * x) * (y + 1.f)
-        hvx_mul_mul_f32_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        glu_oai_prep_f32_row(dst_ptr, src0_ptr, src1_ptr, nc, alpha, limit);
+        glu_sigmoid_f32_row(dst_ptr, dst_ptr, nc);
+        glu_mul_mul_f32_row(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
     }
 }
 
@@ -169,19 +258,81 @@ static void swiglu_clamp_f32(const float * restrict src0,
     const float limit = ((const float *) (gctx->octx->op_params))[3];
 
     for (uint32_t ib = 0; ib < num_rows; ib++) {
-        const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
-        const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
-        uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
+        uint8_t * restrict src0_ptr = (uint8_t *) src0 + (ib * src0_row_size_aligned);
+        uint8_t * restrict src1_ptr = (uint8_t *) src1 + (ib * src1_row_size_aligned);
+        uint8_t * restrict dst_ptr  = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        hvx_min_scalar_f32((uint8_t *) src0_ptr, src0_ptr, limit, nc);
-        hvx_clamp_scalar_f32((uint8_t *) src1_ptr, src1_ptr, -limit, limit, nc);
-        hvx_sigmoid_f32_aa(dst_ptr, src0_ptr, nc);
-        hvx_mul_mul_f32_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        glu_clamp_prep_f32_row(src0_ptr, src1_ptr, nc, limit);
+        glu_sigmoid_f32_row(dst_ptr, src0_ptr, nc);
+        glu_mul_mul_f32_row(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
     }
 }
 
 static const float GELU_COEF_A     = 0.044715f;
 static const float SQRT_2_OVER_PI  = 0.79788456080286535587989211986876f;
+
+static __attribute__((noinline)) void hvx_geglu_f32_vec4(HVX_Vector * restrict vdst,
+                                                         const HVX_Vector * restrict vsrc0,
+                                                         const HVX_Vector * restrict vsrc1,
+                                                         uint32_t nvec) {
+    const float GELU_COEF_A_TIMES_SQRT = GELU_COEF_A * SQRT_2_OVER_PI;
+    const HVX_Vector v_coef_a_times_sqrt = hvx_vec_splat_f32(GELU_COEF_A_TIMES_SQRT);
+    const HVX_Vector v_sqrt_2_pi         = hvx_vec_splat_f32(SQRT_2_OVER_PI);
+
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i + 4u <= nvec; i += 4u) {
+        HVX_Vector y2_0, y2_1, y2_2, y2_3;
+        {
+            const HVX_Vector x0 = vsrc0[i + 0], x1 = vsrc0[i + 1], x2 = vsrc0[i + 2], x3 = vsrc0[i + 3];
+            const HVX_Vector inner0 = hvx_vec_mul_f32_f32(x0, hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x0, x0), v_coef_a_times_sqrt), v_sqrt_2_pi));
+            const HVX_Vector inner1 = hvx_vec_mul_f32_f32(x1, hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x1, x1), v_coef_a_times_sqrt), v_sqrt_2_pi));
+            const HVX_Vector inner2 = hvx_vec_mul_f32_f32(x2, hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x2, x2), v_coef_a_times_sqrt), v_sqrt_2_pi));
+            const HVX_Vector inner3 = hvx_vec_mul_f32_f32(x3, hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x3, x3), v_coef_a_times_sqrt), v_sqrt_2_pi));
+            y2_0 = hvx_vec_add_f32_f32(inner0, inner0);
+            y2_1 = hvx_vec_add_f32_f32(inner1, inner1);
+            y2_2 = hvx_vec_add_f32_f32(inner2, inner2);
+            y2_3 = hvx_vec_add_f32_f32(inner3, inner3);
+        }
+        HVX_Vector s0, s1, s2, s3;
+        hvx_vec_sigmoid_f32x4(y2_0, y2_1, y2_2, y2_3, &s0, &s1, &s2, &s3);
+        vdst[i + 0] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 0], s0), vsrc1[i + 0]);
+        vdst[i + 1] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 1], s1), vsrc1[i + 1]);
+        vdst[i + 2] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 2], s2), vsrc1[i + 2]);
+        vdst[i + 3] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 3], s3), vsrc1[i + 3]);
+    }
+}
+
+static __attribute__((noinline)) void hvx_geglu_f32_tail(HVX_Vector * restrict vdst,
+                                                         const HVX_Vector * restrict vsrc0,
+                                                         const HVX_Vector * restrict vsrc1,
+                                                         uint32_t i, uint32_t nvec, uint32_t nloe) {
+    const float GELU_COEF_A_TIMES_SQRT = GELU_COEF_A * SQRT_2_OVER_PI;
+    const HVX_Vector v_coef_a_times_sqrt = hvx_vec_splat_f32(GELU_COEF_A_TIMES_SQRT);
+    const HVX_Vector v_sqrt_2_pi         = hvx_vec_splat_f32(SQRT_2_OVER_PI);
+    const HVX_Vector v_one               = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp           = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp           = hvx_vec_splat_f32(-87.0f);
+
+    _Pragma("clang loop unroll(disable)")
+    for (; i < nvec; i++) {
+        HVX_Vector x = vsrc0[i];
+        HVX_Vector g = vsrc1[i];
+        HVX_Vector inner = hvx_vec_mul_f32_f32(x, hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, x), v_coef_a_times_sqrt), v_sqrt_2_pi));
+        HVX_Vector y2 = hvx_vec_add_f32_f32(inner, inner);
+        HVX_Vector sig2y = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
+        vdst[i] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, sig2y), g);
+    }
+
+    if (nloe) {
+        HVX_Vector x = vsrc0[i];
+        HVX_Vector g = vsrc1[i];
+        HVX_Vector inner = hvx_vec_mul_f32_f32(x, hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, x), v_coef_a_times_sqrt), v_sqrt_2_pi));
+        HVX_Vector y2 = hvx_vec_add_f32_f32(inner, inner);
+        HVX_Vector sig2y = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
+        HVX_Vector res = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(x, sig2y), g);
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), res);
+    }
+}
 
 static inline void hvx_geglu_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
     assert((unsigned long) dst  % 128 == 0);
@@ -196,76 +347,46 @@ static inline void hvx_geglu_f32_aa(uint8_t * restrict dst, const uint8_t * rest
     const uint32_t nvec = n / epv;
     const uint32_t nloe = n % epv;
 
-    const float GELU_COEF_A_TIMES_SQRT = GELU_COEF_A * SQRT_2_OVER_PI;
-
-    const HVX_Vector v_coef_a_times_sqrt = hvx_vec_splat_f32(GELU_COEF_A_TIMES_SQRT);
-    const HVX_Vector v_sqrt_2_pi         = hvx_vec_splat_f32(SQRT_2_OVER_PI);
-    const HVX_Vector v_one               = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector v_max_exp           = hvx_vec_splat_f32(87.0f);
-    const HVX_Vector v_min_exp           = hvx_vec_splat_f32(-87.0f);
-
-    uint32_t i = 0;
-
-    _Pragma("unroll(4)")
-    for (; i < nvec; i++) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-
-        HVX_Vector x2 = hvx_vec_mul_f32_f32(x, x);
-        HVX_Vector coef = hvx_vec_mul_f32_f32(x2, v_coef_a_times_sqrt);
-        coef = hvx_vec_add_f32_f32(coef, v_sqrt_2_pi);
-        HVX_Vector inner = hvx_vec_mul_f32_f32(x, coef);
-
-        // y2 = 2 * inner = inner + inner
-        HVX_Vector y2 = hvx_vec_add_f32_f32(inner, inner);
-
-        // Fast sigmoid approximation (2 iterations)
-        HVX_Vector sig2y = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
-
-        HVX_Vector gelu_x = hvx_vec_mul_f32_f32(x, sig2y);
-        vdst[i] = hvx_vec_mul_f32_f32(gelu_x, g);
+    if (nvec >= 4u) {
+        hvx_geglu_f32_vec4(vdst, vsrc0, vsrc1, nvec);
     }
-
-    if (nloe) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-
-        HVX_Vector x2 = hvx_vec_mul_f32_f32(x, x);
-        HVX_Vector coef = hvx_vec_mul_f32_f32(x2, v_coef_a_times_sqrt);
-        coef = hvx_vec_add_f32_f32(coef, v_sqrt_2_pi);
-        HVX_Vector inner = hvx_vec_mul_f32_f32(x, coef);
-
-        HVX_Vector y2 = hvx_vec_add_f32_f32(inner, inner);
-
-        HVX_Vector sig2y = hvx_vec_fast_sigmoid_f32_guard_2it(y2, v_one, v_max_exp, v_min_exp);
-
-        HVX_Vector gelu_x = hvx_vec_mul_f32_f32(x, sig2y);
-        HVX_Vector res = hvx_vec_mul_f32_f32(gelu_x, g);
-        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), res);
+    const uint32_t i = nvec & ~3u;
+    if (__builtin_expect(i < nvec || nloe, 0)) {
+        hvx_geglu_f32_tail(vdst, vsrc0, vsrc1, i, nvec, nloe);
     }
 }
 
-static inline void hvx_geglu_quick_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
-    assert((unsigned long) dst  % 128 == 0);
-    assert((unsigned long) src0 % 128 == 0);
-    assert((unsigned long) src1 % 128 == 0);
+static __attribute__((noinline)) void hvx_geglu_quick_f32_vec4(HVX_Vector * restrict vdst,
+                                                               const HVX_Vector * restrict vsrc0,
+                                                               const HVX_Vector * restrict vsrc1,
+                                                               uint32_t nvec) {
+    const HVX_Vector v_scale = hvx_vec_splat_f32(1.702f);
+    _Pragma("clang loop unroll(disable)")
+    for (uint32_t i = 0; i + 4u <= nvec; i += 4u) {
+        HVX_Vector s0, s1, s2, s3;
+        hvx_vec_sigmoid_f32x4(
+            hvx_vec_mul_f32_f32(vsrc0[i + 0], v_scale),
+            hvx_vec_mul_f32_f32(vsrc0[i + 1], v_scale),
+            hvx_vec_mul_f32_f32(vsrc0[i + 2], v_scale),
+            hvx_vec_mul_f32_f32(vsrc0[i + 3], v_scale),
+            &s0, &s1, &s2, &s3);
+        vdst[i + 0] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 0], s0), vsrc1[i + 0]);
+        vdst[i + 1] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 1], s1), vsrc1[i + 1]);
+        vdst[i + 2] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 2], s2), vsrc1[i + 2]);
+        vdst[i + 3] = hvx_vec_mul_f32_f32(hvx_vec_mul_f32_f32(vsrc0[i + 3], s3), vsrc1[i + 3]);
+    }
+}
 
-    HVX_Vector * restrict vdst        = (HVX_Vector *) dst;
-    const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;
-    const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;
-
-    const uint32_t epv  = 128 / sizeof(float);
-    const uint32_t nvec = n / epv;
-    const uint32_t nloe = n % epv;
-
+static __attribute__((noinline)) void hvx_geglu_quick_f32_tail(HVX_Vector * restrict vdst,
+                                                               const HVX_Vector * restrict vsrc0,
+                                                               const HVX_Vector * restrict vsrc1,
+                                                               uint32_t i, uint32_t nvec, uint32_t nloe) {
     const HVX_Vector v_scale    = hvx_vec_splat_f32(1.702f);
     const HVX_Vector v_one      = hvx_vec_splat_f32(1.0f);
     const HVX_Vector v_max_exp  = hvx_vec_splat_f32(87.0f);
     const HVX_Vector v_min_exp  = hvx_vec_splat_f32(-87.0f);
 
-    uint32_t i = 0;
-
-    _Pragma("unroll(4)")
+    _Pragma("clang loop unroll(disable)")
     for (; i < nvec; i++) {
         HVX_Vector x = vsrc0[i];
         HVX_Vector g = vsrc1[i];
@@ -284,7 +405,7 @@ static inline void hvx_geglu_quick_f32_aa(uint8_t * restrict dst, const uint8_t 
     }
 }
 
-static inline void hvx_geglu_erf_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
+static inline void hvx_geglu_quick_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
     assert((unsigned long) dst  % 128 == 0);
     assert((unsigned long) src0 % 128 == 0);
     assert((unsigned long) src1 % 128 == 0);
@@ -297,21 +418,38 @@ static inline void hvx_geglu_erf_f32_aa(uint8_t * restrict dst, const uint8_t * 
     const uint32_t nvec = n / epv;
     const uint32_t nloe = n % epv;
 
-    uint32_t i = 0;
+    if (nvec >= 4u) {
+        hvx_geglu_quick_f32_vec4(vdst, vsrc0, vsrc1, nvec);
+    }
+    const uint32_t i = nvec & ~3u;
+    if (__builtin_expect(i < nvec || nloe, 0)) {
+        hvx_geglu_quick_f32_tail(vdst, vsrc0, vsrc1, i, nvec, nloe);
+    }
+}
 
+static __attribute__((noinline)) void glu_mul_f32_row(uint8_t * dst,
+                                                      const uint8_t * src0,
+                                                      const uint8_t * src1,
+                                                      uint32_t n) {
+    HVX_Vector * vdst        = (HVX_Vector *) dst;
+    const HVX_Vector * vsrc0 = (const HVX_Vector *) src0;
+    const HVX_Vector * vsrc1 = (const HVX_Vector *) src1;
+    const uint32_t epv  = 128 / sizeof(float);
+    const uint32_t nvec = n / epv;
+    const uint32_t nloe = n % epv;
+    uint32_t i = 0;
     _Pragma("unroll(4)")
     for (; i < nvec; i++) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-        vdst[i] = hvx_vec_mul_f32_f32(hvx_vec_gelu_erf_f32(x), g);
+        vdst[i] = hvx_vec_mul_f32_f32(vsrc0[i], vsrc1[i]);
     }
-
     if (nloe) {
-        HVX_Vector x = vsrc0[i];
-        HVX_Vector g = vsrc1[i];
-        HVX_Vector result = hvx_vec_mul_f32_f32(hvx_vec_gelu_erf_f32(x), g);
-        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), result);
+        hvx_vec_store_a((void *) &vdst[i], nloe * sizeof(float), hvx_vec_mul_f32_f32(vsrc0[i], vsrc1[i]));
     }
+}
+
+static inline void hvx_geglu_erf_f32_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
+    hvx_gelu_erf_f32_aa(dst, src0, n);
+    glu_mul_f32_row(dst, dst, src1, n);
 }
 
 static inline void hvx_geglu_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
@@ -334,7 +472,13 @@ static inline void hvx_geglu_f16_aa(uint8_t * restrict dst, const uint8_t * rest
 
     uint32_t i = 0;
 
-    _Pragma("unroll(4)")
+    // Unrolling hvx_vec_tanh_f16 4x inside geglu_f16 exceeds the 32 HVX vector
+    // registers and 4 HVX predicate registers (q0..q3) on ALL HVX arches (v73..v85):
+    // on < v81 it spills raw qf32 into .cur -> vsub.qf32 (silicon NaN hazard),
+    // and on v79/v81/v85 it allocates a ~4 KiB stack frame and spills/reloads
+    // HVX predicates via q = vand(v*.cur, r18), corrupting lanes by 0.10-0.35.
+    // Keep the 1-vector loop resident with 0 HVX vector/predicate spills.
+    _Pragma("clang loop unroll(disable)")
     for (; i < nvec; i++) {
         HVX_Vector x = vsrc0[i];
         HVX_Vector g = vsrc1[i];
@@ -464,18 +608,39 @@ static void reglu_f32(const float * restrict src0,
     }
 }
 
+static __attribute__((noinline)) void hvx_sigglu_f32_vec_tail(HVX_Vector * restrict vdst,
+                                                              const HVX_Vector * restrict vsrc0,
+                                                              const HVX_Vector * restrict vsrc1,
+                                                              uint32_t i, uint32_t nvec) {
+    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
+    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+    for (; i < nvec; i++) {
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(vsrc0[i], v_one, v_max_exp, v_min_exp);
+        vdst[i]        = hvx_vec_mul_f32_f32(sig, vsrc1[i]);
+    }
+}
+
 static __attribute__((noinline)) void hvx_sigglu_f32_vec(HVX_Vector * restrict vdst,
                                                          const HVX_Vector * restrict vsrc0,
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
-    const HVX_Vector v_one     = hvx_vec_splat_f32(1.0f);
-    const HVX_Vector v_max_exp = hvx_vec_splat_f32(87.0f);
-    const HVX_Vector v_min_exp = hvx_vec_splat_f32(-87.0f);
+    uint32_t i = 0;
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (; i + 4u <= nvec; i += 4u) {
+        HVX_Vector s0, s1, s2, s3;
+        hvx_vec_sigmoid_f32x4(vsrc0[i + 0], vsrc0[i + 1], vsrc0[i + 2], vsrc0[i + 3], &s0, &s1, &s2, &s3);
 
-    _Pragma("unroll(2)")
-    for (uint32_t i = 0; i < nvec; i++) {
-        HVX_Vector sig = hvx_vec_fast_sigmoid_f32_guard(vsrc0[i], v_one, v_max_exp, v_min_exp);
-        vdst[i]        = hvx_vec_mul_f32_f32(sig, vsrc1[i]);
+        vdst[i + 0] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s0, vsrc1[i + 0]));
+        vdst[i + 1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1, vsrc1[i + 1]));
+        vdst[i + 2] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s2, vsrc1[i + 2]));
+        vdst[i + 3] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(s3, vsrc1[i + 3]));
+    }
+
+    if (__builtin_expect(i < nvec, 0)) {
+        hvx_sigglu_f32_vec_tail(vdst, vsrc0, vsrc1, i, nvec);
     }
 }
 
@@ -521,8 +686,13 @@ static void sigglu_f32(const float * restrict src0,
                        const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
 
-    if ((size_t) nc * sizeof(float) == src0_row_size_aligned) {
-        hvx_sigglu_f32_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, num_rows * (uint32_t) nc);
+    const uint32_t epv = 128 / sizeof(float);
+    if ((nc & (epv - 1)) == 0 &&
+        src0_row_size_aligned == (size_t) nc * sizeof(float) &&
+        src1_row_size_aligned == (size_t) nc * sizeof(float) &&
+        dst_row_size_aligned  == (size_t) nc * sizeof(float)) {
+        hvx_sigglu_f32_vec((HVX_Vector *) dst, (const HVX_Vector *) src0, (const HVX_Vector *) src1,
+                           num_rows * ((uint32_t) nc / epv));
         return;
     }
 
@@ -535,58 +705,205 @@ static void sigglu_f32(const float * restrict src0,
     }
 }
 
-static __attribute__((noinline)) void hvx_swiglu_f16_vec(HVX_Vector * restrict vdst,
-                                                         const HVX_Vector * restrict vsrc0,
-                                                         const HVX_Vector * restrict vsrc1,
-                                                         uint32_t nvec) {
-    _Pragma("clang loop pipeline(disable) unroll(disable)")
-    for (uint32_t i = 0; i + 1 < nvec; i += 2) {
-        HVX_Vector     x0   = vsrc0[i + 0];
-        HVX_Vector     x1   = vsrc0[i + 1];
-        HVX_VectorPair sigp = hvx_vec_fast_sigmoid_f16_pair(x0, x1);
-        vdst[i + 0]         = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x0, Q6_V_lo_W(sigp)), vsrc1[i + 0]);
-        vdst[i + 1]         = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x1, Q6_V_hi_W(sigp)), vsrc1[i + 1]);
+static __attribute__((noinline)) void rms_sigglu_128_apply_rows_f32(
+        HVX_Vector * restrict vdst,
+        const HVX_Vector * restrict vsrc0,
+        const HVX_Vector * restrict vsrc1,
+        const HVX_Vector * restrict vw,
+        const int32_t * restrict scales,
+        const uint32_t n_rows) {
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (uint32_t k = 0; k < n_rows; ++k) {
+        const HVX_Vector * restrict s0 = vsrc0 + k * 4u;
+        const HVX_Vector * restrict s1 = vsrc1 + k * 4u;
+        HVX_Vector * restrict d        = vdst  + k * 4u;
+
+        HVX_Vector g0, g1, g2, g3;
+        hvx_vec_sigmoid_f32x4(s0[0], s0[1], s0[2], s0[3], &g0, &g1, &g2, &g3);
+
+        // Keep vw[0..3] loads anchored after sigmoid so LLVM LICM does not pin 4 extra
+        // registers across the 4-way NR loop (0 spills!).
+        __asm__ volatile("" : "+r"(vw));
+        const HVX_Vector scale_v = Q6_V_vsplat_R(scales[k]);
+        const HVX_Vector gw0 = Q6_Vqf32_vmpy_VsfVsf(g0, vw[0]);
+        const HVX_Vector gw1 = Q6_Vqf32_vmpy_VsfVsf(g1, vw[1]);
+        const HVX_Vector gw2 = Q6_Vqf32_vmpy_VsfVsf(g2, vw[2]);
+        const HVX_Vector gw3 = Q6_Vqf32_vmpy_VsfVsf(g3, vw[3]);
+
+        d[0] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[0], scale_v), gw0));
+        d[1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[1], scale_v), gw1));
+        d[2] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[2], scale_v), gw2));
+        d[3] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[3], scale_v), gw3));
     }
 }
 
-static __attribute__((noinline)) void hvx_swiglu_f16_tail(HVX_Vector * restrict vdst,
-                                                          const HVX_Vector * restrict vsrc0,
-                                                          const HVX_Vector * restrict vsrc1,
-                                                          uint32_t nloe) {
-    HVX_Vector x   = vsrc0[0];
-    HVX_Vector sig = hvx_vec_fast_sigmoid_f16(x);
-    HVX_Vector res = hvx_vec_mul_f16_f16(hvx_vec_mul_f16_f16(x, sig), vsrc1[0]);
-    hvx_vec_store_a((void *) vdst, nloe * sizeof(_Float16), res);
+static __attribute__((noinline)) void rms_swiglu_128_apply_rows_f32(
+        HVX_Vector * restrict vdst,
+        const HVX_Vector * restrict vsrc0,
+        const HVX_Vector * restrict vsrc1,
+        const HVX_Vector * restrict vw,
+        const int32_t * restrict scales,
+        const uint32_t n_rows) {
+#if defined(__clang__)
+    #pragma clang loop unroll(disable)
+#endif
+    for (uint32_t k = 0; k < n_rows; ++k) {
+        const HVX_Vector * restrict s0 = vsrc0 + k * 4u;
+        const HVX_Vector * restrict s1 = vsrc1 + k * 4u;
+        HVX_Vector * restrict d        = vdst  + k * 4u;
+
+        HVX_Vector g0, g1, g2, g3;
+        hvx_vec_sigmoid_f32x4(s0[0], s0[1], s0[2], s0[3], &g0, &g1, &g2, &g3);
+
+        __asm__ volatile("" : "+r"(vw));
+        const HVX_Vector min_exp = hvx_vec_splat_f32(-85.0f);
+        const HVX_Vector v_zero  = Q6_V_vzero();
+        const HVX_Vector z0 = s0[0], z1 = s0[1], z2 = s0[2], z3 = s0[3];
+        g0 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(z0, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(z0, g0)), v_zero);
+        g1 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(z1, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(z1, g1)), v_zero);
+        g2 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(z2, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(z2, g2)), v_zero);
+        g3 = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VsfVsf(z3, min_exp), Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(z3, g3)), v_zero);
+
+        const HVX_Vector scale_v = Q6_V_vsplat_R(scales[k]);
+        const HVX_Vector gw0 = Q6_Vqf32_vmpy_VsfVsf(g0, vw[0]);
+        const HVX_Vector gw1 = Q6_Vqf32_vmpy_VsfVsf(g1, vw[1]);
+        const HVX_Vector gw2 = Q6_Vqf32_vmpy_VsfVsf(g2, vw[2]);
+        const HVX_Vector gw3 = Q6_Vqf32_vmpy_VsfVsf(g3, vw[3]);
+
+        d[0] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[0], scale_v), gw0));
+        d[1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[1], scale_v), gw1));
+        d[2] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[2], scale_v), gw2));
+        d[3] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[3], scale_v), gw3));
+    }
 }
 
-static inline void hvx_swiglu_f16_aa(uint8_t * restrict dst, const uint8_t * restrict src0, const uint8_t * restrict src1, uint32_t n) {
-    assert((unsigned long) dst  % 128 == 0);
-    assert((unsigned long) src0 % 128 == 0);
-    assert((unsigned long) src1 % 128 == 0);
+static __attribute__((noinline)) void rms_glu_128_calc_scales_f32(
+        int32_t * restrict scales,
+        const HVX_Vector * restrict vsrc1,
+        const uint32_t n_rows,
+        const float eps,
+        const float rms_scale) {
+    const HVX_Vector v_denom  = hvx_vec_splat_f32(1.0f / 128.0f);
+    const HVX_Vector v_eps    = hvx_vec_splat_f32(eps);
+    const HVX_Vector v_rscale = hvx_vec_splat_f32(rms_scale);
+    const bool has_rscale     = (rms_scale != 0.0f);
 
-    HVX_Vector * restrict vdst        = (HVX_Vector *) dst;
-    const HVX_Vector * restrict vsrc0 = (const HVX_Vector *) src0;
-    const HVX_Vector * restrict vsrc1 = (const HVX_Vector *) src1;
+    uint32_t ib = 0;
+    for (; ib + 4u <= n_rows; ib += 4u) {
+        HVX_Vector_x4 sums_x4;
+        #pragma unroll
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const HVX_Vector * restrict s1 = vsrc1 + (ib + k) * 4u;
+            HVX_Vector s01 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[0], s1[0]), Q6_Vqf32_vmpy_VsfVsf(s1[1], s1[1]));
+            HVX_Vector s23 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[2], s1[2]), Q6_Vqf32_vmpy_VsfVsf(s1[3], s1[3]));
+            sums_x4.v[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s01, s23));
+        }
 
-    const uint32_t epv  = 128 / sizeof(_Float16);
-    const uint32_t nvec = n / epv;
-    const uint32_t nloe = n % epv;
-    uint32_t       i    = 0;
+        const HVX_Vector sum4      = hvx_vec_reduce_sum_f32x4(sums_x4);
+        const HVX_Vector mean_eps4 = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum4, v_denom), v_eps);
+        HVX_Vector scale4          = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(mean_eps4));
+        if (has_rscale) {
+            scale4 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(scale4, v_rscale));
+        }
 
-    if (nvec >= 2) {
-        const uint32_t nvec2 = nvec & ~1u;
-        hvx_swiglu_f16_vec(vdst, vsrc0, vsrc1, nvec2);
-        i = nvec2;
+        scales[ib + 0] = Q6_R_vextract_VR(scale4, 0);
+        scales[ib + 1] = Q6_R_vextract_VR(scale4, 4);
+        scales[ib + 2] = Q6_R_vextract_VR(scale4, 8);
+        scales[ib + 3] = Q6_R_vextract_VR(scale4, 12);
     }
-    if (i < nvec) {
-        hvx_swiglu_f16_tail(vdst + i, vsrc0 + i, vsrc1 + i, epv);
-    }
-    if (nloe) {
-        hvx_swiglu_f16_tail(vdst + nvec, vsrc0 + nvec, vsrc1 + nvec, nloe);
+
+    for (; ib < n_rows; ++ib) {
+        const HVX_Vector * restrict s1 = vsrc1 + ib * 4u;
+        HVX_Vector s01      = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[0], s1[0]), Q6_Vqf32_vmpy_VsfVsf(s1[1], s1[1]));
+        HVX_Vector s23      = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(s1[2], s1[2]), Q6_Vqf32_vmpy_VsfVsf(s1[3], s1[3]));
+        HVX_Vector sum_v    = hvx_vec_reduce_sum_f32(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s01, s23)));
+        HVX_Vector mean_eps = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sum_v, v_denom), v_eps);
+        HVX_Vector scale_v  = hvx_vec_rsqrt_f32(Q6_Vsf_equals_Vqf32(mean_eps));
+        if (has_rscale) {
+            scale_v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(scale_v, v_rscale));
+        }
+        scales[ib] = Q6_R_vextract_VR(scale_v, 0);
     }
 }
 
-// swiglu(x, g) = x * sigmoid(x) * g
+// Fused GDN output gate:
+//   silu_gate == false: dst[r] = sigmoid(src0[r]) * (rms_norm(src1[r], eps, scale) * weight)
+//   silu_gate == true:  dst[r] = silu(src0[r])    * (rms_norm(src1[r], eps, scale) * weight)
+// Specialized for nc == 128 (4 HVX vectors per row, 0 HVX spills).
+static __attribute__((noinline)) void rms_glu_128_f32_rows(
+        HVX_Vector * restrict vdst,
+        const HVX_Vector * restrict vsrc0,
+        const HVX_Vector * restrict vsrc1,
+        const HVX_Vector * restrict vw,
+        const uint32_t num_rows,
+        const float eps,
+        const float rms_scale,
+        const bool silu_gate) {
+    int32_t scales[32];
+    for (uint32_t off = 0; off < num_rows; off += 32u) {
+        const uint32_t chunk = (num_rows - off < 32u) ? (num_rows - off) : 32u;
+        rms_glu_128_calc_scales_f32(scales, vsrc1 + off * 4u, chunk, eps, rms_scale);
+        if (!silu_gate) {
+            rms_sigglu_128_apply_rows_f32(vdst + off * 4u, vsrc0 + off * 4u, vsrc1 + off * 4u, vw, scales, chunk);
+        } else {
+            rms_swiglu_128_apply_rows_f32(vdst + off * 4u, vsrc0 + off * 4u, vsrc1 + off * 4u, vw, scales, chunk);
+        }
+    }
+}
+
+static void rms_sigglu_f32(const float * restrict src0,
+                           const float * restrict src1,
+                           float * restrict dst,
+                           const uint32_t num_rows,
+                           const struct htp_glu_context * gctx) {
+    rms_glu_128_f32_rows((HVX_Vector *) dst, (const HVX_Vector *) src0, (const HVX_Vector *) src1,
+                         (const HVX_Vector *) gctx->vtcm_weight, num_rows, gctx->rms_eps, gctx->rms_scale, false);
+}
+
+static void rms_swiglu_f32(const float * restrict src0,
+                           const float * restrict src1,
+                           float * restrict dst,
+                           const uint32_t num_rows,
+                           const struct htp_glu_context * gctx) {
+    rms_glu_128_f32_rows((HVX_Vector *) dst, (const HVX_Vector *) src0, (const HVX_Vector *) src1,
+                         (const HVX_Vector *) gctx->vtcm_weight, num_rows, gctx->rms_eps, gctx->rms_scale, true);
+}
+
+static __attribute__((noinline)) void glu_sigmoid_f16_row(uint8_t * dst, const uint8_t * src, uint32_t n) {
+    hvx_sigmoid_f16_aa(dst, src, n);
+}
+
+static __attribute__((noinline)) void glu_mul_mul_f16_row(uint8_t * dst,
+                                                          const uint8_t * src0,
+                                                          const uint8_t * src1,
+                                                          const uint8_t * src2,
+                                                          uint32_t n) {
+    hvx_mul_mul_f16_aa(dst, src0, src1, src2, n);
+}
+
+static __attribute__((noinline)) void glu_oai_prep_f16_row(uint8_t * restrict dst,
+                                                           uint8_t * restrict src0,
+                                                           uint8_t * restrict src1,
+                                                           uint32_t n,
+                                                           _Float16 alpha,
+                                                           _Float16 limit) {
+    hvx_min_scalar_f16(src0, src0, limit, n);
+    hvx_clamp_scalar_f16(src1, src1, -limit, limit, n);
+    hvx_add_scalar_f16(src1, src1, (_Float16) 1.0f, n);
+    hvx_mul_scalar_f16(dst, src0, alpha, n);
+}
+
+static __attribute__((noinline)) void glu_clamp_prep_f16_row(uint8_t * restrict src0,
+                                                             uint8_t * restrict src1,
+                                                             uint32_t n,
+                                                             _Float16 limit) {
+    hvx_min_scalar_f16(src0, src0, limit, n);
+    hvx_clamp_scalar_f16(src1, src1, -limit, limit, n);
+}
+
+// swiglu(x) = x1 * sigmoid(x0)
 static void swiglu_f16(const _Float16 * restrict src0,
                        const _Float16 * restrict src1,
                        _Float16 * restrict dst,
@@ -594,17 +911,13 @@ static void swiglu_f16(const _Float16 * restrict src0,
                        const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
 
-    if ((size_t) nc * sizeof(_Float16) == src0_row_size_aligned) {
-        hvx_swiglu_f16_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, num_rows * (uint32_t) nc);
-        return;
-    }
-
     for (uint32_t ib = 0; ib < num_rows; ib++) {
         const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
         const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
         uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        hvx_swiglu_f16_aa(dst_ptr, src0_ptr, src1_ptr, nc);
+        glu_sigmoid_f16_row(dst_ptr, src0_ptr, nc);
+        glu_mul_mul_f16_row(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
     }
 }
 
@@ -619,22 +932,13 @@ static void swiglu_oai_f16(const _Float16 * restrict src0,
     const _Float16 limit = (_Float16) ((const float *) (gctx->octx->op_params))[3];
 
     for (uint32_t ib = 0; ib < num_rows; ib++) {
-        const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
-        const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
-        uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
+        uint8_t * restrict src0_ptr = (uint8_t *) src0 + (ib * src0_row_size_aligned);
+        uint8_t * restrict src1_ptr = (uint8_t *) src1 + (ib * src1_row_size_aligned);
+        uint8_t * restrict dst_ptr  = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        // x (src0_ptr) = std::min(src0_p[k], limit);
-        hvx_min_scalar_f16((uint8_t *) src0_ptr, src0_ptr, limit, nc);
-        // y1 (src1_ptr) = std::clamp(src1_p[k], -limit, limit);
-        hvx_clamp_scalar_f16((uint8_t *) src1_ptr, src1_ptr, -limit, limit, nc);
-        // y (src1_ptr) = y1 + 1.f
-        hvx_add_scalar_f16((uint8_t *) src1_ptr, src1_ptr, (_Float16) 1.0f, nc);
-        // x1 (dst_ptr) = alpha * x
-        hvx_mul_scalar_f16(dst_ptr, src0_ptr, alpha, nc);
-        // x2 (dst_ptr) = sigmoid(x1) = 1/(1+exp(-x1))
-        hvx_sigmoid_f16_aa(dst_ptr, dst_ptr, nc);
-        // out = x * sigmoid(alpha * x) * (y + 1.f)
-        hvx_mul_mul_f16_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        glu_oai_prep_f16_row(dst_ptr, src0_ptr, src1_ptr, nc, alpha, limit);
+        glu_sigmoid_f16_row(dst_ptr, dst_ptr, nc);
+        glu_mul_mul_f16_row(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
     }
 }
 
@@ -647,14 +951,13 @@ static void swiglu_clamp_f16(const _Float16 * restrict src0,
     const _Float16 limit = (_Float16) ((const float *) (gctx->octx->op_params))[3];
 
     for (uint32_t ib = 0; ib < num_rows; ib++) {
-        const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
-        const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
-        uint8_t * restrict dst_ptr        = (uint8_t *) dst + (ib * dst_row_size_aligned);
+        uint8_t * restrict src0_ptr = (uint8_t *) src0 + (ib * src0_row_size_aligned);
+        uint8_t * restrict src1_ptr = (uint8_t *) src1 + (ib * src1_row_size_aligned);
+        uint8_t * restrict dst_ptr  = (uint8_t *) dst + (ib * dst_row_size_aligned);
 
-        hvx_min_scalar_f16((uint8_t *) src0_ptr, src0_ptr, limit, nc);
-        hvx_clamp_scalar_f16((uint8_t *) src1_ptr, src1_ptr, -limit, limit, nc);
-        hvx_sigmoid_f16_aa(dst_ptr, src0_ptr, nc);
-        hvx_mul_mul_f16_aa(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
+        glu_clamp_prep_f16_row(src0_ptr, src1_ptr, nc, limit);
+        glu_sigmoid_f16_row(dst_ptr, src0_ptr, nc);
+        glu_mul_mul_f16_row(dst_ptr, src0_ptr, dst_ptr, src1_ptr, nc);
     }
 }
 
@@ -726,13 +1029,9 @@ static __attribute__((noinline)) void hvx_sigglu_f16_vec(HVX_Vector * restrict v
                                                          const HVX_Vector * restrict vsrc0,
                                                          const HVX_Vector * restrict vsrc1,
                                                          uint32_t nvec) {
-    for (uint32_t i = 0; i + 2 < nvec; i += 3) {
-        HVX_Vector sig0 = hvx_vec_fast_sigmoid_f16(vsrc0[i + 0]);
-        HVX_Vector sig1 = hvx_vec_fast_sigmoid_f16(vsrc0[i + 1]);
-        HVX_Vector sig2 = hvx_vec_fast_sigmoid_f16(vsrc0[i + 2]);
-        vdst[i + 0]     = hvx_vec_mul_f16_f16(sig0, vsrc1[i + 0]);
-        vdst[i + 1]     = hvx_vec_mul_f16_f16(sig1, vsrc1[i + 1]);
-        vdst[i + 2]     = hvx_vec_mul_f16_f16(sig2, vsrc1[i + 2]);
+    for (uint32_t i = 0; i < nvec; i++) {
+        HVX_Vector sig = hvx_vec_fast_sigmoid_f16(vsrc0[i]);
+        vdst[i]        = hvx_vec_mul_f16_f16(sig, vsrc1[i]);
     }
 }
 
@@ -757,15 +1056,9 @@ static inline void hvx_sigglu_f16_aa(uint8_t * restrict dst, const uint8_t * res
     const uint32_t epv  = 128 / sizeof(_Float16);
     const uint32_t nvec = n / epv;
     const uint32_t nloe = n % epv;
-    uint32_t       i    = 0;
 
-    if (nvec >= 3) {
-        const uint32_t nvec3 = nvec - (nvec % 3);
-        hvx_sigglu_f16_vec(vdst, vsrc0, vsrc1, nvec3);
-        i = nvec3;
-    }
-    for (; i < nvec; i++) {
-        hvx_sigglu_f16_tail(vdst + i, vsrc0 + i, vsrc1 + i, epv);
+    if (nvec) {
+        hvx_sigglu_f16_vec(vdst, vsrc0, vsrc1, nvec);
     }
     if (nloe) {
         hvx_sigglu_f16_tail(vdst + nvec, vsrc0 + nvec, vsrc1 + nvec, nloe);
@@ -780,11 +1073,6 @@ static void sigglu_f16(const _Float16 * restrict src0,
                        const struct htp_glu_context * gctx) {
     htp_glu_op_preamble;
 
-    if ((size_t) nc * sizeof(_Float16) == src0_row_size_aligned) {
-        hvx_sigglu_f16_aa((uint8_t *) dst, (const uint8_t *) src0, (const uint8_t *) src1, num_rows * (uint32_t) nc);
-        return;
-    }
-
     for (uint32_t ib = 0; ib < num_rows; ib++) {
         const uint8_t * restrict src0_ptr = (const uint8_t *) src0 + (ib * src0_row_size_aligned);
         const uint8_t * restrict src1_ptr = (const uint8_t *) src1 + (ib * src1_row_size_aligned);
@@ -794,84 +1082,198 @@ static void sigglu_f16(const _Float16 * restrict src0,
     }
 }
 
-struct glu_pipe_state {
-    const struct htp_glu_context * gctx;
-    uint32_t                       ir;
-    uint32_t                       ir_end;
-};
-
-static bool glu_next_task(void * ctx, struct dma_pipe_task * task) {
-    struct glu_pipe_state * s = (struct glu_pipe_state *) ctx;
-    if (s->ir >= s->ir_end) {
-        return false;
+#define DEFINE_GLU_PER_THREAD(TYPE, SUFFIX)                                                                            \
+    static void glu_##SUFFIX##_per_hvx(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {     \
+        struct htp_glu_context * gctx = (struct htp_glu_context *) data;                                               \
+        htp_glu_preamble;                                                                                              \
+                                                                                                                       \
+        struct htp_thread_trace * tr = th->trace;                                                                      \
+                                                                                                                       \
+        size_t src0_row_size = gctx->src0_row_size;                                                                    \
+        size_t src1_row_size = gctx->src1_row_size;                                                                    \
+        size_t dst_row_size  = gctx->dst_row_size;                                                                     \
+                                                                                                                       \
+        size_t src0_row_stride = gctx->src0_row_stride;                                                                \
+        size_t src1_row_stride = gctx->src1_row_stride;                                                                \
+                                                                                                                       \
+        const uint32_t src0_nrows            = gctx->src0_nrows;                                                       \
+        const uint32_t src0_nrows_per_hvx    = gctx->src0_nrows_per_hvx;                                               \
+                                                                                                                       \
+        const uint32_t src0_start_row = gctx->row_start + src0_nrows_per_hvx * ith;                                    \
+        const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, gctx->row_start + src0_nrows);        \
+                                                                                                                       \
+        /* no work for this thread */                                                                                  \
+        if (src0_start_row >= src0_end_row) {                                                                          \
+            return;                                                                                                    \
+        }                                                                                                              \
+                                                                                                                       \
+        const dma_addr_t data_src0 = gctx->data_src0;                                                                  \
+        const dma_addr_t data_src1 = gctx->data_src1;                                                                  \
+        const dma_addr_t data_dst  = gctx->data_dst;                                                                   \
+                                                                                                                       \
+        const size_t src0_row_size_aligned = gctx->src0_row_size_aligned;                                              \
+        const size_t src1_row_size_aligned = gctx->src1_row_size_aligned;                                              \
+        const size_t dst_row_size_aligned  = gctx->dst_row_size_aligned;                                               \
+                                                                                                                       \
+        uint8_t * restrict src0_spad_data = gctx->vtcm_src0 + (ith * gctx->vtcm_src0_size_per_hvx);                    \
+        uint8_t * restrict src1_spad_data = gctx->vtcm_src1 + (ith * gctx->vtcm_src1_size_per_hvx);                    \
+        uint8_t * restrict dst_spad_data  = gctx->vtcm_dst  + (ith * gctx->vtcm_dst_size_per_hvx);                     \
+                                                                                                                       \
+        size_t src0_spad_half_size = gctx->src0_spad_half_size;                                                        \
+        size_t src1_spad_half_size = gctx->src1_spad_half_size;                                                        \
+        size_t dst_spad_half_size  = gctx->dst_spad_half_size;                                                         \
+                                                                                                                       \
+        const int BLOCK = gctx->block;                                                                                 \
+                                                                                                                       \
+        dma_queue * dma_q = th->dma_q;                                                                                 \
+        glu_compute_##SUFFIX##_fn_t compute = (glu_compute_##SUFFIX##_fn_t) gctx->compute;                             \
+                                                                                                                       \
+        for (uint32_t ir = src0_start_row, spad_idx = 0; ir < src0_end_row && spad_idx < 2; ir += BLOCK, spad_idx++) { \
+            const uint32_t block_size = MIN(BLOCK, src0_end_row - ir);                                                 \
+                                                                                                                       \
+            /* Dummy DMA transation for sequencing (interleaving dst,src,dst,...) */                                   \
+            dma_queue_push(dma_q,                                                                                      \
+                           dma_make_data(data_dst, dst_spad_data + (spad_idx * dst_spad_half_size)),                   \
+                           dst_row_size, dst_row_size_aligned, dst_row_size, 0);                                       \
+                                                                                                                       \
+            dma_queue_push(dma_q,                                                                                      \
+                dma_make_data(src0_spad_data + (spad_idx * src0_spad_half_size), data_src0 + (ir * src0_row_stride)),  \
+                src0_row_size_aligned, src0_row_stride, src0_row_size, block_size);                                    \
+                                                                                                                       \
+            dma_queue_push(dma_q,                                                                                      \
+                dma_make_data(src1_spad_data + (spad_idx * src1_spad_half_size), data_src1 + (ir * src1_row_stride)),  \
+                src1_row_size_aligned, src1_row_stride, src1_row_size, block_size);                                    \
+        }                                                                                                              \
+                                                                                                                       \
+        for (uint32_t ir = src0_start_row; ir < src0_end_row; ir += BLOCK) {                                           \
+            const uint32_t block_size = MIN(BLOCK, src0_end_row - ir);                                                 \
+                                                                                                                       \
+            TYPE * dst_spad  = (TYPE *) dma_queue_pop(dma_q).src;                                                      \
+            TYPE * src0_spad = (TYPE *) dma_queue_pop(dma_q).dst;                                                      \
+            TYPE * src1_spad = (TYPE *) dma_queue_pop(dma_q).dst;                                                      \
+                                                                                                                       \
+            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir);                                                     \
+            compute(src0_spad, src1_spad, dst_spad, block_size, gctx);                                                 \
+            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir);                                                      \
+                                                                                                                       \
+            dma_queue_push(dma_q, dma_make_data(data_dst + (ir * dst_row_size), dst_spad),                             \
+                           dst_row_size, dst_row_size_aligned, dst_row_size, block_size);                              \
+                                                                                                                       \
+            /* prefetch N+2 loop iteration if any */                                                                   \
+            const uint32_t pref_block = (ir + BLOCK * 2);                                                              \
+            if (pref_block < src0_end_row) {                                                                           \
+                const uint32_t pref_block_size = MIN(BLOCK, src0_end_row - pref_block);                                \
+                dma_queue_push(dma_q, dma_make_data(src0_spad, data_src0 + (pref_block * src0_row_stride)),            \
+                               src0_row_size_aligned, src0_row_stride, src0_row_size, pref_block_size);                \
+                dma_queue_push(dma_q, dma_make_data(src1_spad, data_src1 + (pref_block * src1_row_stride)),            \
+                               src1_row_size_aligned, src1_row_stride, src1_row_size, pref_block_size);                \
+            }                                                                                                          \
+        }                                                                                                              \
+                                                                                                                       \
+        dma_queue_flush(dma_q);                                                                                        \
     }
-    const uint32_t block_size = MIN((uint32_t) s->gctx->block, s->ir_end - s->ir);
-    task->row = s->ir;
-    task->off = 0;
-    task->len = block_size;
-    task->aux = 0;
-    s->ir += block_size;
-    return true;
-}
 
-static void glu_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in0_spad, void * in1_spad) {
-    const struct htp_glu_context * gctx = ((struct glu_pipe_state *) ctx)->gctx;
-    dma_queue_push(dma_q, dma_make_data(in0_spad, gctx->data_src0 + (size_t) task->row * gctx->src0_row_stride),
-                   gctx->src0_row_size_aligned, gctx->src0_row_stride, gctx->src0_row_size, task->len);
-    dma_queue_push(dma_q, dma_make_data(in1_spad, gctx->data_src1 + (size_t) task->row * gctx->src1_row_stride),
-                   gctx->src1_row_size_aligned, gctx->src1_row_stride, gctx->src1_row_size, task->len);
-}
+DEFINE_GLU_PER_THREAD(float, f32)
+DEFINE_GLU_PER_THREAD(_Float16, f16)
 
-static void glu_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
-    const struct htp_glu_context * gctx = ((struct glu_pipe_state *) ctx)->gctx;
-    dma_queue_push(dma_q, dma_make_data(gctx->data_dst + (size_t) task->row * gctx->dst_row_size, out_spad),
-                   gctx->dst_row_size, gctx->dst_row_size_aligned, gctx->dst_row_size, task->len);
-}
+// General 3D strided-src0 GLU worker (used by HTP_GLU_VARIANT_STRIDED_3D when
+// src0->ne[2] > 1 and src0->nb[2] != src0->ne[1] * src0->nb[1], while src1/dst
+// are contiguous [ne0, ne1, ne2]). Chunks rows along i1 within each i2 plane so
+// every chunk uses a single 2D strided DMA with stride src0->nb[1].
+static void glu_f32_strided3d_per_hvx(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    struct htp_glu_context * gctx = (struct htp_glu_context *) data;
+    htp_glu_preamble;
 
-static void glu_compute_f32(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in0_spad, void * in1_spad) {
-    const struct htp_glu_context * gctx = ((struct glu_pipe_state *) ctx)->gctx;
-    glu_compute_f32_fn_t compute = (glu_compute_f32_fn_t) gctx->compute;
-    compute((const float *) in0_spad, (const float *) in1_spad, (float *) out_spad, task->len, gctx);
-}
+    struct htp_thread_trace * tr = th->trace;
 
-static void glu_compute_f16(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in0_spad, void * in1_spad) {
-    const struct htp_glu_context * gctx = ((struct glu_pipe_state *) ctx)->gctx;
-    glu_compute_f16_fn_t compute = (glu_compute_f16_fn_t) gctx->compute;
-    compute((const _Float16 *) in0_spad, (const _Float16 *) in1_spad, (_Float16 *) out_spad, task->len, gctx);
-}
+    const size_t src0_row_size   = gctx->src0_row_size;
+    const size_t src1_row_size   = gctx->src1_row_size;
+    const size_t dst_row_size    = gctx->dst_row_size;
+    const size_t src0_row_stride = gctx->src0_row_stride;
+    const size_t src1_row_stride = gctx->src1_row_stride;
 
-static void glu_thread_run(const htp_thread_t * th, unsigned int ith, const struct htp_glu_context * gctx, dma_pipe_compute_io2_fn compute) {
-    const uint32_t src0_start_row = gctx->row_start + gctx->src0_nrows_per_hvx * ith;
-    const uint32_t src0_end_row   = MIN(src0_start_row + gctx->src0_nrows_per_hvx, gctx->row_start + gctx->src0_nrows);
-    if (src0_start_row >= src0_end_row) {
+    const uint32_t src0_nrows         = gctx->src0_nrows;
+    const uint32_t src0_nrows_per_hvx = gctx->src0_nrows_per_hvx;
+
+    const uint32_t src0_start_row = gctx->row_start + src0_nrows_per_hvx * ith;
+    const uint32_t src0_end_row   = MIN(src0_start_row + src0_nrows_per_hvx, gctx->row_start + src0_nrows);
+
+    if (src0_start_row >= src0_end_row || ne01 == 0) {
         return;
     }
 
-    uint8_t * src0_spad_data = gctx->vtcm_src0 + (ith * gctx->vtcm_src0_size_per_hvx);
-    uint8_t * src1_spad_data = gctx->vtcm_src1 + (ith * gctx->vtcm_src1_size_per_hvx);
-    uint8_t * dst_spad_data  = gctx->vtcm_dst  + (ith * gctx->vtcm_dst_size_per_hvx);
-    void *    in0_buf[2]     = { src0_spad_data, src0_spad_data + gctx->src0_spad_half_size };
-    void *    in1_buf[2]     = { src1_spad_data, src1_spad_data + gctx->src1_spad_half_size };
-    void *    out_buf[2]     = { dst_spad_data,  dst_spad_data  + gctx->dst_spad_half_size };
+    const dma_addr_t data_src0 = gctx->data_src0;
+    const dma_addr_t data_src1 = gctx->data_src1;
+    const dma_addr_t data_dst  = gctx->data_dst;
 
-    struct glu_pipe_state s = {
-        .gctx   = gctx,
-        .ir     = src0_start_row,
-        .ir_end = src0_end_row,
-    };
+    const size_t src0_row_size_aligned = gctx->src0_row_size_aligned;
+    const size_t src1_row_size_aligned = gctx->src1_row_size_aligned;
+    const size_t dst_row_size_aligned  = gctx->dst_row_size_aligned;
 
-    dma_pipe_io2_run(th->dma_q, th->trace, &s, in0_buf, in1_buf, out_buf,
-                     glu_next_task, glu_push_in, compute, glu_push_out);
-}
+    uint8_t * restrict src0_spad_data = gctx->vtcm_src0 + (ith * gctx->vtcm_src0_size_per_hvx);
+    uint8_t * restrict src1_spad_data = gctx->vtcm_src1 + (ith * gctx->vtcm_src1_size_per_hvx);
+    uint8_t * restrict dst_spad_data  = gctx->vtcm_dst  + (ith * gctx->vtcm_dst_size_per_hvx);
 
-static void glu_f32_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
-    (void) nth;
-    glu_thread_run(th, ith, (const struct htp_glu_context *) data, glu_compute_f32);
-}
+    const size_t src0_spad_half_size = gctx->src0_spad_half_size;
+    const size_t src1_spad_half_size = gctx->src1_spad_half_size;
+    const size_t dst_spad_half_size  = gctx->dst_spad_half_size;
 
-static void glu_f16_thread(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
-    (void) nth;
-    glu_thread_run(th, ith, (const struct htp_glu_context *) data, glu_compute_f16);
+    const uint32_t BLOCK = gctx->block;
+
+    dma_queue * dma_q = th->dma_q;
+    glu_compute_f32_fn_t compute = (glu_compute_f32_fn_t) gctx->compute;
+
+    uint32_t pref_ir = src0_start_row;
+    for (uint32_t spad_idx = 0; pref_ir < src0_end_row && spad_idx < 2; spad_idx++) {
+        const uint32_t p_i2 = pref_ir / ne01;
+        const uint32_t p_i1 = pref_ir - p_i2 * ne01;
+        const uint32_t chunk = MIN(BLOCK, MIN(src0_end_row - pref_ir, ne01 - p_i1));
+        const dma_addr_t p_src0_addr = data_src0 + (uint64_t) p_i2 * nb02 + (uint64_t) p_i1 * src0_row_stride;
+
+        dma_queue_push(dma_q,
+                       dma_make_data(data_dst, dst_spad_data + (spad_idx * dst_spad_half_size)),
+                       dst_row_size, dst_row_size_aligned, dst_row_size, 0);
+        dma_queue_push(dma_q,
+                       dma_make_data(src0_spad_data + (spad_idx * src0_spad_half_size), p_src0_addr),
+                       src0_row_size_aligned, src0_row_stride, src0_row_size, chunk);
+        dma_queue_push(dma_q,
+                       dma_make_data(src1_spad_data + (spad_idx * src1_spad_half_size), data_src1 + (uint64_t) pref_ir * src1_row_stride),
+                       src1_row_size_aligned, src1_row_stride, src1_row_size, chunk);
+        pref_ir += chunk;
+    }
+
+    for (uint32_t ir = src0_start_row; ir < src0_end_row; ) {
+        const uint32_t c_i2  = ir / ne01;
+        const uint32_t c_i1  = ir - c_i2 * ne01;
+        const uint32_t chunk = MIN(BLOCK, MIN(src0_end_row - ir, ne01 - c_i1));
+
+        float * dst_spad  = (float *) dma_queue_pop(dma_q).src;
+        float * src0_spad = (float *) dma_queue_pop(dma_q).dst;
+        float * src1_spad = (float *) dma_queue_pop(dma_q).dst;
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, ir);
+        compute(src0_spad, src1_spad, dst_spad, chunk, gctx);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, ir);
+
+        dma_queue_push(dma_q, dma_make_data(data_dst + (uint64_t) ir * dst_row_size, dst_spad),
+                       dst_row_size, dst_row_size_aligned, dst_row_size, chunk);
+
+        if (pref_ir < src0_end_row) {
+            const uint32_t p_i2  = pref_ir / ne01;
+            const uint32_t p_i1  = pref_ir - p_i2 * ne01;
+            const uint32_t pchunk = MIN(BLOCK, MIN(src0_end_row - pref_ir, ne01 - p_i1));
+            const dma_addr_t p_src0_addr = data_src0 + (uint64_t) p_i2 * nb02 + (uint64_t) p_i1 * src0_row_stride;
+
+            dma_queue_push(dma_q, dma_make_data(src0_spad, p_src0_addr),
+                           src0_row_size_aligned, src0_row_stride, src0_row_size, pchunk);
+            dma_queue_push(dma_q, dma_make_data(src1_spad, data_src1 + (uint64_t) pref_ir * src1_row_stride),
+                           src1_row_size_aligned, src1_row_stride, src1_row_size, pchunk);
+            pref_ir += pchunk;
+        }
+        ir += chunk;
+    }
+
+    dma_queue_flush(dma_q);
 }
 
 static int execute_op_glu_f32(struct htp_ops_context * octx) {
@@ -884,8 +1286,13 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
 
     switch (octx->op) {
         case HTP_OP_GLU_SWIGLU:
-            compute_fn = swiglu_f32;
-            op_type    = "swiglu-f32";
+            if (octx->op_params[15] == HTP_GLU_VARIANT_RMS_SIGMOID) {
+                compute_fn = rms_swiglu_f32;
+                op_type    = "rms-swiglu-f32";
+            } else {
+                compute_fn = swiglu_f32;
+                op_type    = "swiglu-f32";
+            }
             break;
 
         case HTP_OP_GLU_SWIGLU_OAI:
@@ -919,8 +1326,13 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
             break;
 
         case HTP_OP_GLU_SIGMOID:
-            compute_fn = sigglu_f32;
-            op_type    = "sigglu-f32";
+            if (octx->op_params[15] == HTP_GLU_VARIANT_RMS_SIGMOID) {
+                compute_fn = rms_sigglu_f32;
+                op_type    = "rms-sigglu-f32";
+            } else {
+                compute_fn = sigglu_f32;
+                op_type    = "sigglu-f32";
+            }
             break;
 
         default:
@@ -941,7 +1353,9 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
     uint32_t nrows     = src0_nrows;
 
     if (octx->ctx->mdev.count > 1) {
-        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(src0_nrows, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        uint32_t rows_per_chunk = 0;
+        htp_tensor_mdev_rows_per_chunk(dst, sizeof(float), (uint32_t) dst_row_size, &rows_per_chunk);
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(src0_nrows, rows_per_chunk, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
         row_start = range.start;
         nrows     = range.count;
     }
@@ -1043,8 +1457,93 @@ static int execute_op_glu_f32(struct htp_ops_context * octx) {
     gctx.data_src0 = data_src0;
     gctx.data_src1 = data_src1;
     gctx.data_dst  = dst->data;
+    gctx.vtcm_weight = NULL;
+    gctx.rms_eps     = 0.0f;
+    gctx.rms_scale   = 0.0f;
 
-    work_queue_run(octx->ctx->hvx_queue, glu_f32_thread, &gctx, n_hvx);
+    if ((octx->op == HTP_OP_GLU_SIGMOID || octx->op == HTP_OP_GLU_SWIGLU) &&
+        octx->op_params[15] == HTP_GLU_VARIANT_RMS_SIGMOID) {
+        const struct htp_tensor * src2 = octx->src[2];
+        if (!src1 || !src2 || dst->ne[0] != 128 || src2->type != HTP_TYPE_F32 || src2->ne[0] != 128) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        const size_t w_bytes = 128u * SIZEOF_FP32;
+        if (L.total_bytes + w_bytes > octx->ctx->vtcm_size) {
+            return HTP_STATUS_VTCM_TOO_SMALL;
+        }
+        uint8_t * vtcm_w = base + L.total_bytes;
+        dma_queue * dma0 = octx->ctx->dma[0];
+        dma_queue_push(dma0, dma_make_data(vtcm_w, src2->data), w_bytes, w_bytes, w_bytes, 1);
+        dma_queue_flush(dma0);
+        gctx.vtcm_weight = (const float *) vtcm_w;
+        memcpy(&gctx.rms_eps,   &octx->op_params[0], sizeof(float));
+        memcpy(&gctx.rms_scale, &octx->op_params[1], sizeof(float));
+    }
+
+    if (octx->op == HTP_OP_GLU_SIGMOID && octx->op_params[15] == HTP_GLU_VARIANT_STRIDED_3D) {
+        if (!src1 || src0->ne[3] != 1 || src0->nb[0] != SIZEOF_FP32 ||
+            src0->nb[1] < dst_row_size || (src0->ne[2] > 1 && src0->nb[2] < (size_t) src0->ne[1] * src0->nb[1]) ||
+            !htp_tensor_is_contiguous(src1, SIZEOF_FP32) || !htp_tensor_is_contiguous(dst, SIZEOF_FP32)) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
+        work_queue_run(octx->ctx->hvx_queue, (work_queue_func_t) glu_f32_strided3d_per_hvx, &gctx, n_hvx);
+        return HTP_STATUS_OK;
+    }
+
+    // Single-thread flat-DMA fast path for small contiguous SWIGLU / SIGMOID GLU (e.g. 512x6 = 12 KiB)
+    // and uniform-stride 2D SIGMOID GLU (e.g. M=1 full-attn output gate 256x16 = 16 KiB):
+    // eliminates multi-thread work_queue_run wakeup/barrier overhead and collapses DMAs -> 3 DMAs.
+    const size_t total_bytes = (size_t) nrows * dst_row_size;
+    const bool src0_contig   = htp_tensor_is_contiguous(src0, sizeof(float));
+    const bool src0_strided_2d_ok = (octx->op == HTP_OP_GLU_SIGMOID) &&
+        !src0_contig &&
+        src0->nb[0] == sizeof(float) &&
+        src0->ne[3] == 1 &&
+        (src0->ne[2] == 1 || src0->nb[2] == (size_t) src0->ne[1] * src0->nb[1]) &&
+        src0_row_stride >= src0_row_size &&
+        src0_row_stride <= DMA_MAX_2D_STRIDE &&
+        nrows <= DMA_MAX_NROWS;
+    if ((octx->op == HTP_OP_GLU_SWIGLU || octx->op == HTP_OP_GLU_SIGMOID) &&
+        octx->op_params[15] == HTP_GLU_VARIANT_NONE &&
+        octx->ctx->mdev.count <= 1 &&
+        src1 != NULL &&
+        !htp_tensor_is_extended(src0) &&
+        !htp_tensor_is_extended(src1) &&
+        !htp_tensor_is_extended(dst) &&
+        (src0_contig || src0_strided_2d_ok) &&
+        htp_tensor_is_contiguous(src1, sizeof(float)) &&
+        htp_tensor_is_contiguous(dst, sizeof(float)) &&
+        (dst_row_size & 127u) == 0 &&
+        total_bytes <= 16384u &&
+        3u * total_bytes <= octx->ctx->vtcm_size) {
+        uint8_t * const vtcm_s0 = base;
+        uint8_t * const vtcm_s1 = base + total_bytes;
+        uint8_t * const vtcm_d  = base + 2u * total_bytes;
+        dma_queue * dma0 = octx->ctx->dma[0];
+        if (src0_contig) {
+            dma_queue_push(dma0, dma_make_data(vtcm_s0, src0->data + (size_t) row_start * src0_row_stride),
+                           total_bytes, total_bytes, total_bytes, 1);
+        } else {
+            dma_queue_push(dma0, dma_make_data(vtcm_s0, src0->data + (size_t) row_start * src0_row_stride),
+                           src0_row_size, src0_row_stride, src0_row_size, nrows);
+        }
+        dma_queue_push(dma0, dma_make_data(vtcm_s1, src1->data + (size_t) row_start * src1_row_stride),
+                       total_bytes, total_bytes, total_bytes, 1);
+        dma_queue_pop(dma0);
+        dma_queue_pop(dma0);
+        const uint32_t total_vecs = (uint32_t) (total_bytes / 128u);
+        if (octx->op == HTP_OP_GLU_SWIGLU) {
+            hvx_swiglu_f32_vec((HVX_Vector *) vtcm_d, (const HVX_Vector *) vtcm_s0, (const HVX_Vector *) vtcm_s1, total_vecs);
+        } else {
+            hvx_sigglu_f32_vec((HVX_Vector *) vtcm_d, (const HVX_Vector *) vtcm_s0, (const HVX_Vector *) vtcm_s1, total_vecs);
+        }
+        dma_queue_push(dma0, dma_make_data(dst->data + (size_t) row_start * dst_row_size, vtcm_d),
+                       total_bytes, total_bytes, total_bytes, 1);
+        dma_queue_flush(dma0);
+        return HTP_STATUS_OK;
+    }
+
+    work_queue_run(octx->ctx->hvx_queue, (work_queue_func_t)glu_f32_per_hvx, &gctx, n_hvx);
     return HTP_STATUS_OK;
 }
 
@@ -1105,7 +1604,9 @@ static int execute_op_glu_f16(struct htp_ops_context * octx) {
     uint32_t nrows     = src0_nrows;
 
     if (octx->ctx->mdev.count > 1) {
-        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(src0_nrows, 1, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
+        uint32_t rows_per_chunk = 0;
+        htp_tensor_mdev_rows_per_chunk(dst, sizeof(_Float16), (uint32_t) dst_row_size, &rows_per_chunk);
+        const struct htp_tensor_mdev_range range = htp_tensor_mdev_partition(src0_nrows, rows_per_chunk, octx->ctx->mdev.idx, octx->ctx->mdev.count, &octx->ctx->mdev.count_div);
         row_start = range.start;
         nrows     = range.count;
     }
@@ -1208,7 +1709,7 @@ static int execute_op_glu_f16(struct htp_ops_context * octx) {
     gctx.data_src1 = data_src1;
     gctx.data_dst  = dst->data;
 
-    work_queue_run(octx->ctx->hvx_queue, glu_f16_thread, &gctx, n_hvx);
+    work_queue_run(octx->ctx->hvx_queue, (work_queue_func_t)glu_f16_per_hvx, &gctx, n_hvx);
     return HTP_STATUS_OK;
 }
 

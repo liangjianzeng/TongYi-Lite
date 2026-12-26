@@ -102,6 +102,7 @@ ggml_add_backend_library(${TARGET_NAME}
     htp-lower.h
     htp-repack.cpp
     htp-repack.h
+    ggml-hexagon-config.cpp
     htp-drv.cpp
     htp-drv.h
     libdl.h

@@ -6,6 +6,11 @@
 #include "htp-vtcm.h"
 #include <stdint.h>
 
+// Opt-in variants selected through op_params[15] (ggml zeroes unused op_params for GLU).
+#define HTP_GLU_VARIANT_NONE        0
+#define HTP_GLU_VARIANT_RMS_SIGMOID 1  // dst = sigmoid(src0) * (rms_norm(src1, eps, scale) * src2)
+#define HTP_GLU_VARIANT_STRIDED_3D  2  // src0 is 3D strided [ne0, ne1, ne2] with nb02 != ne01 * nb01
+
 struct htp_glu_kernel_params {
     uint32_t n_hvx;
     uint32_t vtcm_row_per_hvx;
@@ -58,12 +63,12 @@ static inline void htp_glu_vtcm_layout_build(
     const size_t row_size_aligned = hex_round_up(dst_row_size, 128);
 
     L->row_size_aligned      = row_size_aligned;
+    L->vtcm_row_per_hvx      = vtcm_row_per_hvx;
     L->block                 = vtcm_row_per_hvx >> 1;
-    L->vtcm_row_per_hvx      = 2 * L->block;
 
-    L->src0_bytes_per_hvx = 2 * L->block * row_size_aligned;
-    L->src1_bytes_per_hvx = 2 * L->block * row_size_aligned;
-    L->dst_bytes_per_hvx  = 2 * L->block * row_size_aligned;
+    L->src0_bytes_per_hvx = row_size_aligned * vtcm_row_per_hvx;
+    L->src1_bytes_per_hvx = row_size_aligned * vtcm_row_per_hvx;
+    L->dst_bytes_per_hvx  = row_size_aligned * vtcm_row_per_hvx;
 
     size_t off = 0;
     VTCM_LAYOUT_ALLOC(off, off_src0, L->src0_bytes_per_hvx * n_hvx);

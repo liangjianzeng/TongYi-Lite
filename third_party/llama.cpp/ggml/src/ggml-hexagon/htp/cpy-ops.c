@@ -1,3 +1,7 @@
+#pragma clang diagnostic ignored "-Wunused-variable"
+#pragma clang diagnostic ignored "-Wunused-function"
+#pragma clang diagnostic ignored "-Wunused-but-set-variable"
+
 #include <HAP_farf.h>
 #include <HAP_perf.h>
 #include <qurt_memory.h>
@@ -9,7 +13,6 @@
 #include "ggml-common.h"
 #include "cpy-ops.h"
 #include "dma-copy.h"
-#include "dma-pipeline.h"
 #include "htp-ctx.h"
 #include "htp-fence.h"
 #include "htp-ops.h"
@@ -17,19 +20,9 @@
 #include "hvx-utils.h"
 #include "gather-rows.h"
 
-typedef void (*cpy_convert_block_fn_t)(
-    uint8_t * restrict       dst_spad,
-    const uint8_t * restrict src_spad,
-    uint32_t                 nr,
-    uint32_t                 ne00,
-    uint32_t                 dst_row_stride,
-    uint32_t                 src0_row_stride
-);
-
 struct htp_copy_context {
     struct htp_ops_context *              octx;
     const struct htp_copy_kernel_params * kparams;
-    cpy_convert_block_fn_t                convert_block;
 
     uint32_t row_start;
     uint32_t nrows;
@@ -46,31 +39,39 @@ struct htp_copy_context {
     uint32_t tile_start;
     uint32_t ntiles;
     uint32_t tiles_per_hvx;
+
+    // Token-blocked PERMUTE(0,2,1,3) F32->F16 fast path (e.g. ViT Vcur)
+    uint32_t pf_tok_block;
+    uint32_t pf_toks_per_hvx;
+    size_t   pf_tok_src_bytes;
+    size_t   pf_src_slot_bytes;
+    size_t   pf_dst_head_bytes;
+    size_t   pf_dst_slot_bytes;
 };
 
-#define cpy_preamble                                                     \
-    const struct htp_tensor *src0 = octx->src[0];                        \
-    const struct htp_tensor *dst  = octx->dst;                           \
-                                                                         \
-    const uint32_t __attribute__((unused)) ne00 = src0->ne[0];           \
-    const uint32_t __attribute__((unused)) ne01 = src0->ne[1];           \
-    const uint32_t __attribute__((unused)) ne02 = src0->ne[2];           \
-    const uint32_t __attribute__((unused)) ne03 = src0->ne[3];           \
-                                                                         \
-    const uint32_t __attribute__((unused)) nb00 = src0->nb[0];           \
-    const uint32_t __attribute__((unused)) nb01 = src0->nb[1];           \
-    const uint32_t __attribute__((unused)) nb02 = src0->nb[2];           \
-    const uint32_t __attribute__((unused)) nb03 = src0->nb[3];           \
-                                                                         \
-    const uint32_t __attribute__((unused)) ne0 = dst->ne[0];             \
-    const uint32_t __attribute__((unused)) ne1 = dst->ne[1];             \
-    const uint32_t __attribute__((unused)) ne2 = dst->ne[2];             \
-    const uint32_t __attribute__((unused)) ne3 = dst->ne[3];             \
-                                                                         \
-    const uint32_t __attribute__((unused)) nb0 = dst->nb[0];             \
-    const uint32_t __attribute__((unused)) nb1 = dst->nb[1];             \
-    const uint32_t __attribute__((unused)) nb2 = dst->nb[2];             \
-    const uint32_t __attribute__((unused)) nb3 = dst->nb[3];
+#define cpy_preamble                              \
+    const struct htp_tensor *src0 = octx->src[0]; \
+    const struct htp_tensor *dst  = octx->dst;    \
+                                                  \
+    const uint32_t ne00 = src0->ne[0];            \
+    const uint32_t ne01 = src0->ne[1];            \
+    const uint32_t ne02 = src0->ne[2];            \
+    const uint32_t ne03 = src0->ne[3];            \
+                                                  \
+    const uint32_t nb00 = src0->nb[0];            \
+    const uint32_t nb01 = src0->nb[1];            \
+    const uint32_t nb02 = src0->nb[2];            \
+    const uint32_t nb03 = src0->nb[3];            \
+                                                  \
+    const uint32_t  ne0 = dst->ne[0];             \
+    const uint32_t  ne1 = dst->ne[1];             \
+    const uint32_t  ne2 = dst->ne[2];             \
+    const uint32_t  ne3 = dst->ne[3];             \
+                                                  \
+    const uint32_t  nb0 = dst->nb[0];             \
+    const uint32_t  nb1 = dst->nb[1];             \
+    const uint32_t  nb2 = dst->nb[2];             \
+    const uint32_t  nb3 = dst->nb[3];
 
 #define DEFINE_CPY_RESHAPE(NAME, ELEM_TYPE, ELEM_SIZE)                                                \
 static void cpy_thread_##NAME##_reshape(const htp_thread_t * th, unsigned int nth, unsigned int ith,  \
@@ -339,119 +340,167 @@ static void cpy_thread_transpose(const htp_thread_t * th, unsigned int nth, unsi
     dma_queue_flush(dma_q);
 }
 
-#define DEFINE_CPY_CONVERT_BLOCK(NAME, CONV_FUNC)                                             \
-static void __attribute__((noinline)) cpy_convert_block_##NAME(                               \
-    uint8_t * restrict       dst_spad,                                                        \
-    const uint8_t * restrict src_spad,                                                        \
-    uint32_t                 nr,                                                              \
-    uint32_t                 ne00,                                                            \
-    uint32_t                 dst_row_stride,                                                  \
-    uint32_t                 src0_row_stride                                                  \
-) {                                                                                           \
-    for (uint32_t r = 0; r < nr; ++r) {                                                       \
-        CONV_FUNC(dst_spad + r * dst_row_stride, src_spad + r * src0_row_stride, ne00);       \
-    }                                                                                         \
+#define DEFINE_CPY_CONVERT_SAMESHAPE(NAME, CONV_FUNC)                                        \
+static void cpy_thread_##NAME##_sameshape(const htp_thread_t * th, unsigned int nth,         \
+                                          unsigned int ith, void * data) {                   \
+    struct htp_copy_context * ct = (struct htp_copy_context *) data;                         \
+    struct htp_ops_context * octx = ct->octx;                                                \
+    cpy_preamble;                                                                            \
+                                                                                             \
+    const uint32_t dr  = ct->src0_nrows_per_hvx;                                             \
+    const uint32_t ir0 = ct->row_start + dr * ith;                                           \
+    const uint32_t ir1 = MIN(ir0 + dr, ct->row_start + ct->nrows);                           \
+    if (ir0 >= ir1) return;                                                                  \
+                                                                                             \
+    dma_queue * dma_q = th->dma_q;                                                           \
+    struct htp_thread_trace * tr = th->trace;                                                \
+                                                                                             \
+    const struct htp_copy_convert_params * cvt = &ct->kparams->u.convert;                    \
+    const struct htp_copy_convert_vtcm_layout * L = &ct->layout;                             \
+    const uint32_t src0_buf_size   = L->src0_buf_size;                                       \
+    const uint32_t dst_buf_size    = L->dst_buf_size;                                        \
+    const uint32_t src0_row_stride = L->src0_row_stride;                                     \
+    const uint32_t dst_row_stride  = L->dst_row_stride;                                      \
+    const uint32_t blk_rows        = L->blk_rows;                                            \
+    uint8_t * vtcm_src0_base = ct->vtcm_src0 + ith * L->spad0_size_per_hvx;                  \
+    uint8_t * vtcm_dst_base  = ct->vtcm_dst  + ith * L->spad1_size_per_hvx;                  \
+    const uint32_t src0_row_size = ne00 * ct->kparams->src0_type_size;                       \
+    const uint32_t dst_row_size  = ne00 * ct->kparams->dst_type_size;                        \
+                                                                                             \
+    const uint32_t ne02_ne01 = ne02 * ne01;                                                  \
+    uint32_t i03 = fastdiv(ir0, &cvt->div_ne02_ne01);                                        \
+    uint32_t rem = ir0 - i03 * ne02_ne01;                                                    \
+    uint32_t i02 = fastdiv(rem, &cvt->div_ne01);                                             \
+    uint32_t i01 = rem - i02 * ne01;                                                         \
+                                                                                             \
+    struct cpy_row_cursor f = { ir0, i01, i02, i03 };                                        \
+    struct cpy_row_cursor c = f;                                                             \
+                                                                                             \
+    for (uint32_t b = 0; b < 2 && f.r < ir1; ++b) {                                          \
+        uint8_t * src_spad = vtcm_src0_base + b * src0_buf_size;                             \
+        uint8_t * dst_spad = vtcm_dst_base  + b * dst_buf_size;                              \
+        const uint32_t nr = MIN(blk_rows, MIN(ne01 - f.i01, ir1 - f.r));                     \
+        dma_addr_t f_src0_addr = src0->data + f.i01*nb01 + f.i02*nb02 + f.i03*nb03;          \
+        dma_queue_push(dma_q, dma_make_data(dst->data, dst_spad),                            \
+                       dst_row_size, dst_buf_size, dst_row_size, 0);                         \
+        dma_queue_push(dma_q, dma_make_data(src_spad, f_src0_addr),                          \
+                       src0_row_stride, nb01, src0_row_size, nr);                            \
+        cpy_cursor_advance(&f, nr, ne01, ne02);                                              \
+    }                                                                                        \
+                                                                                             \
+    for (uint32_t blk = 0; c.r < ir1; ++blk) {                                               \
+        const uint32_t nr = MIN(blk_rows, MIN(ne01 - c.i01, ir1 - c.r));                     \
+        uint8_t * dst_spad = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).src;               \
+        uint8_t * src_spad = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).dst;               \
+                                                                                             \
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) blk);                   \
+        for (uint32_t r = 0; r < nr; ++r) {                                                  \
+            CONV_FUNC(dst_spad + r * dst_row_stride, src_spad + r * src0_row_stride, ne00);  \
+        }                                                                                    \
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) blk);                    \
+                                                                                             \
+        dma_addr_t c_dst_addr = dst->data + c.i01*nb1 + c.i02*nb2 + c.i03*nb3;               \
+        dma_queue_push(dma_q, dma_make_data(c_dst_addr, dst_spad),                           \
+                       nb1, dst_row_stride, dst_row_size, nr);                               \
+        cpy_cursor_advance(&c, nr, ne01, ne02);                                              \
+                                                                                             \
+        if (f.r < ir1) {                                                                     \
+            const uint32_t fnr = MIN(blk_rows, MIN(ne01 - f.i01, ir1 - f.r));                \
+            dma_addr_t f_src0_addr = src0->data + f.i01*nb01 + f.i02*nb02 + f.i03*nb03;      \
+            dma_queue_push(dma_q, dma_make_data(src_spad, f_src0_addr),                      \
+                           src0_row_stride, nb01, src0_row_size, fnr);                       \
+            cpy_cursor_advance(&f, fnr, ne01, ne02);                                         \
+        }                                                                                    \
+    }                                                                                        \
+    dma_queue_flush(dma_q);                                                                  \
 }
 
-DEFINE_CPY_CONVERT_BLOCK(f16_f32, hvx_copy_f16_f32_aa)
-DEFINE_CPY_CONVERT_BLOCK(f32_f16, hvx_copy_f32_f16_aa)
-DEFINE_CPY_CONVERT_BLOCK(i32_f32, hvx_copy_i32_f32_aa)
-DEFINE_CPY_CONVERT_BLOCK(f32_i32, hvx_copy_f32_i32_aa)
+DEFINE_CPY_CONVERT_SAMESHAPE(f16_f32, hvx_copy_f16_f32_aa)
+DEFINE_CPY_CONVERT_SAMESHAPE(f32_f16, hvx_copy_f32_f16_aa)
+DEFINE_CPY_CONVERT_SAMESHAPE(i32_f32, hvx_copy_i32_f32_aa)
+DEFINE_CPY_CONVERT_SAMESHAPE(f32_i32, hvx_copy_f32_i32_aa)
 
-struct cpy_convert_pipe_state {
-    dma_addr_t             src0_data;
-    dma_addr_t             dst_data;
-    cpy_convert_block_fn_t convert_block;
-    uint32_t               ne00, ne01, ne02;
-    uint32_t               nb01, nb02, nb03;
-    uint32_t               nb1,  nb2,  nb3;
-    uint32_t               src0_row_size;
-    uint32_t               dst_row_size;
-    uint32_t               src0_row_stride;
-    uint32_t               dst_row_stride;
-    uint32_t               blk_rows;
-    uint32_t               ir1;
-    struct cpy_row_cursor  cur;
-};
-
-static bool cpy_convert_next_task(void * ctx, struct dma_pipe_task * task) {
-    struct cpy_convert_pipe_state * s = (struct cpy_convert_pipe_state *) ctx;
-    if (s->cur.r >= s->ir1) {
-        return false;
+static __attribute__((noinline)) void cpy_permute0213_f16_f32_block(
+        uint8_t * restrict cur_dst, const uint8_t * restrict cur_src,
+        uint32_t nt, uint32_t ne00, uint32_t ne02,
+        size_t tok_src_bytes, size_t dst_head_bytes) {
+    const size_t src_row_bytes  = (size_t) ne00 * sizeof(float);
+    const size_t head_f16_bytes = (size_t) ne00 * sizeof(uint16_t);
+    for (uint32_t t = 0; t < nt; ++t) {
+        const uint8_t * tok_ptr = cur_src + (size_t) t * tok_src_bytes;
+        for (uint32_t h = 0; h < ne02; ++h) {
+            hvx_copy_f16_f32_uu(
+                cur_dst + (size_t) h * dst_head_bytes + (size_t) t * head_f16_bytes,
+                tok_ptr + (size_t) h * src_row_bytes,
+                ne00);
+        }
     }
-    const uint32_t nr = MIN(s->blk_rows, MIN(s->ne01 - s->cur.i01, s->ir1 - s->cur.r));
-    task->row = s->cur.i01;
-    task->off = s->cur.i02;
-    task->len = nr;
-    task->aux = s->cur.i03;
-    cpy_cursor_advance(&s->cur, nr, s->ne01, s->ne02);
-    return true;
 }
 
-static void cpy_convert_push_in(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * in_spad) {
-    struct cpy_convert_pipe_state * s = (struct cpy_convert_pipe_state *) ctx;
-    const dma_addr_t src0_addr = s->src0_data + (size_t) task->row * s->nb01 + (size_t) task->off * s->nb02 + (size_t) task->aux * s->nb03;
-    dma_queue_push(dma_q, dma_make_data(in_spad, src0_addr),
-                   s->src0_row_stride, s->nb01, s->src0_row_size, task->len);
-}
-
-static void cpy_convert_compute(void * ctx, const struct dma_pipe_task * task, void * out_spad, void * in_spad) {
-    struct cpy_convert_pipe_state * s = (struct cpy_convert_pipe_state *) ctx;
-    s->convert_block((uint8_t *) out_spad, (const uint8_t *) in_spad, task->len, s->ne00, s->dst_row_stride, s->src0_row_stride);
-}
-
-static void cpy_convert_push_out(dma_queue * dma_q, void * ctx, const struct dma_pipe_task * task, void * out_spad) {
-    struct cpy_convert_pipe_state * s = (struct cpy_convert_pipe_state *) ctx;
-    const dma_addr_t dst_addr = s->dst_data + (size_t) task->row * s->nb1 + (size_t) task->off * s->nb2 + (size_t) task->aux * s->nb3;
-    dma_queue_push(dma_q, dma_make_data(dst_addr, out_spad),
-                   s->nb1, s->dst_row_stride, s->dst_row_size, task->len);
-}
-
-static void cpy_thread_convert_sameshape(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
-    (void) nth;
+// Token-blocked F32->F16 converter for permuted [D, T, H, 1] sources where heads are contiguous
+// per token (src0->nb[2] == D*4, src0->nb[1] >= H*D*4, e.g. ViT Vcur view into QKV).
+// Replaces 16x strided 288B-line reads with batched 2D token reads + 2D head-major writes.
+static void cpy_thread_f16_f32_permute0213(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     struct htp_copy_context * ct   = (struct htp_copy_context *) data;
-    struct htp_ops_context *  octx = ct->octx;
+    struct htp_ops_context  * octx = ct->octx;
     cpy_preamble;
 
-    const uint32_t dr  = ct->src0_nrows_per_hvx;
-    const uint32_t ir0 = ct->row_start + dr * ith;
-    const uint32_t ir1 = MIN(ir0 + dr, ct->row_start + ct->nrows);
-    if (ir0 >= ir1) {
+    const uint32_t tok_start = ct->pf_toks_per_hvx * ith;
+    if (tok_start >= ne01) {
         return;
     }
+    const uint32_t tok_end = MIN(tok_start + ct->pf_toks_per_hvx, ne01);
+    const uint32_t ntok    = tok_end - tok_start;
+    const uint32_t tb      = ct->pf_tok_block;
+    const uint32_t n_blks  = (ntok + tb - 1u) / tb;
 
-    const struct htp_copy_convert_params *      cvt = &ct->kparams->u.convert;
-    const struct htp_copy_convert_vtcm_layout * L   = &ct->layout;
+    const size_t tok_bytes      = ct->pf_tok_src_bytes;
+    const size_t src_slot_bytes = ct->pf_src_slot_bytes;
+    const size_t dst_head_bytes = ct->pf_dst_head_bytes;
+    const size_t dst_slot_bytes = ct->pf_dst_slot_bytes;
+    const size_t head_f16_bytes = (size_t) ne00 * sizeof(uint16_t);
 
-    uint8_t * vtcm_src0_base = ct->vtcm_src0 + ith * L->spad0_size_per_hvx;
-    uint8_t * vtcm_dst_base  = ct->vtcm_dst  + ith * L->spad1_size_per_hvx;
-    void *    in_buf[2]      = { vtcm_src0_base, vtcm_src0_base + L->src0_buf_size };
-    void *    out_buf[2]     = { vtcm_dst_base,  vtcm_dst_base  + L->dst_buf_size };
+    uint8_t * src_spad0 = ct->vtcm_src0 + (size_t) ith * 2u * src_slot_bytes;
+    uint8_t * dst_spad0 = ct->vtcm_dst  + (size_t) ith * 2u * dst_slot_bytes;
 
-    const uint32_t ne02_ne01 = ne02 * ne01;
-    uint32_t i03 = fastdiv(ir0, &cvt->div_ne02_ne01);
-    uint32_t rem = ir0 - i03 * ne02_ne01;
-    uint32_t i02 = fastdiv(rem, &cvt->div_ne01);
-    uint32_t i01 = rem - i02 * ne01;
+    dma_queue * dma_q            = th->dma_q;
+    struct htp_thread_trace * tr = th->trace;
 
-    struct cpy_convert_pipe_state s = {
-        .src0_data       = src0->data,
-        .dst_data        = dst->data,
-        .convert_block   = ct->convert_block,
-        .ne00 = ne00, .ne01 = ne01, .ne02 = ne02,
-        .nb01 = nb01, .nb02 = nb02, .nb03 = nb03,
-        .nb1  = nb1,  .nb2  = nb2,  .nb3  = nb3,
-        .src0_row_size   = ne00 * ct->kparams->src0_type_size,
-        .dst_row_size    = ne00 * ct->kparams->dst_type_size,
-        .src0_row_stride = L->src0_row_stride,
-        .dst_row_stride  = L->dst_row_stride,
-        .blk_rows        = L->blk_rows,
-        .ir1             = ir1,
-        .cur             = { ir0, i01, i02, i03 },
-    };
+    for (uint32_t s = 0; s < n_blks && s < 2u; ++s) {
+        const uint32_t   b_tok = tok_start + s * tb;
+        const uint32_t   nt    = MIN(tb, tok_end - b_tok);
+        const dma_addr_t saddr = src0->data + (dma_addr_t) ((uint64_t) b_tok * nb01);
+        dma_queue_push(dma_q, dma_make_data(dst->data, dst_spad0 + (size_t) s * dst_slot_bytes),
+                       nb2, dst_head_bytes, (size_t) nt * head_f16_bytes, 0);
+        dma_queue_push(dma_q, dma_make_data(src_spad0 + (size_t) s * src_slot_bytes, saddr),
+                       tok_bytes, nb01, tok_bytes, nt);
+    }
 
-    dma_pipe_io_run(th->dma_q, th->trace, &s, in_buf, out_buf,
-                    cpy_convert_next_task, cpy_convert_push_in, cpy_convert_compute, cpy_convert_push_out);
+    for (uint32_t b = 0; b < n_blks; ++b) {
+        const uint32_t b_tok = tok_start + b * tb;
+        const uint32_t nt    = MIN(tb, tok_end - b_tok);
+
+        uint8_t * cur_dst = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).src;
+        uint8_t * cur_src = (uint8_t *) (uintptr_t) dma_queue_pop(dma_q).dst;
+
+        htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) b);
+        cpy_permute0213_f16_f32_block(cur_dst, cur_src, nt, ne00, ne02, tok_bytes, dst_head_bytes);
+        htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) b);
+
+        const dma_addr_t daddr = dst->data + (dma_addr_t) ((uint64_t) b_tok * nb1);
+        dma_queue_push(dma_q, dma_make_data(daddr, cur_dst),
+                       nb2, dst_head_bytes, (size_t) nt * head_f16_bytes, ne02);
+
+        if (b + 2u < n_blks) {
+            const uint32_t   p_tok = tok_start + (b + 2u) * tb;
+            const uint32_t   p_nt  = MIN(tb, tok_end - p_tok);
+            const dma_addr_t paddr = src0->data + (dma_addr_t) ((uint64_t) p_tok * nb01);
+            dma_queue_push(dma_q, dma_make_data(cur_src, paddr),
+                           tok_bytes, nb01, tok_bytes, p_nt);
+        }
+    }
+
+    dma_queue_flush(dma_q);
 }
 
 static int cpy_scalar(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
@@ -579,6 +628,49 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     const uint32_t n_hvx = octx->n_hvx;
     const struct htp_copy_convert_params * cvt = &kparams->u.convert;
 
+    // Fast path for PERMUTE(0,2,1,3) F32->F16 where heads are contiguous per token
+    // (e.g. ViT Vcur [72, 4032, 16, 1] with nb02 == 72*4 and nb01 == 3*16*72*4).
+    if (octx->ctx->mdev.count <= 1 &&
+        src0->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F16 &&
+        src0->ne[3] == 1u && src0->ne[2] >= 2u && src0->ne[2] <= 32u &&
+        src0->ne[1] >= n_hvx * 2u &&
+        src0->nb[0] == sizeof(float) &&
+        src0->nb[2] == (size_t) src0->ne[0] * sizeof(float) &&
+        src0->nb[1] >= (size_t) src0->ne[2] * (size_t) src0->ne[0] * sizeof(float) &&
+        dst->nb[0] == sizeof(uint16_t) &&
+        dst->nb[1] == (size_t) dst->ne[0] * sizeof(uint16_t) &&
+        dst->nb[2] >= (size_t) dst->ne[1] * (size_t) dst->ne[0] * sizeof(uint16_t)) {
+        const size_t   tok_src_bytes  = (size_t) src0->ne[2] * (size_t) src0->ne[0] * sizeof(float);
+        const uint32_t toks_per_hvx   = fastdiv(src0->ne[1] + n_hvx - 1u, &octx->n_hvx_div);
+        for (uint32_t tb = 32u; tb >= 2u; tb >>= 1) {
+            if (tb > toks_per_hvx) {
+                continue;
+            }
+            const size_t src_slot_bytes = hex_round_up((size_t) tb * tok_src_bytes + 256u, 256);
+            const size_t dst_head_bytes = hex_round_up((size_t) tb * (size_t) src0->ne[0] * sizeof(uint16_t) + 128u, 128);
+            const size_t dst_slot_bytes = hex_round_up((size_t) src0->ne[2] * dst_head_bytes, 256);
+            const size_t off_dst        = hex_round_up((size_t) n_hvx * 2u * src_slot_bytes, 256);
+            const size_t total_vtcm     = off_dst + hex_round_up((size_t) n_hvx * 2u * dst_slot_bytes, 256);
+            if (total_vtcm <= octx->ctx->vtcm_size) {
+                struct htp_copy_context ct;
+                memset(&ct, 0, sizeof(ct));
+                ct.octx              = octx;
+                ct.kparams           = kparams;
+                ct.pf_tok_block      = tb;
+                ct.pf_toks_per_hvx   = toks_per_hvx;
+                ct.pf_tok_src_bytes  = tok_src_bytes;
+                ct.pf_src_slot_bytes = src_slot_bytes;
+                ct.pf_dst_head_bytes = dst_head_bytes;
+                ct.pf_dst_slot_bytes = dst_slot_bytes;
+                uint8_t * vtcm_base  = (uint8_t *) octx->ctx->vtcm_base;
+                ct.vtcm_src0         = vtcm_base;
+                ct.vtcm_dst          = vtcm_base + off_dst;
+                work_queue_run(octx->ctx->hvx_queue, cpy_thread_f16_f32_permute0213, &ct, n_hvx);
+                return HTP_STATUS_OK;
+            }
+        }
+    }
+
     struct htp_copy_context ct;
     htp_copy_convert_vtcm_layout_build(&ct.layout, src0->ne[0], kparams->src0_type_size, kparams->dst_type_size, cvt->blk_rows, n_hvx);
 
@@ -592,24 +684,26 @@ static int cpy_sameshape_convert(struct htp_ops_context * octx, const struct htp
     ct.vtcm_src0 = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, ct.layout.off_src0);
     ct.vtcm_dst  = VTCM_LAYOUT_PTR(uint8_t, vtcm_base, ct.layout.off_dst);
 
+    work_queue_func_t copy_fun = NULL;
     if (dst->type == HTP_TYPE_F16 && src0->type == HTP_TYPE_F32) {
-        ct.convert_block = cpy_convert_block_f16_f32;
+        copy_fun = cpy_thread_f16_f32_sameshape;
     } else if (dst->type == HTP_TYPE_F32 && src0->type == HTP_TYPE_F16) {
-        ct.convert_block = cpy_convert_block_f32_f16;
+        copy_fun = cpy_thread_f32_f16_sameshape;
     } else if (dst->type == HTP_TYPE_I32 && src0->type == HTP_TYPE_F32) {
-        ct.convert_block = cpy_convert_block_i32_f32;
+        copy_fun = cpy_thread_i32_f32_sameshape;
     } else if (dst->type == HTP_TYPE_F32 && src0->type == HTP_TYPE_I32) {
-        ct.convert_block = cpy_convert_block_f32_i32;
+        copy_fun = cpy_thread_f32_i32_sameshape;
     } else {
         return HTP_STATUS_NO_SUPPORT;
     }
 
-    work_queue_run(octx->ctx->hvx_queue, cpy_thread_convert_sameshape, &ct, n_hvx);
+    work_queue_run(octx->ctx->hvx_queue, copy_fun, &ct, n_hvx);
     return HTP_STATUS_OK;
 }
 
 static int cpy_reshape(struct htp_ops_context * octx, const struct htp_copy_kernel_params * kparams) {
     const struct htp_tensor * src0 = octx->src[0];
+    const struct htp_tensor * dst  = octx->dst;
 
     if (!htp_ops_context_set_n_hvx(octx, kparams->n_hvx)) {
         return HTP_STATUS_INVAL_PARAMS;

@@ -260,8 +260,17 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
          GGML_TYPE_F8_E4M3 = 43,
+        // Reference-fork HTP repack type ids (donor ggml.h 43..47; 43 is taken here by F8_E4M3,
+        // so they land in the 44..141 unused band). Never instantiated by our builds — no GGML
+        // files with these types are produced or consumed; entries exist for the ported
+        // ggml-hexagon MoE repack paths to type-check only.
+        GGML_TYPE_IQ2_NL     = 44,
+        GGML_TYPE_IQ3_NL     = 45,
+        GGML_TYPE_IQ2_NL_G16 = 46,
+        GGML_TYPE_IQ3_NL_G16 = 47,
+        GGML_TYPE_IQ5_NL_G16 = 48,
         // Prism-private Q2_0 at group size 128 (upstream Q2_0 is group 64). High id so it
-        // slots above upstream types; type_traits is sized to COUNT (144) with 44..141 unused (F8_E4M3 fills 43).
+        // slots above upstream types; type_traits is sized to COUNT (144) with 49..141 unused (F8_E4M3 fills 43).
         GGML_TYPE_PQ2_0 = 142,
         GGML_TYPE_PTQ1_0 = 143, // Prism-private ternary, group 128
         GGML_TYPE_COUNT   = 144,

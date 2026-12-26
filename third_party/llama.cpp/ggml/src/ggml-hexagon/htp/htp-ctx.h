@@ -1,14 +1,16 @@
 #ifndef HTP_CTX_H
 #define HTP_CTX_H
 
-#include "dma-proxy.h"
 #include "dma-queue.h"
 #include "hmx-queue.h"
+#include "htp-dcache.h"
 #include "htp-ops.h"
-#include "htp-thread.h"
 #include "htp-trace.h"
 #include "work-queue.h"
 #include "hex-fastdiv.h"
+#include "htp-mmap-stats.h"
+#include "htp-slab-table.h"
+#include "htp-vmem-evict.h"
 
 #include <assert.h>
 #include <dspqueue.h>
@@ -18,14 +20,33 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define HTP_MAX_MMAPS 64
+#ifndef HTP_MAX_NTHREADS
+#define HTP_MAX_NTHREADS 10
+#endif
+
+#ifndef HTP_MAX_MMAPS
+#define HTP_MAX_MMAPS        512
+#endif
+#ifndef HTP_MAX_DIRTY_RANGES
+#define HTP_MAX_DIRTY_RANGES 64
+#endif
 
 // Memory mapping
 struct htp_mmap {
     uint64_t size;
     uint64_t base;
+    struct htp_vmem_evict_meta evict;
     uint32_t fd;
     uint32_t flags;
+};
+
+// Scratchpad state
+struct htp_spad {
+    const struct htp_tensor * src;             // original src of the data (for reuse)
+    uint8_t *                 data;            // pointer to an area in vtcm
+    uint32_t                  stride;          // stride used inside this spad
+    uint32_t                  size;            // total size
+    uint32_t                  size_per_hvx;    // size per hvx
 };
 
 struct htp_mdev_group {
@@ -52,6 +73,12 @@ struct htp_ops_context {
         const struct htp_tensor * dst;
         const struct htp_tensor * dsts[HTP_OP_MAX_OUTPUTS];
     };
+#define HTP_OPS_CONTEXT_HAS_DSTS 1
+
+    // TODO convert these to an array
+    struct htp_spad src0_spad;
+    struct htp_spad src1_spad;
+    struct htp_spad dst_spad;
 
     uint32_t              flags;
     uint32_t              n_hvx;
@@ -65,18 +92,49 @@ struct htp_ops_context {
     } __attribute__((aligned(128)));
 };
 
+// K=1 per-slot persistent slab registry (test-only; task-34/29).
+#define HTP_REGISTRY_MAX_ENTRIES HTP_SLAB_TABLE_MAX
+struct htp_registry_entry {
+    uint64_t base;
+    uint64_t size;
+    int32_t  fd;
+    int32_t  family;
+    int32_t  slot;
+    uint32_t epoch;
+    uint32_t valid;
+    int32_t  mmap_idx;   // ctx->mmap[] slot
+};
+struct htp_slab_registry {
+    uint32_t id;
+    uint32_t max_entries;
+    uint32_t n_entries;
+    uint32_t busy;
+    uint64_t epoch;
+    struct htp_registry_entry entries[HTP_REGISTRY_MAX_ENTRIES];
+};
+
 // Main context for htp DSP backend
+// fd -> ctx->mmap[] slot open-addressing hash table.
+#ifndef HTP_MMAP_HASH_TOMB
+#define HTP_MMAP_HASH_TOMB 0xFFFFu
+#endif
+#ifndef HTP_MMAP_HASH_SIZE
+#define HTP_MMAP_HASH_SIZE (HTP_MAX_MMAPS * 2)
+#endif
+
 struct htp_context {
     dspqueue_t             dsp_queue;
 
-    struct htp_mmap        shm;
     struct htp_mmap        mmap[HTP_MAX_MMAPS];
+    uint16_t               mmap_hash[HTP_MMAP_HASH_SIZE];  // fd -> slot+1 (0 empty / 0xFFFF tombstone)
+    uint32_t               mmap_hash_tombs;
+    struct htp_mmap_stats  mmap_stats;
+    uint64_t               mmap_access_seq;
+    volatile uint32_t      mmap_slot_lock;
     dma_queue_t            dma[HTP_MAX_NTHREADS];
     struct htp_thread_trace trace[HTP_MAX_NTHREADS];
-    htp_thread_t           main_th;
     work_queue_t           hvx_queue;
     hmx_queue_t            hmx_queue;
-    dma_proxy_t            dma_proxy;
 
     uint32_t               n_threads;
     uint32_t               n_hvx;
@@ -87,19 +145,49 @@ struct htp_context {
 
     bool                   hmx_enabled;
     bool                   etm;
+    atomic_bool            dcache_clean_at_idle;
     uint32_t               profiler;
 
     uint8_t *              vtcm_base;
     size_t                 vtcm_size;
+    size_t                 vtcm_total_size; // allocation including the reserved pin bank
     uint32_t               vtcm_rctx;
     atomic_bool            vtcm_valid;
     atomic_bool            vtcm_needs_release;
 
     uint64_t               max_vmem;
+    struct htp_dirty_range dirty_ranges[HTP_MAX_DIRTY_RANGES];
 
     // Persistent DDR scratchpad for MUL_MAT_ID mappings
     void *                 ddr_spad_base;
     size_t                 ddr_spad_size;
+
+    // L1D/L2-cached compact Q2_K activation buffer (allocated separately via memalign(4096, ...) outside ctx->footprint)
+    uint8_t *              q2k_act_cache;
+    size_t                 q2k_act_cache_size;
+
+    // P1-I.1: Adaptive DMA64 bus-master pacing state
+    uint32_t               dma_pace_ap_cyc_per_kb;
+    uint32_t               dma_pace_flags;
+
+    // DSP-local indirect slab address tables (fixed DSP memory, not host pointers).
+    struct htp_slab_addr_entry slab_table[2][HTP_SLAB_TABLE_MAX];
+    struct htp_slab_registry   registry[2];
+    uint32_t                   registry_next_id;
+    uint32_t                   slab_table_n;
+    uint32_t                   slab_table_n_log;
+
+    // slab table telemetry
+    uint64_t                   slab_pub_count;
+    uint64_t                   slab_rel_count;
+    uint64_t                   slab_last_base0;
+    uint64_t                   slab_last_base1;
+    uint64_t                   slab_last_base0_1;
+    uint64_t                   slab_last_base1_1;
+    uint32_t                   slab_last_n_slots;
+    uint32_t                   slab_last_n_local0;
+    uint32_t                   slab_last_n_local0_1;
+    uint32_t                   slab_last_n_weights;
 
     struct htp_mdev_group  mdev;
     struct htp_ops_context octx;
@@ -153,6 +241,12 @@ static inline void htp_ops_context_set_status(struct htp_ops_context * octx, int
 
 int op_matmul(struct htp_ops_context * octx);
 int op_matmul_id(struct htp_ops_context * octx);
+int op_matmul_id_slab(struct htp_ops_context * octx);
+int op_matmul_id_slab_n(struct htp_ops_context * octx);
+int op_matmul_id_chunks(struct htp_ops_context * octx);
+int htp_fill_chunk_routes(struct htp_context * ctx, uint32_t family, const struct htp_tensor * bank,
+                          const struct htp_tensor * ids, const struct htp_tensor * routes, uint32_t n);
+int op_matmul_id_registry(struct htp_ops_context * octx);
 int op_matmul_nx(struct htp_ops_context * octx);
 int op_matmul_id_nx(struct htp_ops_context * octx);
 int op_binary(struct htp_ops_context * octx);
@@ -162,6 +256,7 @@ int op_sum_rows(struct htp_ops_context * octx);
 int op_argmax(struct htp_ops_context * octx);
 int op_glu(struct htp_ops_context * octx);
 int op_softmax(struct htp_ops_context * octx);
+void htp_hvx_fast_softmax_f32(const uint8_t * src, uint8_t * dst, int num_elems);
 int op_add_id(struct htp_ops_context * octx);
 int op_rope(struct htp_ops_context * octx);
 int op_flash_attn_ext(struct htp_ops_context * octx);
@@ -172,7 +267,6 @@ int op_repeat(struct htp_ops_context * octx);
 int op_argsort(struct htp_ops_context * octx);
 int op_top_k(struct htp_ops_context * octx);
 int op_ssm_conv(struct htp_ops_context * octx);
-int op_ssm_scan(struct htp_ops_context * octx);
 int op_cumsum(struct htp_ops_context * octx);
 int op_top_k_mask(struct htp_ops_context * octx);
 int op_fill(struct htp_ops_context * octx);
@@ -189,7 +283,6 @@ int op_pool_2d(struct htp_ops_context * octx);
 int op_pool_1d(struct htp_ops_context * octx);
 int op_allreduce(struct htp_ops_context * octx);
 int op_roll(struct htp_ops_context * octx);
-int op_timestep_embedding(struct htp_ops_context * octx);
 int op_upscale(struct htp_ops_context * octx);
 int op_lightning_indexer(struct htp_ops_context * octx);
 

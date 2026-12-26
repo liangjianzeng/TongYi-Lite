@@ -58,21 +58,20 @@ static inline void hex_l2fetch(const void * p, uint32_t width, uint32_t stride, 
 
 static inline void hex_l2fetch_block(const void * addr, size_t size) {
     if (size == 0) return;
-    const uint32_t width = 16384; // 16KB rows
-    const uint32_t height = (size + width - 1) / width;
+    const uint32_t width = (size < 16384u) ? (uint32_t) size : 16384u;
+    const uint32_t height = (uint32_t) ((size + width - 1u) / width);
     hex_l2fetch(addr, width, width, height);
 }
 
 static inline void hex_l2flush(void * addr, size_t size) {
     if (size == 0) return;
-    // Step by 64B (L1D line size on v73+ and L2 line size on v73) so no L1D lines are skipped.
-    const uint32_t line = 64;
-    const uint32_t s = ((uint32_t) addr) & ~(line - 1);
-    const uint32_t e = (((uint32_t) addr) + size + line - 1) & ~(line - 1);
-    for (uint32_t i = s; i < e; i += line) {
-        Q6_dccleaninva_A((void *) i);
+    uint32_t s = 0;
+    uint32_t n_lines = 0;
+    hex_dcache_line_range((uint32_t) (uintptr_t) addr, (uint32_t) size, &s, &n_lines);
+    for (uint32_t k = 0; k < n_lines; ++k) {
+        Q6_dccleaninva_A((void *) (uintptr_t) (s + k * HEX_DCACHE_LINE_SIZE));
     }
-    asm volatile(" syncht\n" : : : "memory");
+    asm volatile("syncht" : : : "memory");
 }
 
 static inline void hex_pause() {
