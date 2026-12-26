@@ -1117,6 +1117,10 @@ struct ggml_backend_hexagon_device_context {
     ggml_backend_buffer_type alloc_only_buffer_type = {};
 
     std::unique_ptr<ggml_hexagon_session> sess;
+    // NOTE(L253): lazy-init failure latch. session() must never let an exception
+    // escape across the C backend API (mi13 field: unsign PD denial threw from
+    // ggml_backend_dev_init -> std::terminate). Failure logs once, returns nullptr.
+    bool sess_failed = false;
 
     ggml_backend_hexagon_device_context(int dev_id, const ggml_hexagon_device_config & config, ggml_backend_dev_t dev);
     ~ggml_backend_hexagon_device_context();
@@ -1124,8 +1128,13 @@ struct ggml_backend_hexagon_device_context {
     const char * c_name() const { return config.name.c_str(); }
 
     ggml_hexagon_session * session() {
-        if (!sess) {
-            sess = std::make_unique<ggml_hexagon_session>(config, dev);
+        if (!sess && !sess_failed) {
+            try {
+                sess = std::make_unique<ggml_hexagon_session>(config, dev);
+            } catch (const std::exception & exc) {
+                GGML_LOG_ERROR("ggml-hex: %s lazy session init failed: %s\n", c_name(), exc.what());
+                sess_failed = true;
+            }
         }
         return sess.get();
     }
@@ -1821,6 +1830,9 @@ static ggml_backend_buffer_t ggml_backend_hexagon_buffer_type_alloc_buffer(
             ggml_backend_buffer_type_t buffer_type, size_t size) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type->context)->dev_ctx;
     auto sess    = dev_ctx->session();
+    if (!sess) {
+        return nullptr;
+    }
     if (size > sess->max_vmem) {
         GGML_LOG_ERROR("ggml-hex: %s buffer size %zu exceeds max_vmem %zu\n",
                        dev_ctx->c_name(), size, sess->max_vmem);
@@ -1842,6 +1854,9 @@ static ggml_backend_buffer_t ggml_backend_hexagon_host_buffer_type_alloc_buffer(
             ggml_backend_buffer_type_t buffer_type, size_t size) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_buffer_type_context *>(buffer_type->context)->dev_ctx;
     auto sess    = dev_ctx->session();
+    if (!sess) {
+        return nullptr;
+    }
     if (size > sess->max_vmem) {
         GGML_LOG_ERROR("ggml-hex: %s host buffer size %zu exceeds max_vmem %zu\n",
                        dev_ctx->c_name(), size, sess->max_vmem);
@@ -5568,6 +5583,9 @@ static bool ggml_backend_hexagon_cpy_tensor_async(ggml_backend_t backend_src, gg
 static ggml_backend_event_t ggml_backend_hexagon_device_event_new(ggml_backend_dev_t dev) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
+    if (!sess) {
+        return nullptr;
+    }
 
     ggml_hexagon_event * hex_event = new ggml_hexagon_event();
     hex_event->fence_sess   = sess;
@@ -5822,6 +5840,9 @@ bool ggml_backend_is_hexagon(ggml_backend_t backend) {
 static ggml_backend_t ggml_backend_hexagon_device_init(ggml_backend_dev_t dev, const char * params) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
+    if (!sess) {
+        return nullptr;
+    }
 
     return new ggml_backend{
         /* .guid      = */ ggml_backend_hexagon_guid(),
@@ -5894,6 +5915,9 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_device_get_host_buffer_ty
 static bool ggml_backend_hexagon_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
     auto sess    = dev_ctx->session();
+    if (!sess) {
+        return false;
+    }
 
     // reject ops that match the filter
     if (opt_opfilter && std::regex_match(ggml_op_desc(op), *opt_opfilter)) {
@@ -6241,6 +6265,9 @@ static bool ggml_backend_hexagon_mark_moe_expert_compact(ggml_backend_buffer_typ
         return false;
     }
     auto * sess = bt_ctx->dev_ctx->session();
+    if (!sess) {
+        return false;
+    }
     if (!sess->supports_compact_q3k() ||
             std::any_of(sess->mdev.sessions.begin(), sess->mdev.sessions.end(),
                     [](const auto & peer) { return !peer->supports_compact_q3k(); })) {
