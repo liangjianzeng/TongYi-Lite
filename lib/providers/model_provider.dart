@@ -149,6 +149,15 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
   final InferenceService _inference;
   final Ref _ref;
   bool _isBusy = false;
+  // [L262] 回落稳定防抖闸：native 在 NPU 驱动缺失机会把请求的 hexagon 回落成
+  // opencl（capability query err 20 降级），此后 state.loadSignature（实际=opencl）
+  // 永远追不上 expected（设置=hexagon），M1-FIX 的漂移重载会每次发消息都白烧一发
+  // 完整加载（[ChatNotifier]「加载形态漂移」刷屏）。闸：记录**上次成功加载时请求的
+  // 期望签名**与**native 稳定后的实际签名**；若本次期望==上次请求且实际==上次稳定，
+  // 说明已按此期望加载并回落到位，再重载只会得到同一稳定态 → 接受不再抖。
+  // 真改设置 → expected 变 → 闸不命中 → 照常恰好重载一次（M1-FIX 语义完整保留）。
+  String? _lastReqSig;
+  String? _lastSettledSig;
 
   ModelManagerNotifier(this._inference, this._ref) : super(const ModelState()) {
     // Wire up loading log callback from native layer.
@@ -314,6 +323,13 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
       if (expected == state.loadSignature) {
         debugPrint('[ModelManager] loadModel($modelId) 早退：'
             '加载形态签名一致（$expected）');
+        return true;
+      }
+      // [L262] 回落稳定闸：见字段注释。已按此期望加载且 native 稳定态未变 → 接受。
+      if (expected == _lastReqSig && state.loadSignature == _lastSettledSig) {
+        debugPrint('[ModelManager] loadModel($modelId) 回落稳定闸命中：'
+            '期望=$expected 已按此加载且 native 稳定在实际=${state.loadSignature}，'
+            '再重载必得同一稳定态 → 接受本次不再抖（非真改设置，[L262]）。');
         return true;
       }
       debugPrint('[ModelManager] loadModel($modelId) 加载形态漂移：'
@@ -753,6 +769,14 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
         );
         // 把思考模式开关同步到原生层（原生侧引擎重启后会复位为默认 false）。
         await _inference.setEnableThinking(gpu.enableThinking);
+        // [L262] 记本次成功加载「请求的期望签名」与「native 稳定后的实际签名」，
+        // 供回落稳定闸判据（见字段注释）。expected 用与漂移检同口径的
+        // expectedSignatureForCurrentSettings（含 override），保证同题比对。
+        _lastSettledSig = state.loadSignature;
+        _lastReqSig = await expectedSignatureForCurrentSettings(
+          modelId,
+          gpuBackendOverride: gpuBackendOverride,
+        );
         debugPrint('[ModelManager] Loaded: $modelId ($displayName), '
             'enableThinking=${gpu.enableThinking}');
         // 这里**不再**记录「上次加载的模型」：那条记录的唯一用途是启动时
@@ -905,6 +929,10 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
     if (_isBusy || curId == null) return true;
     final id = curId;
     String? name = state.modelName;
+    // [L262] 真卸载＝用户/切换发起的强制重来：清回落稳定闸，让下次加载重新尝试
+    //  reaching 期望态（如驱动后来装上了，hexagon 请求该有机会再试）。
+    _lastReqSig = null;
+    _lastSettledSig = null;
     _isBusy = true;
     try {
       state = ModelState(phase: ModelLifecyclePhase.unloading);
