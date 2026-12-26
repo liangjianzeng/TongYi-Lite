@@ -29,5 +29,9 @@ adb -s <目标> shell input keyevent KEYCODE_WAKEUP   # 干活完立刻 KEYCODE_
 每腿完：L24x 一行（判决 verbatim＋四件套 MemAvailable/PSS/moe-ssd/pgmajflt）＋docs 状态行随动＋commit。
 四腿齐后＝P2/P5 决策呈报（merge 路线用真值钉，不再推算）。
 
+## 跑姿口径（L249 验货补记）
+- 对家 APK 实测 11.79-11.85 t/s 的 so 全家＝base/cpu/**hexagon**/vulkan＋llama（**无 opencl**）＝其官方数为 hexagon 主导路；对拆臂若挂 opencl 属我方加戏，判卷只认同形对照。
+- 编译版 hexagon 导出面＝APK 1974/1974 全覆盖（唯一差 is_CDSP(int) 内部 helper 无接口意义）＝「编译版≡二进制版」三脚架齐（同源＋同 skel 供体＋导出面 superset）。
+
 ## 冻结纪律
 K90＝用户冻结候放行；本 runbook 只是备勤文档，**放行令前任何一条不许动**。
