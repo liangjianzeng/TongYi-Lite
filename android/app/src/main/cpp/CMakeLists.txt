@@ -321,13 +321,16 @@ endif()
 # 在普通 App 域已被 MobiInfer M0 011/019/020/024 证明可走）——不预判。
 option(GGML_HEXAGON "ggml: use Hexagon NPU" OFF)
 if(DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "arm64-v8a")
-    set(_hex_sdk_default "E:/MyLLM/hexagon/6.7.0.0")
+    # [L251 2026-12-26] Linux 宿主（DGX Spark 打包常态，tool/build_apk.sh）候选补全：
+    # 原候选只有 Windows 路径（M1 R1 时期宿主=Windows），Linux 上四门恒缺席 ⇒ hexagon
+    # 被 FORCE OFF＝P2 换装库永远进不了 APK。本机 stub SDK 四件套齐验（$HOME/hexagon/6.7.0.0）。
     set(_hex_sdk "")
-    if(DEFINED ENV{HEXAGON_SDK_ROOT} AND IS_DIRECTORY "$ENV{HEXAGON_SDK_ROOT}")
-        set(_hex_sdk "$ENV{HEXAGON_SDK_ROOT}")
-    elseif(IS_DIRECTORY "${_hex_sdk_default}")
-        set(_hex_sdk "${_hex_sdk_default}")
-    endif()
+    foreach(_hex_cand "$ENV{HEXAGON_SDK_ROOT}" "$ENV{HOME}/hexagon/6.7.0.0" "E:/MyLLM/hexagon/6.7.0.0")
+        if(_hex_cand AND IS_DIRECTORY "${_hex_cand}")
+            set(_hex_sdk "${_hex_cand}")
+            break()
+        endif()
+    endforeach()
     if(_hex_sdk
        AND EXISTS "${_hex_sdk}/hexagon_sdk.json"
        AND EXISTS "${_hex_sdk}/build/cmake/hexagon_fun.cmake"
@@ -341,7 +344,7 @@ if(DEFINED ANDROID_ABI AND ANDROID_ABI STREQUAL "arm64-v8a")
         message(STATUS "Hexagon ENABLED (NPU backend, host-prebuilt mode) for arm64-v8a; SDK=${_hex_sdk}")
     else()
         set(GGML_HEXAGON OFF CACHE BOOL "" FORCE)
-        message(WARNING "Hexagon SDK / pre-generated IDL not found (tried HEXAGON_SDK_ROOT env + ${_hex_sdk_default}); Hexagon NPU backend skipped; OpenCL + CPU remain")
+        message(WARNING "Hexagon SDK / pre-generated IDL not found (tried HEXAGON_SDK_ROOT env + $ENV{HOME}/hexagon/6.7.0.0 + E:/MyLLM/hexagon/6.7.0.0); Hexagon NPU backend skipped; OpenCL + CPU remain")
     endif()
 endif()
 
