@@ -16,6 +16,9 @@
 #include "vkh_instrument.h"
 
 #include "cl-program-cache.h"
+// [tongyi P13 2026-12-26] iq3_xxs bit-plane repack：格式唯一定义处 + 宿主权威参考实现
+// + 字节守恒机检（docs/立项_iq3xxs_gpu_repack探针_20261226.md）
+#include "moe_iq3_xxs_repack.h"
 
 #ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 #include "libdl.h"
@@ -2171,6 +2174,45 @@ struct ggml_backend_opencl_context {
     cl_kernel kernel_mul_mat_id_iq4_xs_f32_batched;  // [tongyi M1 2026-10-25] batched MoE gather (iq4_xs, G-733 M1)
     cl_kernel kernel_mul_mat_id_iq3_xxs_f32_batched = nullptr;  // [tongyi 2026-12-17] batched MoE gather (iq3_xxs, S1 归因③)
     cl_kernel kernel_mul_mat_id_iq3_xxs_f32_tiled = nullptr;    // [tongyi R8 2026-12-17] token-tiled 版（prefill 战役）
+    // ---- [tongyi P13 2026-12-26] iq3_xxs GPU 友好布局（bit-plane repack）三态闸探针 ----
+    // 闸 GGML_OPENCL_MOE_REPACK：缺省/0 = 现路逐字节不变；1 = plane-only；1+..._TILED=1 =
+    // plane＋tiled 行布局（双因子对照：unpack-ALU vs 访存散射）；只接管 tok==1 的 gather 面。
+    // 内核**懒建**（闸 0 时连 program 都不编 = 默认路径零扰动，同「默认关零扰动」纪律），
+    // 任一核建不出来 = 整臂禁用，落回现路（不半路错值、不静默降级）。
+    cl_kernel kernel_mul_mat_id_iq3_xxs_f32_plane       = nullptr;
+    cl_kernel kernel_mul_mat_id_iq3_xxs_f32_plane_tiled = nullptr;
+    cl_kernel kernel_moe_iq3xxs_repack                  = nullptr;
+    cl_kernel kernel_moe_iq3xxs_pad_grid                = nullptr;
+    bool    moe_repack_kernels_tried = false;
+    cl_mem  iq3_xxs_grid8 = nullptr;   // 反打包码本 256×8B（从常驻 iq3_xxs_grid_image 派生）
+    // 权重派生物池。L216 判例：**暂存形按形状键，权重派生物按身份键**——本池是权重派生物，
+    // 故键必须含权重身份（源 cl_mem + 源内偏移 + 源字节数 + K/M/E + 布局态）＋失效协议：
+    //   · 源分配写纪元 moe_repack_wepoch[cl_mem]（set_tensor 命中该分配才抬，无关写不打空池）
+    //   · 全局纪元 moe_repack_gepoch（任一 buffer 释放即抬，防 cl_mem 句柄被新分配复用撞键）
+    // 池字节硬上限＋LRU 驱逐（R9 平面版「整模 +6.4GB → K90 app OOM」判例在册，绝不无界）。
+    struct moe_repack_entry {
+        cl_mem   src       = nullptr;   // 身份①：源分配句柄
+        size_t   src_off   = 0;         // 身份②：源内字节偏移
+        size_t   src_bytes = 0;         // 身份③：源字节数（E*M*nblk*98）
+        int      K = 0, M = 0, E = 0;   // 身份④：形状
+        int      mode      = 0;         // 身份⑤：布局态（1=plane-only，2=plane+tiled）
+        uint64_t wepoch    = 0;         // 建池时的源写纪元（不符即失效）
+        uint64_t gepoch    = 0;         // 建池时的全局纪元（不符即失效）
+        uint64_t stamp     = 0;         // LRU 时戳
+        size_t   bytes     = 0;
+        cl_mem   buf       = nullptr;
+    };
+    std::vector<moe_repack_entry> moe_repack_pool;
+    std::unordered_map<cl_mem, uint64_t> moe_repack_wepoch;
+    uint64_t moe_repack_gepoch      = 1;
+    uint64_t moe_repack_stamp       = 0;
+    size_t   moe_repack_bytes       = 0;
+    size_t   moe_repack_peak_bytes  = 0;
+    uint64_t moe_repack_hits        = 0;
+    uint64_t moe_repack_misses      = 0;
+    uint64_t moe_repack_evicts      = 0;
+    uint64_t moe_repack_falls       = 0;   // 闸开但落回现路（核缺/建池失败/bytecheck 破线）
+    uint64_t moe_repack_build_us    = 0;
     // [tongyi R9 2026-12-17] gemm 家族移植三件套（台账 R8-TILED 定罪→R9 移植）
     cl_kernel kernel_gemm_moe_iq3_xxs_f32 = nullptr;
     cl_kernel kernel_gemm_moe_iq3_xxs_f32_ragfix = nullptr;  // [tongyi P4 2026-12-24] ragged 精确列变体核（A/B：GGML_OPENCL_MOE_GEMM_RAGFIX=1，线B L164 GO 分支）
@@ -2449,6 +2491,17 @@ struct ggml_backend_opencl_context {
         }
         i3x_planes_all.clear();
         i3x_planes_map.clear();
+        // [P13 2026-12-26] repack 池随 ctx 消亡：键含 cl_mem 句柄，ctx 重建后必须清空防悬垂键
+        for (auto & ent : moe_repack_pool) {
+            if (ent.buf) { clReleaseMemObject(ent.buf); ent.buf = nullptr; }
+        }
+        moe_repack_pool.clear();
+        moe_repack_bytes = 0;
+        moe_repack_wepoch.clear();
+        if (iq3_xxs_grid8) {
+            clReleaseMemObject(iq3_xxs_grid8);
+            iq3_xxs_grid8 = nullptr;
+        }
         if (iq3_s_grid_image) {
             CL_CHECK(clReleaseMemObject(iq3_s_grid_image));
         }
@@ -17717,6 +17770,14 @@ struct ggml_backend_opencl_buffer_context {
 
 static void ggml_backend_opencl_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_opencl_buffer_context * ctx = (ggml_backend_opencl_buffer_context *) buffer->context;
+    // [P13 2026-12-26] 分配消亡 → 全局纪元抬升：cl_mem 句柄可能被后续分配复用，旧身份键作废
+    // （权重派生物池的失效协议之一；另一条是 set_tensor 的源写纪元）。池空 = 零扰动。
+    ggml_backend_opencl_device_context * p13_dctx =
+        (ggml_backend_opencl_device_context *) buffer->buft->device->context;
+    ggml_backend_opencl_context * p13_ocl = p13_dctx ? p13_dctx->backend_ctx : nullptr;
+    if (p13_ocl && !p13_ocl->moe_repack_pool.empty()) {
+        p13_ocl->moe_repack_gepoch++;
+    }
     delete ctx;
 }
 
@@ -17935,6 +17996,27 @@ static ggml_backend_opencl_context::ggml_cl_i3x_planes * tyl_i3x_ensure_planes(
         int K, int M, int E);
 
 static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    // [P13 2026-12-26] 权重派生物失效：**只抬「本次写命中的那个分配」的写纪元**。
+    // 不抬全局——否则无关激活写会把 repack 池打空 = 每 token 重排（R9 OOM 判例的反面刑场）。
+    // 池空时两次指针解引用 + 一次 size 判断 = 生产路零扰动。
+    {
+        ggml_backend_opencl_buffer_context * p13_bctx =
+            (ggml_backend_opencl_buffer_context *) buffer->context;
+        ggml_backend_opencl_device_context * p13_dctx =
+            (ggml_backend_opencl_device_context *) buffer->buft->device->context;
+        ggml_backend_opencl_context * p13_ocl = p13_dctx ? p13_dctx->backend_ctx : nullptr;
+        if (p13_ocl && !p13_ocl->moe_repack_pool.empty()) {
+            for (cl_mem bm : p13_bctx->buffer) {
+                bool used = false;
+                for (auto & e : p13_ocl->moe_repack_pool) {
+                    if (e.buf && e.src == bm) { used = true; break; }
+                }
+                if (used) {
+                    p13_ocl->moe_repack_wepoch[bm]++;
+                }
+            }
+        }
+    }
     // [dspark 2026-12-20 verify税山] 与 get_tensor 对称的 CPU->GPU 上传计时（同 env
     // GGML_CL_SYNC_DEBUG，每 256 次 ERROR 一条）。
     static const bool sync_dbg_st = [] { const char * e = getenv("GGML_CL_SYNC_DEBUG"); return e && e[0] == '1'; }();
@@ -37314,6 +37396,318 @@ static cl_mem tyl_moe_perm_identity(ggml_backend_opencl_context * backend_ctx) {
     return backend_ctx->moe_perm_ident;
 }
 
+//------------------------------------------------------------------------------
+// [tongyi P13 2026-12-26] iq3_xxs 专家权重 GPU 友好布局（bit-plane repack）探针
+// 立项 = docs/立项_iq3xxs_gpu_repack探针_20261226.md（G1 n1 面 ≥15% 预注册不许改）。
+// 现路 = 同族 gemv_moe_iq3_xxs_batched.cl（每 256 权重现拉原生块 + 现拆位）；本臂把它换成
+// 「装载期一次重排 + 稳态平面读」，字段去交错进自然对齐平面（格式唯一定义 =
+// moe_iq3_xxs_repack.h，设备侧 = kernels/gemv_moe_iq3_xxs_plane.cl）。
+//
+// 三态行为矩阵（本探针唯一路由真源；tok>1 一律原路 = 与 L216 批面互补，本案主攻 n1 面）：
+//   GGML_OPENCL_MOE_REPACK 缺省/0 ......... 现路（逐字节不变，零扰动；连内核都不编）
+//   =1 ................................... plane-only（仅 tok==1 接管；tok>1 → 现路）
+//   =1 + GGML_OPENCL_MOE_REPACK_TILED=1 .. plane＋tiled 行布局（16 行 tile；M%16!=0 自动降
+//                                           plane-only 并 WARN，不静默换语义）
+//   =1 + ..._PLANE_ONLY=1 ............... 强制 plane-only（双因子对照归因时压掉 TILED 误开）
+//   辅助闸：..._AB=1 每-call 现读（同进程双臂对拍腿，probe12 同纪律）；
+//             ..._DEV=0 走宿主参考实现上传（设备重排核不可用/对拍时的兜底路）；
+//             ..._DBG=1 打池计数；..._POOL_MIB=<8..4096> 池字节上限（缺省 1024MiB）。
+// 任一环节不成立（核缺、建池失败、OOM、bytecheck 破线、shape 不合）⇒ **落回现路**，
+// 计入 moe_repack_falls 并在 DBG 可见；绝不「半路用坏数据」也绝不静默改数值语义。
+//------------------------------------------------------------------------------
+static int tyl_i3_rp_mode_from_env() {
+    const char * e = getenv("GGML_OPENCL_MOE_REPACK");
+    if (!e || e[0] != '1') {
+        return 0;
+    }
+    const char * po = getenv("GGML_OPENCL_MOE_REPACK_PLANE_ONLY");
+    if (po && po[0] == '1') {
+        return 1;
+    }
+    const char * tl = getenv("GGML_OPENCL_MOE_REPACK_TILED");
+    return (tl && tl[0] == '1') ? 2 : 1;
+}
+
+static int tyl_i3_rp_mode() {                       // 生产路：进程级闩（零 getenv 摊薄）
+    static const int m = tyl_i3_rp_mode_from_env();
+    return m;
+}
+
+static int tyl_i3_rp_mode_live() {                  // 对拍腿：AB 键 → 每-call 现读
+    static const bool ab = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_REPACK_AB");
+        return e && e[0] == '1';
+    }();
+    return ab ? tyl_i3_rp_mode_from_env() : tyl_i3_rp_mode();
+}
+
+static bool tyl_i3_rp_dbg() {
+    static const bool v = [] { const char * e = getenv("GGML_OPENCL_MOE_REPACK_DBG"); return e && e[0] == '1'; }();
+    return v;
+}
+
+static bool tyl_i3_rp_dev() {                       // 缺省开：装载期重排在 GPU 上做（G3 门）
+    static const bool v = [] { const char * e = getenv("GGML_OPENCL_MOE_REPACK_DEV"); return !e || e[0] != '0'; }();
+    return v;
+}
+
+static size_t tyl_i3_rp_pool_cap() {
+    static const size_t cap = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_REPACK_POOL_MIB");
+        size_t mb = e ? (size_t) atoi(e) : 1024;
+        if (mb < 8)    { mb = 8; }
+        if (mb > 4096) { mb = 4096; }
+        return mb << 20;
+    }();
+    return cap;
+}
+
+// 懒建三核 + 反打包码本（闸 0 永不进来 = 默认路径零 init 扰动）。失败即整臂禁用。
+static bool tyl_i3_rp_kernels_ensure(ggml_backend_opencl_context * backend_ctx) {
+    if (backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane &&
+        backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane_tiled &&
+        backend_ctx->kernel_moe_iq3xxs_repack &&
+        backend_ctx->kernel_moe_iq3xxs_pad_grid &&
+        backend_ctx->iq3_xxs_grid8) {
+        return true;
+    }
+    if (backend_ctx->moe_repack_kernels_tried) {
+        return false;                                  // 已试且失败：不反复重编 program
+    }
+    backend_ctx->moe_repack_kernels_tried = true;
+    if (!backend_ctx->iq3_xxs_grid_image) {
+        GGML_LOG_WARN("ggml_opencl: [P13-REPACK] DISABLED (iq3_xxs grid image missing)\n");
+        return false;
+    }
+    // 格式机检（宿主侧）：字节守恒被改坏 → 整臂禁用，绝不用可疑布局算数
+    size_t raw_b = 0, plane_b = 0;
+    if (!iq3xxs_plane_bytes_ok(&raw_b, &plane_b)) {
+        GGML_LOG_ERROR("ggml_opencl: [P13-REPACK] BYTES-FAIL (blk %zu→%zuB 位宽守恒被改坏，臂禁用)\n",
+                       raw_b, plane_b);
+        return false;
+    }
+    cl_int err;
+    auto opencl_c_std =
+        std::string("CL") + std::to_string(backend_ctx->opencl_c_version.major) + "." + std::to_string(backend_ctx->opencl_c_version.minor);
+    std::string opts = std::string("-cl-std=") + opencl_c_std + " -cl-mad-enable";
+#ifdef GGML_OPENCL_EMBED_KERNELS
+    const std::string kernel_src_CL_i3p {
+        #include "gemv_moe_iq3_xxs_plane.cl.h"
+    };
+#else
+    const std::string kernel_src_CL_i3p = read_file("gemv_moe_iq3_xxs_plane.cl");
+#endif
+    // E031 同源纪律（同族 batched/tiled 判例）：独立 program、最小 opts，不掺 VSB/SIMDGROUP define
+    cl_program prog = build_program_from_source_adreno(backend_ctx, kernel_src_CL_i3p.c_str(), opts.c_str());
+    if (!prog) {
+        GGML_LOG_WARN("ggml_opencl: [P13-REPACK] DISABLED (program build fail)\n");
+        return false;
+    }
+    CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_moe_iq3xxs_pad_grid     = clCreateKernel(prog, "kernel_moe_iq3xxs_pad_grid", &err), err));
+    CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_moe_iq3xxs_repack       = clCreateKernel(prog, "kernel_moe_iq3xxs_repack", &err), err));
+    CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane       = clCreateKernel(prog, "kernel_mul_mat_id_iq3_xxs_f32_plane", &err), err));
+    CL_CHECK_SOFT_ADRENO((backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane_tiled = clCreateKernel(prog, "kernel_mul_mat_id_iq3_xxs_f32_plane_tiled", &err), err));
+    CL_CHECK_SOFT_ADRENO(clReleaseProgram(prog));
+    if (!backend_ctx->kernel_moe_iq3xxs_pad_grid || !backend_ctx->kernel_moe_iq3xxs_repack ||
+        !backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane || !backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane_tiled) {
+        GGML_LOG_WARN("ggml_opencl: [P13-REPACK] DISABLED (kernel create fail, 落回现路)\n");
+        backend_ctx->kernel_moe_iq3xxs_pad_grid = nullptr;
+        backend_ctx->kernel_moe_iq3xxs_repack = nullptr;
+        backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane = nullptr;
+        backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane_tiled = nullptr;
+        return false;
+    }
+    // 反打包码本：从 backend **同一枚**常驻 image 派生（表源唯一 ⇒ 幅值字节与现路逐位同）
+    CL_CHECK_SOFT_ADRENO((backend_ctx->iq3_xxs_grid8 = clCreateBuffer(backend_ctx->context,
+            CL_MEM_READ_WRITE, 256 * IQ3XXS_GRID8_STRIDE, NULL, &err), err));
+    if (!backend_ctx->iq3_xxs_grid8) {
+        GGML_LOG_WARN("ggml_opencl: [P13-REPACK] DISABLED (grid8 alloc fail)\n");
+        return false;
+    }
+    {
+        cl_uint ka = 0;
+        CL_CHECK(clSetKernelArg(backend_ctx->kernel_moe_iq3xxs_pad_grid, ka++, sizeof(cl_mem), &backend_ctx->iq3_xxs_grid_image));
+        CL_CHECK(clSetKernelArg(backend_ctx->kernel_moe_iq3xxs_pad_grid, ka++, sizeof(cl_mem), &backend_ctx->iq3_xxs_grid8));
+        size_t g[1] = { 256 }, l[1] = { 64 };
+        backend_ctx->enqueue_ndrange_kernel(backend_ctx->kernel_moe_iq3xxs_pad_grid, 1, g, l, nullptr);
+    }
+    GGML_LOG_INFO("[P13-REPACK] kernels armed (plane/plane_tiled/repack/pad_grid); grid8 从常驻 image 派生; blk %zu->%zuB\n",
+                  raw_b, plane_b);
+    return true;
+}
+
+// 取（或建）一块权重的 plane 缓冲。**身份键**＋双纪元失效，见 struct moe_repack_entry 注释。
+// 返 null = 本 call 落回现路（调用侧不需清理，池自持）。
+static cl_mem tyl_i3_rp_acquire(ggml_backend_opencl_context * backend_ctx,
+                                cl_mem src, cl_ulong src_off, size_t src_bytes,
+                                int K, int M, int E, int mode, const char * tname) {
+    if (!src || src_bytes == 0 || K <= 0 || M <= 0 || E <= 0 || (K % 256) != 0) {
+        return nullptr;
+    }
+    const int    nblk = K / 256;
+    const size_t need = (size_t)E * (size_t)M * (size_t)nblk * IQ3XXS_PLANE_STRIDE;
+    // tiled 需 16 行整 tile（真形 gateup M=512 / down M=2048 均满足）；不满足降 plane-only
+    if (mode == 2 && (M % 16) != 0) {
+        static bool warned = false;
+        if (!warned) {
+            GGML_LOG_WARN("ggml_opencl: [P13-REPACK] M=%d %%16!=0 → tiled 降 plane-only（不改数值语义）\n", M);
+            warned = true;
+        }
+        mode = 1;
+    }
+    uint64_t wep = 0;
+    {
+        auto it = backend_ctx->moe_repack_wepoch.find(src);
+        if (it != backend_ctx->moe_repack_wepoch.end()) { wep = it->second; }
+    }
+    // 1) 身份键命中？（含双纪元失效判定）
+    for (auto & ent : backend_ctx->moe_repack_pool) {
+        if (!ent.buf) {
+            continue;
+        }
+        if (ent.src == src && ent.src_off == (size_t)src_off && ent.src_bytes == src_bytes &&
+            ent.K == K && ent.M == M && ent.E == E && ent.mode == mode &&
+            ent.wepoch == wep && ent.gepoch == backend_ctx->moe_repack_gepoch) {
+            ent.stamp = ++backend_ctx->moe_repack_stamp;
+            backend_ctx->moe_repack_hits++;
+            return ent.buf;
+        }
+    }
+    // 2) 未命中 → 懒建内核，再建池
+    if (!tyl_i3_rp_kernels_ensure(backend_ctx)) {
+        backend_ctx->moe_repack_falls++;
+        return nullptr;
+    }
+    backend_ctx->moe_repack_misses++;
+    const int64_t t_rp0 = ggml_time_us();
+    cl_int err;
+    // 【判例 2026-12-26 自查】clCreateBuffer 是**返回** cl_mem（末参是 cl_int*），早期写法把
+    // 返回值丢进了 err 判定而 buf 从不赋值 ⇒ `|| !buf` 恒真 ⇒ 每次 acquire 都走「alloc fail」
+    // 落回现路：整臂静默失效，探针侧只看到 fall= 疯涨、hits=0，极易误判成「新路没收益」。
+    cl_mem buf = clCreateBuffer(backend_ctx->context, CL_MEM_READ_WRITE, need, NULL, &err);
+    if (err != CL_SUCCESS || !buf) {
+        GGML_LOG_WARN("ggml_opencl: [P13-REPACK] alloc fail %d need=%zuB → 落回现路\n", err, need);
+        if (buf) { clReleaseMemObject(buf); }
+        backend_ctx->moe_repack_falls++;
+        return nullptr;
+    }
+    const size_t total = (size_t)E * (size_t)M * (size_t)nblk;   // 块数
+    bool built = false;
+    if (tyl_i3_rp_dev() && backend_ctx->kernel_moe_iq3xxs_repack) {
+        // 产品/探针路：设备重排核（装载期 6.8GB 级要够 G3 的 ≤30s 墙钟门，只能 GPU 上做）
+        cl_kernel  k  = backend_ctx->kernel_moe_iq3xxs_repack;
+        cl_uint    ka = 0;
+        int        i_blk = nblk, i_M = M, i_E = E, i_tile = (mode == 2) ? 1 : 0;
+        CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),   &src));
+        CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_ulong), &src_off));
+        CL_CHECK(clSetKernelArg(k, ka++, sizeof(cl_mem),   &buf));
+        CL_CHECK(clSetKernelArg(k, ka++, sizeof(int),      &i_blk));
+        CL_CHECK(clSetKernelArg(k, ka++, sizeof(int),      &i_M));
+        CL_CHECK(clSetKernelArg(k, ka++, sizeof(int),      &i_E));
+        CL_CHECK(clSetKernelArg(k, ka++, sizeof(int),      &i_tile));
+        size_t g[1] = { ((size_t)total + 255) / 256 * 256 }, l[1] = { 256 };
+        backend_ctx->enqueue_ndrange_kernel(k, 1, g, l, nullptr);
+        built = true;
+    } else {
+        // 兜底/对拍路：**宿主权威参考实现**（moe_iq3_xxs_repack.h 那份），与设备核逐位同。
+        // 读回整块权重再重排（慢路径，只在内核不可用/显式 DEV=0 时对拍用；产品路走设备核）
+        std::vector<uint8_t> raw(src_bytes);
+        std::vector<uint8_t> dst(need);
+        CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, src, CL_TRUE, (size_t)src_off,
+                                     src_bytes, raw.data(), 0, NULL, NULL));
+        for (size_t item = 0; item < total; ++item) {
+            const size_t em = item / (size_t)nblk;
+            const int    sb = (int)(item - em * (size_t)nblk);
+            const int     m = (int)(em % (size_t)M);
+            const int     e = (int)(em / (size_t)M);
+            const size_t  di = iq3xxs_plane_block_index(e, m, sb, M, nblk, (mode == 2) ? 1 : 0);
+            iq3xxs_plane_repack_block(raw.data() + item * IQ3XXS_RAW_BLOCK_BYTES,
+                                      dst.data() + di * IQ3XXS_PLANE_STRIDE);
+        }
+        CL_CHECK(clEnqueueWriteBuffer(backend_ctx->queue, buf, CL_TRUE, 0, need, dst.data(), 0, NULL, NULL));
+        built = true;
+    }
+    if (!built) {
+        clReleaseMemObject(buf);
+        backend_ctx->moe_repack_falls++;
+        return nullptr;
+    }
+    // 3) **同源机检**：读回首/尾两块，与宿主权威参考实现逐字节比对。不等 = 设备核与格式定义
+    //    漂移（或 CL 驱动抽风）→ 弃用整块、落回现路，绝不用可疑布局算数（G2 的结构性防线）。
+    size_t bad = 0;
+    {
+        const size_t items[2] = { 0, total - 1 };
+        for (int pi = 0; pi < 2; ++pi) {
+            const size_t item = items[pi];
+            const size_t em = item / (size_t)nblk;
+            const int    sb = (int)(item - em * (size_t)nblk);
+            const int     m = (int)(em % (size_t)M);
+            const int     e = (int)(em / (size_t)M);
+            const size_t  di = iq3xxs_plane_block_index(e, m, sb, M, nblk, (mode == 2) ? 1 : 0);
+            uint8_t rb[IQ3XXS_RAW_BLOCK_BYTES], pb[IQ3XXS_PLANE_STRIDE];
+            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, src, CL_TRUE,
+                    (size_t)src_off + item * IQ3XXS_RAW_BLOCK_BYTES,
+                    IQ3XXS_RAW_BLOCK_BYTES, rb, 0, NULL, NULL));
+            CL_CHECK(clEnqueueReadBuffer(backend_ctx->queue, buf, CL_TRUE,
+                    di * IQ3XXS_PLANE_STRIDE, IQ3XXS_PLANE_STRIDE, pb, 0, NULL, NULL));
+            bad += iq3xxs_plane_check_block(rb, pb);
+        }
+    }
+    const int64_t rp_us = ggml_time_us() - t_rp0;
+    if (bad != 0) {
+        GGML_LOG_ERROR("ggml_opencl: [P13-REPACK]BUILT %s mode=%d bytecheck=%zu !=0 → 弃用落回现路"
+                       "（设备核与宿主参考不同源）\n", tname, mode, bad);
+        clReleaseMemObject(buf);
+        backend_ctx->moe_repack_falls++;
+        return nullptr;
+    }
+    // 4) LRU 入池（硬上限；R9 平面版 OOM 判例在册）
+    while (backend_ctx->moe_repack_bytes + need > tyl_i3_rp_pool_cap()) {
+        int victim = -1;
+        uint64_t oldest = ~0ull;
+        for (int i = 0; i < (int)backend_ctx->moe_repack_pool.size(); ++i) {
+            auto & e = backend_ctx->moe_repack_pool[i];
+            if (e.buf && e.stamp < oldest) { oldest = e.stamp; victim = i; }
+        }
+        if (victim < 0) {
+            GGML_LOG_WARN("ggml_opencl: [P13-REPACK] 无可驱逐（单块超池上限 %zuMB）→ 落回现路\n",
+                          tyl_i3_rp_pool_cap() >> 20);
+            clReleaseMemObject(buf);
+            backend_ctx->moe_repack_falls++;
+            return nullptr;
+        }
+        auto & e = backend_ctx->moe_repack_pool[victim];
+        backend_ctx->moe_repack_bytes -= e.bytes;
+        clReleaseMemObject(e.buf);
+        e = ggml_backend_opencl_context::moe_repack_entry{};
+        backend_ctx->moe_repack_evicts++;
+    }
+    ggml_backend_opencl_context::moe_repack_entry ent;
+    ent.src = src; ent.src_off = (size_t)src_off; ent.src_bytes = src_bytes;
+    ent.K = K; ent.M = M; ent.E = E; ent.mode = mode;
+    ent.wepoch = wep; ent.gepoch = backend_ctx->moe_repack_gepoch;
+    ent.stamp = ++backend_ctx->moe_repack_stamp;
+    ent.bytes = need; ent.buf = buf;
+    backend_ctx->moe_repack_pool.push_back(ent);
+    backend_ctx->moe_repack_bytes += need;
+    if (backend_ctx->moe_repack_bytes > backend_ctx->moe_repack_peak_bytes) {
+        backend_ctx->moe_repack_peak_bytes = backend_ctx->moe_repack_bytes;
+    }
+    // 装载门（G3）证据腿：墙钟 + 字节账 + 池态，一行可 grep
+    GGML_LOG_INFO("[P13-REPACK]BUILT %s K=%d M=%d E=%d mode=%d blk=%d->%dB total=%zu->%zuB(+%.2f%%) "
+                  "build=%.1fms dev=%d bytecheck=0 pool=%zu/%zuMB peak=%zuMB slots=%zu "
+                  "hits=%llu miss=%llu evict=%llu fall=%llu\n",
+                  tname, K, M, E, mode, IQ3XXS_RAW_BLOCK_BYTES, IQ3XXS_PLANE_STRIDE,
+                  src_bytes, need, 100.0 * ((double)need - (double)src_bytes) / (double)(src_bytes ? src_bytes : 1),
+                  (double)rp_us / 1000.0, tyl_i3_rp_dev() ? 1 : 0,
+                  backend_ctx->moe_repack_bytes >> 20, tyl_i3_rp_pool_cap() >> 20,
+                  backend_ctx->moe_repack_peak_bytes >> 20, backend_ctx->moe_repack_pool.size(),
+                  (unsigned long long)backend_ctx->moe_repack_hits,
+                  (unsigned long long)backend_ctx->moe_repack_misses,
+                  (unsigned long long)backend_ctx->moe_repack_evicts,
+                  (unsigned long long)backend_ctx->moe_repack_falls);
+    return buf;
+}
 // [tongyi R9 2026-12-17] iq3_xxs MoE gemm —— 权重三平面 ensure（ctx side-table，pool
 // 零侵入：不改 tensor->extra）。首次调用建 {qs,sas,d}：convert_block（dense noshuffle
 // 家族同款核，cvt.cl）原位布局 [e][m][sb] → 逐专家切片 inplace 转置 k-major（17516
@@ -38843,6 +39237,86 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
                     return true;
                 }
             }
+        }
+        // ---- [tongyi P13 2026-12-26] iq3_xxs bit-plane repack 臂 ----------------------
+        // 三态闸 GGML_OPENCL_MOE_REPACK（0 缺省 / 1 plane-only / 1+TILED=1 plane＋tiled），
+        // **只接管 tok==1 的 MoE gemv/gather 面**（本案主攻 n1，tok>1 一律走原路 = 与 L216
+        // 批面互补）。gemm 臂在上面按 tok>=64 分流，与本臂天然互斥（此处 tok==1）。
+        // 行为矩阵其余行（AB/DEV/DBG/POOL 辅助闸）见 tyl_i3_rp_mode_from_env 上方总表。
+        const int i3_rp_mode = tyl_i3_rp_mode_live();
+        // g_i3_audit.pending = gemm 双跑审计的 fallthrough 腿（默认关）：那一路的 gemv 必须
+        // 仍是 batched 核才与 gemm 腿构成同族对照，故本臂让路，不改那台仪器的语义。
+        if (i3_rp_mode != 0 && i3_tok == 1 && i3_cols > 0 && !g_i3_audit.pending) {
+            // 源字节数按 ggml_nbytes(src0)（view 友好，别用 ne[] 自己乘），身份键要的就是它
+            const size_t i3_rp_src_bytes = ggml_nbytes(src0);
+            cl_mem i3_rp_buf = tyl_i3_rp_acquire(backend_ctx, i3_src0_raw, i3_src0_off,
+                    i3_rp_src_bytes, i3_K, i3_M, i3_E, i3_rp_mode,
+                    src0->name);   // ggml_tensor::name 恒为数组（未命名 = ""），同族审计行口径
+            // acquire 可能把 tiled 降成 plane-only（M%16!=0）→ 选核必须用**与 acquire 同式**的
+            // want_tiled：缓冲的块序与取数的核是同一枚布尔决定的两个侧面，混用＝拿 tiled 序
+            // 缓冲跑 plane 序核（静默错值）。建核是 all-or-none（tyl_i3_rp_kernels_ensure），
+            // 混态理论不可达，这里仍显式判 null 落回，不留“万一”。
+            cl_kernel ki3p = nullptr;
+            if (i3_rp_buf) {
+                const bool rp_want_tiled = (i3_rp_mode == 2) && (i3_M % 16) == 0;
+                ki3p = rp_want_tiled ? backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane_tiled
+                                     : backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane;
+            }
+            if (ki3p) {
+                static std::set<std::tuple<int, int, int>> seen_rp;   // 判例(2026-12-19)：一次性
+                const bool rp_first = seen_rp.emplace(i3_K, i3_M, i3_rp_mode).second;  // 闩会漏形
+                if (rp_first) {
+                    GGML_LOG_INFO("[P13-REPACK] ACTIVE K=%d M=%d E=%d used=%d tok=1 mode=%d kernel=%s\n",
+                                  i3_K, i3_M, i3_E, i3_used, i3_rp_mode,
+                                  (ki3p == backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_plane_tiled)
+                                      ? "plane_tiled" : "plane");
+                }
+                const cl_ulong i3_rp_off = 0;   // 专用缓冲自带基址（形参位与现路同构，便于核对比）
+                cl_mem   i3_rp_grid8 = backend_ctx->iq3_xxs_grid8;
+                cl_uint  ka = 0;
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_mem),   &i3_rp_buf));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_ulong), &i3_rp_off));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_mem),   &i3_rp_grid8));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_mem),   &i3_bimg));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_mem),   &extra2->data_device));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_ids_off));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_mem),   &extrad->data_device));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_ulong), &i3_dst_base));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_K));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_M));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_used));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_tok));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_ne11));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_E));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(int),      &i3_ids_row));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_ulong), (cl_ulong *)&dst->nb[1]));
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_ulong), (cl_ulong *)&dst->nb[2]));
+                // tok==1 ⇒ 恒等 perm（族契约：perm 永不 NULL，同现路 decode 臂同一枚表）
+                cl_mem i3_rp_perm = tyl_moe_perm_identity(backend_ctx);
+                CL_CHECK(clSetKernelArg(ki3p, ka++, sizeof(cl_mem), &i3_rp_perm));
+                // 显式 local（Adreno 对 2D 网格 + NULL local 有挂死前科，同现路）
+                size_t i3_rp_gws[2] = { (size_t)i3_cols, (size_t)i3_M };
+                size_t i3_rp_lws[2] = { (i3_cols < 8) ? (size_t)i3_cols : 8, 4 };
+                backend_ctx->enqueue_ndrange_kernel(ki3p, 2, i3_rp_gws, i3_rp_lws, dst);
+                if (tyl_i3_rp_dbg()) {
+                    GGML_LOG_INFO("[P13-REPACK] LAUNCH K=%d M=%d mode=%d hits=%llu miss=%llu "
+                                  "evict=%llu fall=%llu pool=%zuMB\n",
+                                  i3_K, i3_M, i3_rp_mode,
+                                  (unsigned long long)backend_ctx->moe_repack_hits,
+                                  (unsigned long long)backend_ctx->moe_repack_misses,
+                                  (unsigned long long)backend_ctx->moe_repack_evicts,
+                                  (unsigned long long)backend_ctx->moe_repack_falls,
+                                  backend_ctx->moe_repack_bytes >> 20);
+                }
+                if (i3_b_owned) {
+                    CL_CHECK(clReleaseMemObject(i3_bimg));
+                    CL_CHECK(clReleaseMemObject(bsub));
+                }
+                tyl_i3_audit_check(backend_ctx);   // 默认关 = no-op（与现路出口同纪律）
+                return true;
+            }
+            // 落回现路：闸开了但这一步不成立（核缺/OOM/bytecheck 破线…），计数在 BUILT 行可见
+            backend_ctx->moe_repack_falls++;
         }
         cl_kernel ki3 = backend_ctx->kernel_mul_mat_id_iq3_xxs_f32_batched;
         // [tongyi R8 2026-12-17] tiled 核（token-tile 解码复用，prefill 战役主武器）：

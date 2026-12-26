@@ -23,7 +23,10 @@ set(GGML_OPENCL_EMBED_KERNELS ON CACHE BOOL "" FORCE)
 if("$ENV{TYL_MESA_LEG}" STREQUAL "")
     set(GGML_OPENCL_USE_ADRENO_KERNELS ON CACHE BOOL "" FORCE)
 endif()
-set(GGML_BUILD_TESTS ON CACHE BOOL "" FORCE)
+# [探针重建 2026-12-26] 摘 ggml/tests：现树 fork 的 ggml/tests/test-backend-ops.cpp 与自家头漂移
+# （引用已被删除的 ggml_diag_mask_inf / GGML_PREC_DEFAULT），修它得动 third_party（禁改区）。
+# 探针（含 moe_probe4）零依赖该 test target，整体 OFF；要恢复 Mesa 对拍线时改回 ON 并先修 fork 侧。
+set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 # stub: tests/CMakeLists.txt uses this root-only cmake helper
 macro(llama_add_compile_flags)
 endmacro()
@@ -42,11 +45,9 @@ function(tyl_add_probe name)
       ${LLAMA_DIR}/ggml/src ${LLAMA_DIR}/ggml/include
       ${LLAMA_DIR}/include ${LLAMA_DIR}/src ${LLAMA_DIR} ${LLAMA_DIR}/common
       ${OpenCL_INCLUDE_DIR})
-    if(FALSE AND ${ARGC} GREATER 1)
-      target_link_libraries(${name} PRIVATE ${_libs})
-    else()
-      target_link_libraries(${name} PRIVATE ggml)
-    endif()
+    # [探针重建 2026-12-26] 原 if(FALSE AND …) 死分支把额外链接项（svm_probe 的
+    # ${OpenCL_LIBRARY}）吞了 → 直调 cl* 的探针 ld 报 undefined。一律 ggml＋附加库。
+    target_link_libraries(${name} PRIVATE ggml ${_libs})
   else()
     message(STATUS "[moe_probe] 跳过缺失探针源：${name}.cpp")
   endif()
@@ -56,6 +57,14 @@ tyl_add_probe(moe_probe)
 tyl_add_probe(moe_probe2)
 tyl_add_probe(moe_probe3)
 tyl_add_probe(moe_probe4 ggml)
+# [P12 2026-12-26] 分组 dequant-once（线B P3 GO/L164 大手术）A/B + 双路对拍腿：
+# 形状组照 probe4（IQ3_XXS gateup2048×512/down512×2048 E160 u16），[BENCH] 契约同
+# probe4 分析器；被测闸 = GGML_OPENCL_MOE_DQONCE（臂进程级）。
+tyl_add_probe(moe_probe12 ggml)
+# [P13 2026-12-26] iq3_xxs bit-plane repack（GPU 友好布局）A/B + 三臂对拍腿：
+# 形状组照 probe4/12（IQ3_XXS gateup2048×512/down512×2048 E160 u16），[BENCH] 契约同
+# probe4 分析器；被测闸 = GGML_OPENCL_MOE_REPACK(+_TILED)（臂进程级），G2 对拍先行门。
+tyl_add_probe(moe_probe13 ggml)
 tyl_add_probe(moe_probe5)
 tyl_add_probe(moe_probe6)
 tyl_add_probe(moe_probe7)
@@ -79,7 +88,10 @@ tyl_add_probe(legp2_graphcover ${OpenCL_LIBRARY})
 # set_rows(f16 KV 写，cpy_k 生产形态) + flash_attn_ext(f16 K/V 读)，k/v cache
 # 钉放 hex/ocl/cpu 三场景经 sched 跨硅边。需 GGML_HEXAGON=ON 的构建目录（build-legc）。
 tyl_add_probe(legp1_kvaccess ${OpenCL_LIBRARY})
-tyl_add_probe(graph_ops_export llama ggml)
+# [探针重建 2026-12-26] 摘 graph_ops_export：moe_probe4 只链 ggml，不依赖它；且其唯一下游消费者
+# test-backend-ops 已随 GGML_BUILD_TESTS=OFF 摘除（见上）。源仍烂在 llama_n_layer(model)——现树
+# 正名是 llama_model_n_layer(model)（llama.h:616），Mesa 线要复活本 target 时改那一行 + 改回 ON 即可。
+# tyl_add_probe(graph_ops_export llama ggml)
 
 set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)

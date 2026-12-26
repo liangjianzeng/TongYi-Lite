@@ -436,6 +436,9 @@ set(GGML_OPENCL_KERNELS
     gemv_noshuffle_iq4_xs_plane_f32
     gemv_moe_iq3_xxs_batched
     gemv_moe_iq3_xxs_tiled
+    # [tongyi P13 2026-12-26] iq3_xxs bit-plane repack 探针三核（pad_grid/repack/plane/plane_tiled）
+    # —— 格式定义见 moe_iq3_xxs_repack.h；闸 GGML_OPENCL_MOE_REPACK 缺省 0（内核懒建，闸 0 不编）
+    gemv_moe_iq3_xxs_plane
     gemm_moe_iq3_xxs_f32
     gemm_moe_iq2_xs_f32
     gemm_moe_q6k_f32
