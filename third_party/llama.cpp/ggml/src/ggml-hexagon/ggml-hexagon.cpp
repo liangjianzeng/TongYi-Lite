@@ -2467,8 +2467,11 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         u.enable = 1;
         int err  = remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, (void *) &u, sizeof(u));
         if (err != AEE_SUCCESS) {
-            GGML_LOG_ERROR("ggml-hex: %s failed to enable unsigned PD : error 0x%x\n", this->c_name(), err);
-            throw std::runtime_error("ggml-hex: remote_session_control(unsign) failed (see log for details)");
+            // Non-fatal on user builds: unsigned PD is the default for modules loaded from
+            // ADSP_LIBRARY_PATH; this control only matters when locking down a signed-only PD.
+            // Same policy as the verified working path in the reference app (mobiinfer fork).
+            GGML_LOG_WARN("ggml-hex: %s remote_session_control(unsigned PD) rc=0x%x — continuing with default PD\n",
+                          this->c_name(), (unsigned) err);
         }
     }
 
