@@ -16,7 +16,7 @@ adb -s <目标> shell input keyevent KEYCODE_WAKEUP   # 干活完立刻 KEYCODE_
 | # | 腿 | 脚本 | 判据（预注册在册） | 预算 |
 |---|---|---|---|---|
 | 1 | P1 点火 G-P1 | `_probe/hex_probe/k90_hex_ignite_r1.sh` | 单发 GEMM NMSE≤1e-2＋skel 装载日志 | ≤10min |
-| 2 | 对家全库真值 | `_probe/hex_probe/k90_mobi_full_r1.sh`（push 清单见脚本头注） | p512/n128×3 decode 中位＝P5 对拆靶（对家声明 25.3【未钉】） | ≤15min |
+| 2 | 对家全库真值 | `_probe/hex_probe/k90_mobi_full_r1.sh` **r2 忠实形态**（对家 ModelScope 整包 MiniCPM-V4.7 35B-A3B；主机预下载 `_probe/mobi_model_r1/`；skel arch 79→75→73 阶梯钮；臆造 env 已删） | p512/n128×3 decode 中位＝P5 对拆靶（对家官方 11.79-11.85 无草稿档，DEPLOY §5；「25」系宣传口径【未钉】）；**r1 形态判死：普通 gguf 喂对家引擎必拒载** | ≤15min（push 18G 另计 ~5min，机上已有包则免） |
 | 3 | replay A/B 续跑 | `_bench/k90_replay_ab_r1.py`（容器级；r1arm0 09:20 冻结前已起＝从 ack 续，禁重跑已完成臂） | 同轮交错 decode Δ（verify 图 capture-replay，设计档②） | ≤15min |
 | 4 | P13 三态计时 | `_bench/p13_timing_r1/`（G2 12/12 全零已闭＝对错免跑） | 三态×n1 面计时；plane 态指令账 ~24%<30% 线在册【未钉】 | ≤10min |
 | 5 | G3 钉配置（候用户批） | `_bench/k90_g3_mobi_r1.py` | 对家声明 25 t/s 档配置钉死（L217 口径） | ≤10min |
