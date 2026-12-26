@@ -167,9 +167,40 @@ static const KnownBadKernel kKnownBad[] = {
     { RCOMP_E031, "E031.41 (usually A7x, Xiaomi 13 build 0676.76.1)",
       "mul_mat_id_q4_k_", "_batched",
       "aline-P1 真机四道门 2026-11-06: 740 上 fork golden 控制臂同二进制 8/8 案 NMSE 1.5-2.6（同二进制 q4_0/IQ4_XS batched 全 0；dense-loop 同 plane bit-exact；MOE_PROBE_UNI 同征）——驱动级 codegen 腐化，与 G-759 830 案同指纹。派发端（ggml_cl_mul_mat_id_batched known_bad 门，版本钉 .41）拒 batched → dense-loop。" },
+    { RCOMP_E031, "E031.41.03.64 (Adreno 740, Xiaomi 13 OS3.0.310 build 0676.76.1)",
+      "kernel_repack_", "_for_wmm",
+      "L234 2026-12-26 取证定罪: app 装载 0.5B/2B（与 MoE 无关）init 编 flash_attn_repack.cl 即 vendor "
+      "libllvm-qcom **UniformityAnalysisPass::analyzeCFGUniformity SIGSEGV**（crash buffer 三份同签名 "
+      "tombstone＋[clbuild-begin] 场景自证：最后编译者=本 program，1.4s 后崩）。segfault≠build fail 返回码， "
+      "CL_CHECK_SOFT 拦不住＝必须 gate 前拒编（k40fix wavepair 案同款姿势）。K90/E031.47 无恙（830 同族 "
+      "program 全绿在册），版本钉死 .41。派发端 :30597/:30638 补 null 守卫＝回落非 wmm 路。" },
+    { RCOMP_E031, "E031.41.03.64 (Adreno 740, Xiaomi 13 OS3.0.310 build 0676.76.1)",
+      "flash_attn_f32_f16", "_wmm",
+      "L234 连坐 2026-12-26: 拒编 repack 后同帧复崩，最后汇流=FA bin（QC 预编译 IL wmm 族，"
+      "build_program_from_binary 无源码可探，[clbuild-begin-bin] 补插）。同源 vendor wmm 内建腐化，"
+      "gate 连坐拒载；kernel_flash_attn_f32_f16_bin=null → use_fa_bin_kernels_prefill 既有 null "
+      "回退（E031.37 K40 拒 bin 族同姿势）。" },
+    { RCOMP_E031, "E031.41.03.64 (Adreno 740, Xiaomi 13 OS3.0.310 build 0676.76.1)",
+      "kernel_mul_mv_id_mxfp4_f32_flat", nullptr,
+      "L234 真凶钉 2026-12-26: 单 init 线程顺序**同步** clBuildProgram（begin 同 tid 连打=其前各 build "
+      "均已返回），每轮崩溃的『最后一条 begin』之后无下一条＝该 build 未返回＝毒 program。全刹车 conf "
+      "（Q6K/IQ2XS/COOPK_DP4A/COOPK_Q4_K_BIN/NO_ADRENO_MM 全 0）下末条 begin=本 kernel（mxfp4 flat，"
+      "fork 新核，generic builder fatal=true），1.3s 后 driver worker UniformityAnalysisPass SIGSEGV。"
+      "K90/E031.47 同核 G2 全绿在册＝驱动特异（G-772/G-773 A7x flat 族 codegen 腐化同谱系）。"
+      "build gate＋派发硬断言（SOA_Q 支路无现成回退，mxfp4×E031.41 属未出货组合，断言响亮优于崩）。" },
+    { RCOMP_E031, "E031.41.03.64 (Adreno 740, Xiaomi 13 OS3.0.310 build 0676.76.1)",
+      "flash_attn_f32_f16", nullptr,
+      "L234 剥洋葱终层 2026-12-26: 族闸+bin 闸+mxfp4 flat 闸后 init 全过，崩移到**运行时 lazy FA**"
+      "（[tag] fa f32_f16 首派发编译，build_program_from_source_ex fatal=false；15:48 实崩，帧 "
+      "UniformityAnalysisPass＋QGPUPreamblePreload::runOnModule）。源版 wmm 族同毒（bin 行只钉 "
+      "_wmm 名，源版 lookup 不中＝补此行）。lazy 汇流 gate 拒编→调用方 return false 优雅回落非 FA "
+      "注意力（fatal=false 语义原生）。E031.47 零变化。" },
     { RCOMP_E031, "E031.37.* (Adreno 650 vendor, K40/Redmi alioth build 031.37.12.07)",
       "mul_mat_adreno_wavepair", nullptr,
       "K40 app-face 崩溃 A 同款 2026-11-07: E031.37.12.07 老编译器编不了 wavepair/dp4a 全族（QC 内建 dot_acc_sat_4x8packed_ss_int 缺失；legF 铁证=fork 0.3.7 同崩，wavepair 族 program err=-11 → build_program_from_source_ex(fatal=true) abort）→ load_cl_kernels ADRENO 段软注册 null（不 abort），mul_mat 门（use_adreno_kernels，版本钉 major==37）拒入 → generic GEMM/GEMV 兜底（K40 已证数值正确：四腿全过、ARGMAX id=271 金标）。E031.41/47（740/830）零变化——本行仅 major==37 命中。" },
+    { RCOMP_E031, "E031.41.03.64 (Adreno 740, Xiaomi 13 OS3.0.310 build 0676.76.1)",
+      "mul_mat_adreno_wavepair", nullptr,
+      "L234 2026-12-26 族级扩闸: mi13 app 装载 0.5B/2B 100% 崩（vendor UniformityAnalysisPass SIGSEGV，crash buffer 同签名×5）；init 编译异步＋崩于 driver worker 线程＝单核归因不可靠（begin burst 4ms，Fatal tid≠init tid；repack 首判伪归因作废，gemm/q6k/brake 三试全非）。照抄 E031.37 姿势整族拒编（闸=build_program_from_source_adreno 版本钉 37||41）；mi13 app 面降 generic（临时态，decode 主导的 replay 腿可用），K90/830 E031.47 零变化。回退=驱动升级或按核 gate 解禁。" },
 };
 
 // ---- legacy 等价函数（表内唯一「逻辑」，其余全是数据）----

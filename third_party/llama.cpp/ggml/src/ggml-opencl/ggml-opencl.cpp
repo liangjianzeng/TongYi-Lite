@@ -2725,6 +2725,16 @@ static bool tyl_skip_moe_ns(const ggml_backend_opencl_context * ctx) {   // [R-0
 // [k40fix 2026-11-07] fatal 参数：默认 true（既有调用点行为零变化）；ADRENO wavepair/dp4a
 // 族经 build_program_from_source_adreno 传 false（E031.37 老编译器软注册降级，见那里）。
 static cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal = true) {
+    // [取证探针 2026-12-26 L234] 同 adreno 版双插（真凶可能不走 adreno 包装，全汇流都盖住）
+    if (program_buffer) {
+        const char * kn = strstr(program_buffer, "__kernel");
+        if (!kn) kn = strstr(program_buffer, "kernel ");
+        char id[160] = {0};
+        if (kn) { strncpy(id, kn, 120); id[120] = 0; }
+        else    { strncpy(id, program_buffer, 120); id[120] = 0; }
+        for (char * q = id; *q; ++q) if (*q == '\n' || *q == '\r') *q = ' ';
+        GGML_LOG_INFO("ggml_opencl: [clbuild-begin/g] %.150s\n", id);
+    }
     cl_context   ctx = backend_ctx->context;
     cl_device_id dev = backend_ctx->device;
 
@@ -2845,9 +2855,29 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
 // （与 k40port ADRENO_KERNELS=OFF golden 逐字节等价——该态四腿全过、ARGMAX id=271 金标）。
 // 判定 = 同一 known_bad 行 × major==37；E031.41/47（740/830）不进此分支，零变化。
 static cl_program build_program_from_source_adreno(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts) {
+    // [取证探针 2026-12-26 L234] vendor 编译器 SIGSEGV 定罪器：crash 时 logcat 最后一条
+    // [clbuild-begin] 的 id＝引爆核（mi13/740 UniformityAnalysisPass 案，盲猜三轮未果改场景自证）。
+    if (program_buffer) {
+        const char * fn = strstr(program_buffer, "// File:");
+        char id[160] = {0};
+        if (fn) { sscanf(fn, "// File: %127[^\n]", id); }
+        if (!id[0]) {
+            const char * kn = strstr(program_buffer, "__kernel");
+            if (!kn) kn = strstr(program_buffer, "kernel ");
+            if (kn) { strncpy(id, kn, 120); id[120] = 0; }
+            else    { strncpy(id, program_buffer, 120); id[120] = 0; }
+        }
+        for (char * q = id; *q; ++q) if (*q == '\n' || *q == '\r') *q = ' ';
+        GGML_LOG_INFO("ggml_opencl: [clbuild-begin] %.150s\n", id);
+    }
     if (backend_ctx &&
         backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E031 &&
-        backend_ctx->adreno_cl_compiler_version.major == 37 &&
+        // [L234 扩闸 2026-12-26] E031.41.03.64（mi13/740 OS3.0.310）app 装载 100% 崩：init
+        // 编译为异步＋崩在 driver worker 线程（begin 齐 burst 4ms、Fatal tid≠init tid）＝单核
+        // 归因不可靠（repack 首判属伪归因，如实入 L234）；照抄 K40/E031.37 族级姿势整族拒编。
+        // 830/E031.47 与其余版本零变化。回退=驱动升级后按核解禁。
+        (backend_ctx->adreno_cl_compiler_version.major == 37 ||
+         backend_ctx->adreno_cl_compiler_version.major == 41) &&
         tongyi::known_bad_lookup(tongyi::RCOMP_E031, "mul_mat_adreno_wavepair")) {
         static std::atomic<int> gate_logs{0};
         if (gate_logs.fetch_add(1) < 2) {
@@ -2867,6 +2897,8 @@ static cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, co
     char *program_log;
     size_t log_size;
     int err;
+    // [取证探针 2026-12-26 L234] binary 汇流补插（FA bin=QC 预编译 IL，源码汇流探不到它）
+    GGML_LOG_INFO("ggml_opencl: [clbuild-begin-bin] size=%zu opts=%.80s\n", bin_size, compile_opts.c_str());
 
     p = clCreateProgramWithBinary(ctx, 1, &dev, &bin_size, (const unsigned char**)&program_buffer, NULL, &err);
     if(err < 0) {
@@ -6878,10 +6910,23 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("mul_mv_id_mxfp4_f32_flat.cl");
 #endif
-        backend_ctx->program_mul_mv_id_mxfp4_f32_flat =
-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
+        backend_ctx->program_mul_mv_id_mxfp4_f32_flat = nullptr;
+        backend_ctx->kernel_mul_mv_id_mxfp4_f32_flat = nullptr;
+        // [L234 known-bad gate 2026-12-26] E031.41.03.64（mi13/740 OS3.0.310）编本 program 时
+        // driver worker UniformityAnalysisPass SIGSEGV（表行 kernel_mul_mv_id_mxfp4_f32_flat，
+        // 同步 build「末条 begin 未返回」法定罪）。拒编＝不进驱动；核留 null 由 :50774 派发断言兜底。
+        const bool mxfp4_flat_known_bad = backend_ctx &&
+            backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+            backend_ctx->adreno_cl_compiler_version.major == 41 &&
+            tongyi::known_bad_lookup(tongyi::RCOMP_E031, "kernel_mul_mv_id_mxfp4_f32_flat");
+        if (!mxfp4_flat_known_bad) {
+            backend_ctx->program_mul_mv_id_mxfp4_f32_flat =
+                build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
 
-        CL_CHECK((backend_ctx->kernel_mul_mv_id_mxfp4_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_id_mxfp4_f32_flat, "kernel_mul_mv_id_mxfp4_f32_flat", &err), err));
+            CL_CHECK((backend_ctx->kernel_mul_mv_id_mxfp4_f32_flat = clCreateKernel(backend_ctx->program_mul_mv_id_mxfp4_f32_flat, "kernel_mul_mv_id_mxfp4_f32_flat", &err), err));
+        } else {
+            GGML_LOG_WARN("ggml_opencl: [known-bad] E031.41 vendor compiler SIGSEGV -> mul_mv_id_mxfp4_f32_flat NOT compiled (mxfp4 flat dispatch asserts; non-flat MoE mxfp4 unaffected)\n");
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -10006,13 +10051,29 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
 #else
         const std::string kernel_src = read_file("flash_attn_repack.cl");
 #endif
-        cl_program prog =
-            build_program_from_source_adreno(backend_ctx, kernel_src.c_str(), compile_opts);
+        // [L234 known-bad gate 2026-12-26] E031.41.03.64（mi13/740 OS3.0.310，表行
+        // kKnownBad kernel_repack_/_for_wmm）编本 program 时 vendor libllvm-qcom
+        // UniformityAnalysisPass::analyzeCFGUniformity SIGSEGV（fault@0x10，crash buffer
+        // 三份同签名；[clbuild-begin] 场景自证=最后编译者）。segfault≠build 返回码，
+        // CL_CHECK_SOFT 拦不住＝gate 前拒编（k40fix wavepair 案同款姿势）；核留 null 由
+        // use_fa_bin_kernels_prefill 守卫回落通用 FA。K90/E031.47 照编（版本钉死 .41）。
+        const bool fa_repack_known_bad = backend_ctx &&
+            backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+            backend_ctx->adreno_cl_compiler_version.major == 41 &&
+            tongyi::known_bad_lookup(tongyi::RCOMP_E031, "kernel_repack_mask_for_wmm");
+        cl_program prog = nullptr;
+        if (!fa_repack_known_bad) {
+            prog = build_program_from_source_adreno(backend_ctx, kernel_src.c_str(), compile_opts);
+        } else {
+            GGML_LOG_WARN("ggml_opencl: [adreno-soft] E031.41 known-bad vendor compiler crash (UniformityAnalysisPass SIGSEGV) -> flash_attn_repack NOT handed to driver, bin-FA gated off (generic FA fallback)\n");
+        }
 
-        CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_q_for_wmm = clCreateKernel(prog, "kernel_repack_q_for_wmm", &err), err));
-        CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_k_for_wmm = clCreateKernel(prog, "kernel_repack_k_for_wmm", &err), err));
-        CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_v_for_wmm = clCreateKernel(prog, "kernel_repack_v_for_wmm", &err), err));
-        CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_mask_for_wmm = clCreateKernel(prog, "kernel_repack_mask_for_wmm", &err), err));
+        if (prog) {
+            CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_q_for_wmm = clCreateKernel(prog, "kernel_repack_q_for_wmm", &err), err));
+            CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_k_for_wmm = clCreateKernel(prog, "kernel_repack_k_for_wmm", &err), err));
+            CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_v_for_wmm = clCreateKernel(prog, "kernel_repack_v_for_wmm", &err), err));
+            CL_CHECK_SOFT_ADRENO((backend_ctx->fa.kernel_repack_mask_for_wmm = clCreateKernel(prog, "kernel_repack_mask_for_wmm", &err), err));
+        }
         GGML_LOG_CONT(".");
     }
 
@@ -10021,7 +10082,14 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
         size_t bin_size = 0;
         backend_ctx->fa.kernel_flash_attn_f32_f16_bin = nullptr;
 
-        if (use_adreno_bin_kernels(backend_ctx)) {
+        if (use_adreno_bin_kernels(backend_ctx) &&
+            // [L234 known-bad 连坐 2026-12-26] E031.41.03.64 载 FA bin（QC 预编译 wmm IL）同帧崩
+            // （表行 flash_attn_f32_f16/_wmm）；拒载后 kernel=null → use_fa_bin_kernels_prefill
+            // 既有 null 回退走通用 FA（E031.37 K40 拒 bin 族同姿势）。
+            !(backend_ctx &&
+              backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+              backend_ctx->adreno_cl_compiler_version.major == 41 &&
+              tongyi::known_bad_lookup(tongyi::RCOMP_E031, "flash_attn_f32_f16_wmm"))) {
             const char * kernel_bin = (const char *)backend_ctx->get_adreno_bin_kernel("flash_attn_f32_f16_wmm", &bin_size);
             if (kernel_bin && bin_size > 0) {
                 cl_program prog =
@@ -10617,6 +10685,21 @@ static bool ggml_opencl_ensure_fa_variant(ggml_backend_opencl_context * backend_
         case FA_VARIANT_Q8_0_SPLIT:      tag = "fa q8_0 split";      break;
         case FA_VARIANT_Q4_0_SPLIT:      tag = "fa q4_0 split";      break;
         default: break;
+    }
+    // [L234 known-bad gate 2026-12-26] E031.41.03.64（mi13/740）连 lazy FA 源版也毒：运行时
+    // 首派发的 build_program_from_source_ex(fa f32_f16…) 同样把 vendor UniformityAnalysisPass
+    // 打崩（15:48 实崩，tag 日志在册；此前几轮 init 即崩从未走到这里）。表行
+    // flash_attn_f32_f16（无 _wmm＝源版行）命中即拒编；fatal=false 语义＝调用方优雅回落
+    // 非 FA 路（K40/E031.37 全族 off＋FA 产品关＝同姿势从未触雷）。E031.47（K90/830）零变化。
+    if (backend_ctx &&
+        backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E031 &&
+        backend_ctx->adreno_cl_compiler_version.major == 41 &&
+        tongyi::known_bad_lookup(tongyi::RCOMP_E031, "flash_attn_f32_f16")) {
+        static std::atomic<int> fa_lazy_gate_logs{0};
+        if (fa_lazy_gate_logs.fetch_add(1) < 2) {
+            GGML_LOG_WARN("ggml_opencl: [adreno-soft] E031.41 known-bad vendor compiler SIGSEGV -> FA variant '%s' NOT compiled, falling back to non-FA attention\n", tag ? tag : "?");
+        }
+        return false;
     }
     cl_program prog = build_program_from_source_ex(
         backend_ctx->context, backend_ctx->device, src.c_str(), opts + opts_cl_c_gqa4,
@@ -15019,10 +15102,15 @@ inline bool use_adreno_kernels(const ggml_backend_opencl_context *backend_ctx, c
     // 这里）：major==37 一律拒入 → 调用方落 generic GEMM/GEMV 兜底（K40 已证数值
     // 正确：四腿全过、ARGMAX id=271 金标）。判定 = known_bad 表（唯一事实源
     // "mul_mat_adreno_wavepair" 行）× 版本钉 major==37 —— 仿 740 q4_K batched 拒闸
-    // 姿势；E031.41/47（740/830）条件不命中，逐字节零变化。
+    // 姿势；E031.47（830）条件不命中，逐字节零变化。
+    // [L234 对称扩闸 2026-12-26] E031.41（740/mi13）现也被 :2879 编译拒闸整族 null 化，
+    // 本派发闸必须对称拒入——否则核已 null 而 use_adreno_kernels 仍返 true，上传路
+    // （set_tensor-noshuffle）用 null 核撞非-soft CL_CHECK→abort（本轮实测二崩根因）。
+    // K90/830=E031.47 不受影响（唯一在册 K90 走 generic，数值 K40 已证）。
     if (backend_ctx &&
         backend_ctx->adreno_cl_compiler_version.type == ADRENO_CL_COMPILER_TYPE::E031 &&
-        backend_ctx->adreno_cl_compiler_version.major == 37 &&
+        (backend_ctx->adreno_cl_compiler_version.major == 37 ||
+         backend_ctx->adreno_cl_compiler_version.major == 41) &&
         tongyi::known_bad_lookup(tongyi::RCOMP_E031, "mul_mat_adreno_wavepair")) {
         return false;
     }
@@ -15752,6 +15840,16 @@ inline bool use_q4_0_bin_kernels(const ggml_backend_opencl_context *backend_ctx,
 #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
 static bool use_fa_bin_kernels_prefill(const ggml_backend_opencl_context * backend_ctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v) {
     if (backend_ctx->fa.kernel_flash_attn_f32_f16_bin == nullptr) {
+        return false;
+    }
+    // [L234 派发守卫 2026-12-26] wmm repack 四核被 known-bad 拒编/编译失败＝null——
+    // 下方 CL_CHECK(clSetKernelArg(null)) 只会把编译器崩换成空指针崩。整族缺失即弃
+    // bin-FA 走通用 FA（本函数既有 null 回退设计同款；只此真凶族禁图，其他 null 核
+    // 仍由 CL_CHECK 响亮报错，勿扩面）。
+    if (backend_ctx->fa.kernel_repack_q_for_wmm == nullptr ||
+        backend_ctx->fa.kernel_repack_k_for_wmm == nullptr ||
+        backend_ctx->fa.kernel_repack_v_for_wmm == nullptr ||
+        backend_ctx->fa.kernel_repack_mask_for_wmm == nullptr) {
         return false;
     }
 
@@ -50702,6 +50800,9 @@ static void ggml_cl_mul_mat_id(ggml_backend_t backend, const ggml_tensor * src0,
 
 #ifdef GGML_OPENCL_SOA_Q
             kernel = backend_ctx->kernel_mul_mv_id_mxfp4_f32_flat;
+            // [L234 派发兜底 2026-12-26] 本核被 known-bad 拒编（E031.41 驱动 SIGSEGV，表行在册）
+            // =null。SOA_Q 支路无平铺外回退；mxfp4×该驱动属未出货组合，响亮断言优于空指针崩。
+            GGML_ASSERT(kernel != nullptr && "mul_mv_id_mxfp4_f32_flat gated off (known-bad E031.41 vendor compiler SIGSEGV) — see kKnownBad table");
 
             cl_mem q;
             if (backend_ctx->gpu_family == INTEL) {
