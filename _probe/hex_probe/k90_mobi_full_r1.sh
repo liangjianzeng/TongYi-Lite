@@ -11,6 +11,8 @@
 #       adb -s <K90> push _probe/mobiinfer-src/build-host-r1/bin/. /data/local/tmp/mobi_full/
 #       adb -s <K90> push _probe/mobi_apk_so/lib/arm64-v8a/. /data/local/tmp/mobi_full/
 #       adb -s <K90> push _probe/mobi_model_r1/. /data/local/tmp/mobi_full/models/
+#       （L255 防呆：bin/ 已含 libopencl_stub.so——libggml-opencl DT_NEEDED 它，缺件＝llama-bench
+#        CANNOT LINK 白跑；hexagon DT_NEEDED 仅系统库，skel 走 ADSP_LIBRARY_PATH=apk_so 推送件）
 #   [2] adb -s <K90> shell sh /data/local/tmp/mobi_full/k90_mobi_full_r1.sh
 set -x
 cd /data/local/tmp/mobi_full || exit 9
