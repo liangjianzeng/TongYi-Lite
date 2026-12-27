@@ -1285,7 +1285,14 @@ struct ggml_hexagon_shared_buffer {
             if (!this->pinned) {
                 GGML_LOG_ERROR("ggml-hex: %s possibly out of IOVA space, try --no-host\n", sess->c_name());
             }
-            throw std::runtime_error("ggml-hex: fastrpc_mmap failed (see log for details)");
+            // [L297 对家 resilience 复刻] throw→log-and-continue（K90 v79/mi13 v75 双机
+            // 0xE 全 pinned 判例 L294-297；对家 capability-query failed 报错续跑同款文化
+            // ＋消费面已有 !mapped 防御：:3657 按需重映射路 / :1513 mapped=-1 诊断位）。
+            // 防假绿三判据不变：n-tensors / vmem 3 / Active runtime；softfail 行自带
+            // htp-softfail 可筛 tag。真绿前不许引任何性能数字。
+            GGML_LOG_ERROR("htp-softfail: %s keep buffer UNMAPPED (err=0x%08x size=%zu) — session continues\n",
+                    sess->c_name(), (unsigned) err, size());
+            return;
         }
 
         HEX_VERBOSE("ggml-hex: %s mapped buffer: base %p size %zu fd %d pinned %u extended %u\n",
@@ -3689,7 +3696,13 @@ bool ggml_hexagon_session::clone_buffer(const ggml_hexagon_shared_buffer * sbuf)
 
     if (this->cloned_buffers.find(fd) != this->cloned_buffers.end()) return true;
 
-    GGML_ASSERT(sbuf->mapped);
+    // [L297] softfail 件可 unmapped 至此——ASSERT→log-and-refuse（调用方已容 false，
+    // 见上方 catch 分支 return false 先例）。
+    if (!sbuf->mapped) {
+        GGML_LOG_ERROR("htp-softfail: %s clone-buffer refused on unmapped src (base %p size %zu)\n",
+                this->name.c_str(), (void *) sbuf->base(), sbuf->size());
+        return false;
+    }
 
     HEX_VERBOSE("ggml-hex: %s clone-buffer: %s base %p size %zu fd %d\n", this->name.c_str(),
                 sbuf->c_name(), sbuf->base(), sbuf->size(), fd);
@@ -4057,12 +4070,19 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
 
     // Enable FastRPC QoS mode
     {
-        struct remote_rpc_control_latency l;
-        l.enable = 1;
+        // [L296 K90 CALIBRATED 第六案] 对家 handle64_control 组参（83658-83664 反汇编）：
+        // w1=1(LATENCY) w3=8(datalen)——vendor `!remote_session_ctrl(0,ptr,sizeof(latency))`
+        // 严格尺寸匹配（strings :3938 邻域）＝我方旧 4B 被静默拒（WARN 面）→会话 QoS 未开
+        // →create 段 DSP 侧 queue-open(method 3) 0x80000414 拒→shm_buf mapping 0xE 连锁
+        // （1MiB/8MiB 同 E，L295/L296 判）。真值 8B：enable+u32（对齐公开新版两字段结构）。
+        struct latency_control_8 { int enable; uint32_t reserved; };
+        latency_control_8 l{ 1, 0 };
 
         int err = remote_handle64_control(this->handle, DSPRPC_CONTROL_LATENCY, (void *) &l, sizeof(l));
         if (err != 0) {
             GGML_LOG_WARN("ggml-hex: failed to enable fastrpc QOS mode: 0x%08x\n", (unsigned) err);
+        } else {
+            GGML_LOG_INFO("htp-probe QOS latency enabled (datalen=8)\n");
         }
     }
 
@@ -4084,8 +4104,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
                           req_q_size,                           // Request  queue size (in bytes)
                           rsp_q_size,                           // Response queue size (in bytes)
                           nullptr,                              // Read packet callback (we handle reads explicitly)
-                          ggml_hexagon_dspqueue_error_cb,       // Error callback (surfaces CDSP SSR even during noblock spin)
-                          (void *) this->dsp_fatal_state.get(), // Dedicated atomic state (never accesses session fields)
+                          // [L293 K90] err_cb 对齐对家：对家 create（836e4-836f4 反汇编）
+                          // w4=w5=xzr＝pkt_cb/err_cb 双 null；我方 err_cb 非 null 触发
+                          // vendor notif signal 订阅 RPC＝:1481 0x80000414 头嫌（SSR 面
+                          // 由 :3938 同款 adsprpc 错误日志兜底，损失面=日志非功能）。
+                          nullptr,                              // Error callback（对家同款 null）
+                          nullptr,                              // Callback context
                           &queue);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s dspqueue_create failed: 0x%08x\n", this->name.c_str(), (unsigned) err);
