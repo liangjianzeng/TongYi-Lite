@@ -21,10 +21,10 @@ export ADSP_LIBRARY_PATH="/data/local/tmp/mobi_full;/vendor/lib/rfsa/adsp;/syste
 export LD_LIBRARY_PATH=/data/local/tmp/mobi_full
 
 MD=/data/local/tmp/mobi_full/models
-MODEL=$MD/minicpm47-les-hexagon.gguf
+MODEL=$MD/${P_MODEL_GGUF:-minicpm5-15b-hexagon.gguf}  # [L272] 靶正＝15B 档（对家官方 11.79-11.85/我方 11.8 锚同靶）；USB 到货后 P_MODEL_GGUF 指真名
 [ -f "$MODEL" ] || { echo "NO_MODEL_PACK：先跑主机侧 push（见脚本头注）"; exit 8; }
 [ -f "$MD/experts-htp-tiled/manifest.json" ] || { echo "NO_EXPERTS_MANIFEST：整包不齐=对家必拒载"; exit 8; }
-N_LAYER_BIN=$(ls "$MD/experts-htp-tiled"/layer_*.bin 2>/dev/null | wc -l)
+N_LAYER_BIN=$(ls "$MD/experts-htp-tiled"/layer_*.bin 2>/dev/null | wc -l)  # 35B=40；15B 档 tile 数候包实测不预判
 echo "== pack 自检: experts bins=$N_LAYER_BIN (期望40) dspark=$([ -f "$MD/dspark-MiniCPM-V-4_7-q8_0.gguf" ] && echo Y || echo N)"
 
 # skel 实查：代码 auto-detect 锁 v79，K90 系统 skel 最高 v75（r1 定性）＝arch 覆盖是命门

@@ -4,7 +4,7 @@
 # 用法：K90 放行后  DEV=<redacted-serial> bash _bench/mobi_pack_push_r1.sh
 set -u
 DEV="${DEV:-<redacted-serial>}"
-SRC="/home/jianzengliang/MyWork/TongYi-Lite/_probe/mobi_model_r1"
+SRC="${SRC:-/home/jianzengliang/MyWork/TongYi-Lite/_probe/mobi_model_15b_r1}"
 DST="/data/local/tmp/mobi_full/models"
 ADB="adb -P ${P_PORT:-5037} -s $DEV"
 fail=0; pushed=0; skipped=0
