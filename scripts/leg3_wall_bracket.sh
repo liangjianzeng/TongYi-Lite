@@ -71,6 +71,7 @@ run_round() {  # $1=臂参数：B=vmem 二分步 MiB 数 / C=n_ctx 值
   # sanity（L213）：pass 轮 peak_mapped 必须 ≥1323MiB 当量（单位以计数器口径为准，首轮人工核口径后机检化）
   [ "$ok" = "1" ] && [ -z "${peak:-}" ] && echo "  WARN: pass 轮无 p1a-snapshot 行（哑火/计数器口径待核）"
   echo "$ack" | grep -q '"responsePreview"' || echo "  WARN: 内容判据缺（$p r$rnd）"
+  $A shell "rm -f /storage/emulated/0/TongYiLite/vk_flags.conf" 2>/dev/null   # 跑后清 conf（防 CAP 残留串腿）
   $A shell "input keyevent KEYCODE_SLEEP" 2>/dev/null
   sleep 150
 }
