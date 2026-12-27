@@ -11,6 +11,10 @@
   设置页逐项**截图＋口述**（ctx/threads/bank/batch/dspark 开关/n_max/量化件），然后发
   同款水池题 prompt（与 B 腿 PROMPT 同文，输出对齐口径）×3，每题完成即回车。
 自动段（脚本干）：装包→起 App→logcat 全量落盘→grep 取证键→对家官方同法 decode 计时
+  【L270 主判据升格】首要＝对家 APK 在 K90 A17 的 **App 域 hexagon viability**：logcat 里
+  HTP session 建立/`remote_session_control` 无 0x14/模型加载成功行——L269 已证 drop 编译版
+  shell 域 100% Segfault，故 APK 若活＝对家有 drop 外私货（signed skel/debug policy/私改），
+  「对家 25/11.79」坐标系才有 K90 落点；APK 也死＝K90 hexagon 坐标系整体重估（G3 双案并此判定）。
   （从其对 [LlamaEngine] 行取 tok 时间戳；ctx2048/greedy/输出128 口径以设置页钉值为准）。
 止损：装包失败=签名冲突（与自家共存，理论不撞，撞了即停上报）；装载失败=对家 loader
   不认我方件（记「对家侧件级不兼容」即停，不硬修对家）。
