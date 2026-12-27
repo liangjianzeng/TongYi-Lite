@@ -3870,6 +3870,15 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
             GGML_LOG_WARN("ggml-hex: %s unsign softfail ON — continuing without unsigned declaration\n",
                           this->c_name());
         }
+        // [L286 K90 race fix v2] user PD 系 unsign 声明的库内异步副作用（现场：声明返回后
+        // ~30ms 才 Created user PD）。对家 PD 同步就绪故无此患；我方若立即 handle64_open，
+        // 库走 :3706 open_device_node(default) 竞态路径，首次 device open 被污染
+        // （:3938 enable_kernel_optimizations failed 判例）→ 会话哑 → pinned。
+        // 库无 PD-ready 查询 API → 取固定经验窗 300ms（实测 PD ~30ms，300ms 为 10× 裕量，
+        // 系 session 创建一次性成本）。
+        if (err == AEE_SUCCESS) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
     }
 
     auto open_session = [&](const char * strategy, const std::string & prefix, std::string & uri_out) -> int {
@@ -3879,7 +3888,8 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         std::vector<char> session_uri(htp_uri.size() + 256);
 
         struct remote_rpc_get_uri u = {};
-        u.session_id      = this->session_id;
+        // [L286 K90 CALIBRATED] session_id 字段已从 struct 移除（对家 w2=48 实证库端
+        // 无此字段，保留赋值会编译失败）——session 语义由 domain_name 承载。
         u.domain_name     = const_cast<char *>(dom_name.c_str());
         u.domain_name_len = dom_name.size();
         u.module_uri      = const_cast<char *>(htp_uri.c_str());
@@ -3919,6 +3929,14 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
 
         HEX_VERBOSE("ggml-hex: %s trying absolute path URI: %s\n", this->c_name(), abs_prefix.c_str());
         err = open_session("absolute", abs_prefix, session_uri);
+        // [L286 K90 race fix] user PD 在 unsign 声明后由库异步创建：对家 30ms 内同步完成，
+        // 我方 uri 成功与 handle64_open 同毫秒竞速，撞上未就绪 PD → 库走 :3706
+        // open_device_node(default) 重试路径 → 0xd open_shell failed。失败后短窗重试
+        // （2s 内 PD ready 属正常），仍死=真错误走原 search/env 兜底链。
+        for (int pd_try = 0; err != AEE_SUCCESS && pd_try < 12; ++pd_try) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            err = open_session("absolute", abs_prefix, session_uri);
+        }
         if (err != AEE_SUCCESS) {
             HEX_VERBOSE("ggml-hex: %s failed to open session with absolute path : uri %s error 0x%x\n",
                         this->c_name(), session_uri.c_str(), err);
