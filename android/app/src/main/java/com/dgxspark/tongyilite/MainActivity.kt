@@ -886,6 +886,17 @@ class MainActivity : FlutterActivity() {
 
         logI("handleLoadModel", "path=$path, nCtx=$nCtx, enableGpu=$enableGpu, gpuLayers=$gpuLayers, gpuBackend=$gpuBackend, enableMtp=$enableMtp, mmproj=$mmprojPath, draft=$draftPath, nUbatch=$nUbatch, vkNoSubgroup=$vkNoSubgroup, moe=$moeManifest/$moeBank/$moeSlotBytes")
 
+        // [L282 2026-12-27] FastrPC 的 DSP 侧（apps_std）按 ADSP_LIBRARY_PATH 搜 htp skel——
+        // 对家 dex 实锤其 Java 层 loadLibrary 前注入该项（同域一活一死的调用序差异）；我方
+        // 全源零注入 = DSP 侧不知道我方安装区里有 skel。仅 hexagon 请求时注入（幂等覆盖），
+        // 其余后端零行为变化。nativeLibraryDir 是进程常量，注入一次全路径受益。
+        if (gpuBackend == "hexagon") {
+            runCatching {
+                android.system.Os.setenv("ADSP_LIBRARY_PATH", applicationInfo.nativeLibraryDir, true)
+                logI("handleLoadModel", "ADSP_LIBRARY_PATH=${applicationInfo.nativeLibraryDir}")
+            }.onFailure { logW("handleLoadModel", "setenv ADSP_LIBRARY_PATH failed: ${it.message}") }
+        }
+
         Thread {
             try {
                 val ok = engine.loadModel(path, nCtx, enableGpu, gpuLayers, gpuBackend, enableMtp, mmprojPath, draftPath, nUbatch, vkNoSubgroup, moeManifest, moeBank, moeSlotBytes, moeExpertsBytes, moeResidentBytes, object : LoadingLogCallback {
