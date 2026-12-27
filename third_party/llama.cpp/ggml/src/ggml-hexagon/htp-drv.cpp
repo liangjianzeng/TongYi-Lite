@@ -209,7 +209,7 @@ HTPDRV_API int remote_handle64_invoke(remote_handle64 h, uint32_t dwScalars, rem
             int hp = 0;
             const unsigned char * p = (const unsigned char *) pra;
             uint32_t dump_bytes = n * 16 < 96 ? n * 16 : 96;
-            for (uint32_t i = 0; i < dump_bytes && hp + 2 < (int)sizeof(hexbuf); i += 1, hp += 2)
+            for (uint32_t i = 0; i < dump_bytes && hp + 2 < (int)sizeof(hexbuf); i++)
                 hp += snprintf(hexbuf + hp, 3, "%02x", p[i]);
             hexbuf[hp] = 0;
             GGML_LOG_INFO("htp-probe wire: mid=%u sc=0x%08x n=%u bytes=[%s]\n", mid, dwScalars, n, hexbuf);
