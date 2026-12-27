@@ -24,6 +24,11 @@ class App : Application() {
             android.system.Os.setenv("ADSP_LIBRARY_PATH", dir, true)
             android.system.Os.setenv("GGML_HEXAGON_UNSIGN_SOFTFAIL", "1", true)
             android.system.Os.setenv("GGML_HEXAGON_ARCH", "v79", true)
+            // [L292 K90 探针] 我方 htp_opbatch_rsp=192B×2×8opqueue+1024=4096 超 vendor
+            // DSP queue 服务配额（create 内 queue-open RPC 0x80000414 拒但返半成品句柄
+            // →export 野 deref SIGSEGV 判例 14:36/14:41 两轮）。对家官方同段反汇编
+            // (836c0) n=1-2 队列 ~1.4/1.1KB。缩 n=1 验证尺寸闸假说；配额钉死后改正式值。
+            android.system.Os.setenv("GGML_HEXAGON_OPQUEUE", "1", true)
             Log.i("TongYiLiteApp", "hexagon env preset: ADSP=$dir UNSIGN_SOFTFAIL=1 ARCH=v79")
         }.onFailure {
             Log.w("TongYiLiteApp", "hexagon env preset failed: ${it.message}")

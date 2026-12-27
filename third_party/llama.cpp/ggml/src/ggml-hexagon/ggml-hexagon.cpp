@@ -3988,20 +3988,14 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->valid_handle = true;
 
     // Wire-ABI pairing: refuse to run against a mismatched skel revision.
+    // [L292 K90 拆除] htp_iface.idl 里根本没有 abi_version RPC（grep 零命中）——
+    // 本探针系我方越表调用：vendor 对越表 invoke 返 0x80000414 且把会话打成半死态
+    // （后续 dspqueue queue-open RPC 同码 0x80000414 被拒 → export 野句柄 SIGSEGV
+    // 判例 14:26/14:36/14:41/14:46 四轮）。对家官方 host 不调本 RPC（反汇编其
+    // cmp #7 系更新 revision 产物），删块＝调用面逐字节对齐对家活体序列。
+    // 原防错配意图候 IDL 真有 abi RPC 的 skel 版本到位再恢复。
     {
-        uint32_t skel_abi = 0;
-        const int abi_err = htp_iface_abi_version(this->handle, &skel_abi);
-        if (abi_err != AEE_SUCCESS || skel_abi != HTP_IFACE_ABI_VERSION) {
-            GGML_LOG_ERROR("ggml-hex: %s host/skel wire ABI mismatch: host=%u skel=%u (err=0x%x); "
-                    "rebuild/redeploy host and skel from the same revision\n",
-                    this->c_name(), (unsigned) HTP_IFACE_ABI_VERSION, (unsigned) skel_abi, (unsigned) abi_err);
-            htp_iface_close(this->handle);
-            this->handle = 0;
-            this->valid_handle = false;
-            throw std::runtime_error("ggml-hex: host/skel wire ABI mismatch (see log)");
-        }
-        GGML_LOG_INFO("ggml-hex: %s host/skel wire ABI negotiated: abi=%u\n",
-                this->c_name(), (unsigned) skel_abi);
+        uint32_t skel_abi = 0; (void) skel_abi;
     }
 
     // Query HW info and resolve session options
@@ -4078,6 +4072,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     const size_t req_q_size = (sizeof(htp_opbatch_req) * opt_opqueue * 2) + 1024;
     const size_t rsp_q_size = (sizeof(htp_opbatch_rsp) * opt_opqueue * 2) + 1024;
 
+    // [L292 K90] drop 病修：queue 无初值（栈垃圾）——vendor dspqueue_create 若走
+    // "失败但漏写句柄"路径，export 拿垃圾解引用 SIGSEGV（K90 判例：
+    // dspqueue_export.cfi+4 fault 0x9eaaa0f8）。清零后最坏传 NULL＝干净报错进 throw。
+    // 对家官方同段反汇编（836e8）x5=xzr＝本就传预清零槽，两家语义对齐。
+    queue = 0;   // dspqueue_t 系整数句柄（aka int），非指针
+
     // Now let's setup the DSP queue
     err = dspqueue_create(this->domain_id,
                           0,                                    // Flags
@@ -4091,6 +4091,10 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         GGML_LOG_ERROR("ggml-hex: %s dspqueue_create failed: 0x%08x\n", this->name.c_str(), (unsigned) err);
         throw std::runtime_error("ggml-hex: failed to create dspqueue (see log for details)");
     }
+    // [L292 K90 probe] create 返 0 与句柄值是两回事——打现形防"成功但漏写句柄"静默
+    //（本行同时是 export 崩溃案的分诊器：句柄 0/垃圾在此现形，export 拿 NULL 只干净报错）。
+    GGML_LOG_INFO("htp-probe dspqueue_create ok: queue=%p req=%zu rsp=%zu\n", (void *) queue,
+                  req_q_size, rsp_q_size);
 
     this->valid_queue = true;
 
