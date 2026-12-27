@@ -38,19 +38,18 @@ run_arm() {  # $1=GEMM(0|1) $2=round
     sleep 5
     if adb -s "$K90" shell "test -f $ACK && cat $ACK" 2>/dev/null | grep -q "$nonce"; then
       local ack; ack=$(adb -s "$K90" shell cat "$ACK" 2>/dev/null)
-      # tps 真算法（ack 无 decodeTps 字段——L320 纸面检判例）：
-      # decode 窗口 = tSendReturn − tFirstToken；n_gen 从本轮 logcat llama 行抓（禁编数，抓不到＝报 null 不算）
-      local t0 t1 ngen tps
+      # 判据主体＝genwin（tSendReturn−tFirstToken，ms）——同 prompt/temp0 双臂同 token 序，
+      # 原始时间比即路由比（4.3× 复现＝genwin_GEMM/genwin_GEMV）；tps 仅当 NGEN_REF 给定才换算（禁编 n_gen）。
+      local t0 t1 genwin tps
       t0=$(echo "$ack" | grep -o '"tFirstToken":[0-9]*' | cut -d: -f2)
       t1=$(echo "$ack" | grep -o '"tSendReturn":[0-9]*' | cut -d: -f2)
-      ngen=$(adb -s "$K90" shell "logcat -d 2>/dev/null | grep -aE 'print_debug:.*n_ctx|decode.*[Nn]_seq"=${TAG}' | grep -aoE 'n=[0-9]+' | tail -1 | cut -d= -f2" 2>/dev/null | tr -d '\r')
       [ -z "$t0" ] || [ -z "$t1" ] && { echo "arm=GEMM$gemm round=$rnd tps=null (缺 tFirstToken/tSendReturn)"; return; }
-      if [ -n "$ngen" ] && [ "$ngen" -gt 0 ]; then
-        tps=$(awk -v a="$t1" -v b="$t0" -v n="$ngen" 'BEGIN{d=(a-b)/1000; if(d>0) printf "%.2f", n/d; else print "null"}')
-      else
-        tps="ngen?"
+      genwin=$((t1 - t0))
+      tps="ngen?"
+      if [ -n "${NGEN_REF:-}" ] && [ "$genwin" -gt 0 ]; then
+        tps=$(awk -v g="$genwin" -v n="$NGEN_REF" 'BEGIN{printf "%.2f", n/(g/1000)}')
       fi
-      echo "arm=GEMM$gemm round=$rnd tps=$tps ngen=${ngen:-null} genwin_ms=$((t1-t0))"
+      echo "arm=GEMM$gemm round=$rnd genwin_ms=$genwin tps=$tps"
       # 内容判据（防假绿）：空/单字符率＋关键子串"静夜思/床"；禁 tok-md5
       echo "$ack" | grep -q "床" || echo "  WARN: content judge miss (GEMM$gemm r$rnd)"
       # instrument 实弹行留档（缺行＝哑火，定罪用）
@@ -68,4 +67,4 @@ preflight
 for r in 1 2 3; do
   run_arm 0 "$r"; run_arm 1 "$r"
 done
-echo "== 汇总：对照上方 tps 行算 GEMV/GEMM 比（≈4.3× 复现＝路由观察钉；显著偏移＝改道金标 NMSE 门）"
+echo "== 汇总：GEMM 组 genwin_ms 中位 ÷ GEMV 组 genwin_ms 中位（≈4.3× 复现＝路由观察钉；显著偏移＝改道金标 NMSE 门）；audit 行档 /tmp/leg5_audit_g*_r*.log 逐轮读，零行轮作废"
