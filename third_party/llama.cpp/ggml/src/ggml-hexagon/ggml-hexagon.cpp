@@ -4068,24 +4068,12 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
                       opt_graph_cache_entries);
     }
 
-    // Enable FastRPC QoS mode
-    {
-        // [L296 K90 CALIBRATED 第六案] 对家 handle64_control 组参（83658-83664 反汇编）：
-        // w1=1(LATENCY) w3=8(datalen)——vendor `!remote_session_ctrl(0,ptr,sizeof(latency))`
-        // 严格尺寸匹配（strings :3938 邻域）＝我方旧 4B 被静默拒（WARN 面）→会话 QoS 未开
-        // →create 段 DSP 侧 queue-open(method 3) 0x80000414 拒→shm_buf mapping 0xE 连锁
-        // （1MiB/8MiB 同 E，L295/L296 判）。真值 8B：enable+u32（对齐公开新版两字段结构）。
-        struct latency_control_8 { int enable; uint32_t reserved; };
-        latency_control_8 l{ 1, 0 };
-
-        int err = remote_handle64_control(this->handle, DSPRPC_CONTROL_LATENCY, (void *) &l, sizeof(l));
-        if (err != 0) {
-            GGML_LOG_WARN("ggml-hex: failed to enable fastrpc QOS mode: 0x%08x\n", (unsigned) err);
-        } else {
-            GGML_LOG_INFO("htp-probe QOS latency enabled (datalen=8)\n");
-        }
-    }
-
+    // [L326 K90 时序案] 原此处（queue 未建）有 LATENCY control 块——已挪至 dspqueue_export 之后。
+    // 14:26 崩溃轮铁证（/tmp/hx_*.log＋/tmp/skel_crash_bt.txt，BuildId 87c89223）：该位置 control
+    // 走 vendor dspqueue_export 内部路＝PD queue 槽仍 NULL→解引用→cfi+4 SIGSEGV；成功轮（15:36）
+    // 对照面 vendor :3983/:1828 齐。对家时序=create/export 先行（836e8 组参抄自同源）。
+    // [L326 探针] handle 打印提前到一切 handle 消费 RPC 之前的最早可行位＝此处（原行在 control 后，
+    // 崩溃轮 handle 永不可见——本行即分诊器；hwinfo 反证本轮已排脏 handle 假说，留防未然）。
     GGML_LOG_INFO("ggml-hex: %s new session : session-id %d domain-id %d uri %s handle 0x%lx\n", this->c_name(),
                   this->session_id, this->domain_id, session_uri.c_str(), (unsigned long) this->handle);
 
@@ -4139,6 +4127,27 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     // [L298 K90 probe] export 回写现形（queue_id 0/垃圾＝start EUNSUPPORTED 上游分诊器）
     GGML_LOG_INFO("htp-probe export ok: queue=%p queue_id=0x%llx\n", (void *) queue,
                   (unsigned long long) this->queue_id);
+
+    // Enable FastRPC QoS mode —— [L326 K90 时序案] 自 session 构造前段（queue 未建处）挪来：
+    // 原位 control 内部走 vendor dspqueue_export 路＝queue 槽 NULL→cfi+4 SIGSEGV（14:26 崩溃轮
+    // backtrace #00 dspqueue_export.cfi+4←#01 allocate+2412，BuildId 87c89223 已含 L298 全修仍崩；
+    // /tmp/skel_case_r2/ 静态解剖＋/tmp/hx_*.log 对照轮定案）。对家时序 create/export 先行（836e8）。
+    {
+        // [L296 K90 CALIBRATED 第六案] 对家 handle64_control 组参（83658-83664 反汇编）：
+        // w1=1(LATENCY) w3=8(datalen)——vendor `!remote_session_ctrl(0,ptr,sizeof(latency))`
+        // 严格尺寸匹配（strings :3938 邻域）＝我方旧 4B 被静默拒（WARN 面）→会话 QoS 未开
+        // →create 段 DSP 侧 queue-open(method 3) 0x80000414 拒→shm_buf mapping 0xE 连锁
+        // （1MiB/8MiB 同 E，L295/L296 判）。真值 8B：enable+u32（对齐公开新版两字段结构）。
+        struct latency_control_8 { int enable; uint32_t reserved; };
+        latency_control_8 l{ 1, 0 };
+
+        int err = remote_handle64_control(this->handle, DSPRPC_CONTROL_LATENCY, (void *) &l, sizeof(l));
+        if (err != 0) {
+            GGML_LOG_WARN("ggml-hex: failed to enable fastrpc QOS mode: 0x%08x\n", (unsigned) err);
+        } else {
+            GGML_LOG_INFO("htp-probe QOS latency enabled (datalen=8)\n");
+        }
+    }
 
     if (opt_etm) {
         err = htp_iface_etm(this->handle, 1);
