@@ -27,11 +27,21 @@ preflight() {
   local apk; apk=$($A shell pm path com.dgxspark.tongyilite | head -1 | tr -d '\r' | sed 's/package://')
   [ "$($A shell "unzip -p $apk lib/arm64-v8a/libggml-opencl.so | grep -ac moe-route-audit" | tr -d '\r')" = "1" ] \
     || { echo "装机包缺 instrument（空枪）→ 先 install -r 真包"; exit 2; }
+  # 窗2 闩名预检（L271 conf-only 判例；闩真源＝jni :1311 TONGYILITE_DSPARK_NMAX，
+  # 范围 1≤n≤dspark_block_size——**首轮先读 LOGI "dspark n_draft_max override" 行核生效值**，
+  # 若被钳到 block 尺寸则窗2 实际 n≠8，census 口径按实 n 记，禁按 8 假记）
+  [ "${W2_NMAX:-8}" -ge 1 ] && [ "${W2_NMAX:-8}" -le 8 ] || { echo "W2_NMAX 越界"; exit 2; }
 }
 
 census_window() {  # $1=window(1|2) $2=round
   local w="$1" rnd="$2" nonce="census_w${w}_r${rnd}_$(date +%s)"
   $A shell "am force-stop $APK; rm -f $CMD $ACK" 2>/dev/null
+  # env 闩面（L271：measure 口 env 只认 conf 文件；整写覆盖防串键）
+  if [ "$w" = "2" ]; then
+    $A shell "echo TONGYILITE_DSPARK_NMAX=${W2_NMAX:-8} > /storage/emulated/0/TongYiLite/vk_flags.conf"
+  else
+    $A shell "rm -f /storage/emulated/0/TongYiLite/vk_flags.conf"   # 窗1＝产品默认零闩
+  fi
   printf '{"modelId":"%s","prompt":"请依次用一句话介绍春、夏、秋、冬四个季节，每个季节单独成行。","tag":"census","timeoutMs":300000,"backend":"opencl","nonce":"%s","n_ctx":2048,"n_threads":4,"temperature":0,"max_tokens":64}' \
     "$MODEL_ID" "$nonce" > /tmp/census_cmd.json
   $A shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
@@ -51,6 +61,11 @@ census_window() {  # $1=window(1|2) $2=round
     > "$OUT_DIR/ids_w${w}_r${rnd}.txt" || true
   echo "window=$w round=$rnd ids_lines=$(wc -l < "$OUT_DIR/ids_w${w}_r${rnd}.txt")"
   [ -s "$OUT_DIR/ids_w${w}_r${rnd}.txt" ] || echo "  WARN: 零行（哑火？）w$w r$rnd"
+  # 闩生效自证（L320 空枪判例同款：写了≠生效，logcat 现形才算）
+  if [ "$w" = "2" ]; then
+    grep -a "n_draft_max override" "$OUT_DIR/raw_w${w}_r${rnd}.log" >/dev/null \
+      || echo "  WARN: 窗2 NMAX 行缺失（dspark 未走/未 ACTIVE——窗2 可能仍产品路，本轮作废候裁）"
+  fi
   $A shell "input keyevent KEYCODE_SLEEP" 2>/dev/null
   sleep 150
 }
