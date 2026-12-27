@@ -4097,6 +4097,14 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     // dspqueue_export.cfi+4 fault 0x9eaaa0f8）。清零后最坏传 NULL＝干净报错进 throw。
     // 对家官方同段反汇编（836e8）x5=xzr＝本就传预清零槽，两家语义对齐。
     queue = 0;   // dspqueue_t 系整数句柄（aka int），非指针
+    // [L298] 同病同修：queue_id 声明无初值（:754）——export 漏写＝start 拿栈垃圾
+    // （mi13 16:15 判：dq=0x38400000000 野值过 start）。对家组参面预归零槽。
+    this->queue_id = 0;
+    // [L298 对家 create 组参对齐] 836e8-836f0：x4/x5=xzr（pktcb/errcb null 已对齐）但
+    // **x6=x19＝ctx 非 null（session 指针）**——ctx=null 疑触发 vendor 缺省注册分支
+    // （queue_open RPC 走 rpc_skel method3＝0x80000414 判例位）；ctx 非 null＝user-owned
+    // 路。残差仅此一项，补上（内容不重要，非 null 即对表）。
+    static int dummy_ctx = 0;
 
     // Now let's setup the DSP queue
     err = dspqueue_create(this->domain_id,
@@ -4109,7 +4117,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
                           // vendor notif signal 订阅 RPC＝:1481 0x80000414 头嫌（SSR 面
                           // 由 :3938 同款 adsprpc 错误日志兜底，损失面=日志非功能）。
                           nullptr,                              // Error callback（对家同款 null）
-                          nullptr,                              // Callback context
+                          (void *) &dummy_ctx,                  // Callback context（对家同款非 null，L298）
                           &queue);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s dspqueue_create failed: 0x%08x\n", this->name.c_str(), (unsigned) err);
@@ -4128,6 +4136,9 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         GGML_LOG_ERROR("ggml-hex: dspqueue_export failed: 0x%08x\n", (unsigned) err);
         throw std::runtime_error("ggml-hex: dspqueue export failed (see log for details)");
     }
+    // [L298 K90 probe] export 回写现形（queue_id 0/垃圾＝start EUNSUPPORTED 上游分诊器）
+    GGML_LOG_INFO("htp-probe export ok: queue=%p queue_id=0x%llx\n", (void *) queue,
+                  (unsigned long long) this->queue_id);
 
     if (opt_etm) {
         err = htp_iface_etm(this->handle, 1);
@@ -4160,9 +4171,9 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     // 40:vtcm,vmem 56:power]，inbufs=1。
     GGML_LOG_INFO("htp-probe start args: sess=%u dq=0x%llx nhvx=%u nhmx=%u vtcm=0x%llx maxvmem=0x%llx pwr=%u\n",
                   this->session_id, (unsigned long long) this->queue_id, this->n_hvx, opt_nhmx,
-                  (unsigned long long) opt_vtcm_size, (unsigned long long) this->max_vmem,
+                  (unsigned long long) this->vtcm_size, (unsigned long long) this->max_vmem,
                   (unsigned) opt_power_mode);
-    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, opt_vtcm_size, this->max_vmem,
+    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, this->vtcm_size, this->max_vmem,
                           (uint32_t) opt_power_mode);
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
