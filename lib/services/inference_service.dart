@@ -273,6 +273,30 @@ class InferenceService {
     return {};
   }
 
+  /// Prefill 吞吐（tok/s，气泡上的「Prefill」）＝ 本轮真正灌进 KV 的 prompt
+  /// token / 原生 prefill 耗时（`t_prompt_ms`，与 logcat `prompt ..ms` 同源）。
+  ///
+  /// 分子为什么是 `n_prompt - lcp_prefix` 而不是 `n_prompt`：B5 增量 prefill
+  /// 会保住上一轮的 LCP 前缀（那段**根本不重算**），拿全量 prompt 当分子等于
+  /// 把复用红利算进速度——真机上会显示「Prefill 300 tok/s」而原生只 prefill
+  /// 了 1K token。`lcp_prefix = -1` 是原生未测量（旧 so），无复用可扣才退回全量。
+  /// 视觉回合的 `t_prompt_ms` 含 mmproj 编码（识图/听音气泡上另有单独一项），
+  /// 所以带图回合的 Prefill 偏低是**实情**，不做减法美化。
+  /// 返回 0 = 无数据（API 路线、旧原生未带 n_prompt、本轮零 token 灌入、
+  /// native 异常）→ 界面省略，绝不拿除零/全量冒充速率。
+  static double prefillTokPerSec(Map<String, dynamic> stats) {
+    final tPromptMs = (stats['t_prompt_ms'] as num?)?.toDouble() ?? 0.0;
+    final nPrompt = (stats['n_prompt'] as num?)?.toInt() ?? 0;
+    if (tPromptMs <= 0 || nPrompt <= 0) return 0;
+    final lcp = (stats['lcp_prefix'] as num?)?.toInt() ?? -1;
+    // -1 = 原生没测（旧 so/异常路径）→ 无复用可扣，按全量；
+    // ≥0 = 已测 → 复用的那段真没重算，扣干净。扣到 ≤0 说明本轮一个 token
+    // 都没灌（全量命中），那不是"无穷快"，是**没有 prefill 这一段** → 0。
+    final nPrefill = lcp < 0 ? nPrompt : nPrompt - lcp;
+    if (nPrefill <= 0) return 0;
+    return nPrefill * 1000 / tPromptMs;
+  }
+
 
 
   /// 获取设备硬件信息（SoC 等），用于按芯片禁用不支持的 GPU 后端。

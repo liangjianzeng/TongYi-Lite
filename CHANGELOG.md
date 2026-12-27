@@ -10,6 +10,15 @@
 
 ### Changed
 
+- **对话区消息指标换口径（2026-12-27）**：气泡页脚「首Tok …ms」→「Prefill N tok/s」，
+  原裸「N tok/s」加 `Decode` 前缀，「耗时」整项删除（＝prefill+decode+媒体编码之和，
+  与同排两项同源、不指认瓶颈）。Prefill 分子取**本轮真正灌进 KV 的 token**
+  （`n_prompt − lcp_prefix`，B5 复用红利不计入速度，见 `InferenceService.prefillTokPerSec`），
+  分母原生 `t_prompt_ms`（与 logcat `prompt ..ms` 同源）；视觉路径补回写
+  `n_prompt/lcp_prefix`（此前留着上一轮文本回合的残值）。缺数据留 0 → 界面省略，不编数。
+  落库字段 `InferenceStats.prefillTokPerSec`（旧消息无此项＝只显示 Decode）。
+  回归：`test/widgets/chat_bubble_stats_test.dart`。
+
 - **OpenCL MoE：R9 iq3_xxs gemm 正确性定罪与手术降级（2026-12-18 深夜～19）**：app QA
   背靠背定罪（1.4K tok 故事理解题：gemm 开=答非所问 `"the"`/空、关=正解「老管理员」），
   "UI 12s"战绩作废＝垃圾态提速；`GGML_OPENCL_MOE_GEMM` 撤回默认关（`ecf37d73`）后加
@@ -19,6 +28,23 @@
   嫌疑收窄真权重数据唯一未测轴，核修在册（tile/emap/s1 窄 K 面，解禁须过同形审计）。
 
 ### Added
+
+- **消息 / 会话批量选择补齐「一键全选 + 反选」（2026-12-27 用户需求）**：
+  ①**会话面板**（本来就有 批量选择→删除选中，缺的正是这两个键）操作条加「全选 /
+  反选」，作用域 = **当前可见**（搜索过滤后）的会话，范围外的勾选不动；
+  ②**对话区消息**新增多选删除：顶栏 `☑` 或**长按任一条**进多选，底部条给
+  「全选 / 反选 / 删除选中(N) / 取消」，返回键先退多选。消息侧选择粒度是
+  **展示单元**（一个用户气泡 / 一整个智能体回合）而非存储行——一个回合在库里是
+  十几行（🔧/💭/步答/🔔/☑/📋/媒体卡/回答），按行勾会删出孤儿行、下次
+  `groupMessages` 把它们挂到邻居回合上＝"删了一半还删错了"。取数单口径
+  = `unitMessageIds`（`TurnUnit.memberIds` 补齐全回合行）；单元级纯函数在
+  agent_workflow（`selectAllUnits`/`invertUnitSelection`，**整组翻转**），
+  一比一场景（会话）用 `lib/widgets/selection_ops.dart`，两边刻意不共用一个
+  函数（形状不同，共用只会互相将就）。删除走新公开 API
+  `ChatNotifier.deleteMessagesByIds`（storage 广播 → 列表自动重查 + 刷会话条数），
+  本会话生成中拒绝删（流式行删了会原地复活）。回归：
+  `test/widgets/message_selection_test.dart`（11 例）、
+  `test/widgets/conversation_selection_test.dart`（6 例）。
 
 - **OpenCL MoE：app 内双跑审计器 + 定罪三连（2026-12-19）**：①`GGML_OPENCL_MOE_GEMM_AUDIT=1`
   gemm 结果同队列 clone→fallthrough gemv→出口对拍，`[GEMM-AUDIT] name/shape/NMSE/bad/poison`

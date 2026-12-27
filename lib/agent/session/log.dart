@@ -581,6 +581,7 @@ final class SessionLog {
       firstTokenMs: (stats['firstTokenMs'] as num?)?.toInt() ?? 0,
       totalMs: (stats['totalMs'] as num?)?.toInt() ?? 0,
       tokPerSec: (stats['tokPerSec'] as num?)?.toDouble() ?? 0,
+      prefillTokPerSec: (stats['prefillTokPerSec'] as num?)?.toDouble() ?? 0,
     );
   }
 }

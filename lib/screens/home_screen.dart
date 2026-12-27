@@ -50,6 +50,7 @@ import '../services/settings_service.dart';
 import '../services/storage_permission_service.dart';
 import '../widgets/agent_workflow.dart';
 import '../widgets/chat_bubble.dart';
+import '../widgets/selection_ops.dart';
 import '../widgets/image_preview.dart';
 import '../widgets/rail/rail_scaffold.dart';
 import '../plugins/panel/plugins_screen.dart';
@@ -98,6 +99,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   /// 切换"当前打开的会话"的**唯一入口**：除了本地状态，还镜像进 [currentConversationIdProvider]，
   /// 让插件平台的 `agent_handoff` 知道该交接进哪一串（以前没人写这个 provider，交接只能报"没有对话"）。
   void _setCurrentConversation(String id) {
+    if (_currentConversationId != id) {
+      // 换会话 = 多选取消。勾选集合存的是**消息 id**，留着会在下一串对话里
+      // 亮出陈旧勾选态（删除动作按当前会话的单元现取 id，不会误删上一串的
+      // 行，但「已选 N 条」会骗人——读数骗人比没读数更糟）。
+      _messageSelectionMode = false;
+      _selectedMessageIds.clear();
+    }
     _currentConversationId = id;
     ref.read(currentConversationIdProvider.notifier).state =
         id.isEmpty ? null : id;
@@ -133,6 +141,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
   // 会话批量选择状态
   bool _conversationSelectionMode = false;
   final Set<String> _selectedConversations = {};
+
+  // 消息批量选择状态（2026-12-27 用户需求：一键全选、反选后删除）。
+  // 存的是**存储层消息 id**，勾选粒度是展示单元（用户气泡 / 整个智能体回合）——
+  // 一个回合在库里是十几行，按行勾会出现"只勾掉回答、留下一串 🔧 孤儿行"。
+  // 取数与翻转一律走 agent_workflow 的 unitMessageIds/isUnitSelected/…（单口径）。
+  bool _messageSelectionMode = false;
+  final Set<String> _selectedMessageIds = {};
 
   @override
   void initState() {
@@ -1107,8 +1122,15 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           controller: _railPanel,
           pages: _railPages(),
           rail: _buildRail(slots),
-          child: Scaffold(
-            appBar: AppBar(
+          child: PopScope(
+            // 多选模式下返回键 = 退出多选，不是退出页面（Android 返回键惯例）。
+            // 再按一次才真的离开：退出后 canPop 变 true，下一次自然 pop。
+            canPop: !_messageSelectionMode,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) _exitMessageSelection();
+            },
+            child: Scaffold(
+              appBar: AppBar(
               // 紧凑标题栏：44px（默认 56）。导航默认全在左栏（设计稿无 leading）；
               // 侧边栏折叠态（logo 点击收起）时顶栏左上角显示恢复 Logo。
               // 常驻底部分界线（设计稿 border-bottom）：状态栏条带/顶栏/消息区
@@ -1154,6 +1176,21 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
               ),
               actions: [
+                // 消息多选开关（2026-12-27）：与「会话」面板的批量选择同一形态
+                // ——图标进/出模式，条上放动作。长按任一条消息也能进来。
+                IconButton(
+                  icon: Icon(_messageSelectionMode
+                      ? Icons.close
+                      : Icons.playlist_add_check),
+                  tooltip:
+                      _messageSelectionMode ? '退出多选删除' : '多选删除消息',
+                  color: _messageSelectionMode
+                      ? Theme.of(context).colorScheme.primary
+                      : null,
+                  onPressed: () => _messageSelectionMode
+                      ? _exitMessageSelection()
+                      : _enterMessageSelection(),
+                ),
                 _buildDevWorkspaceChip(),
                 _buildModelStatusChip(modelState, isGenerating),
               ],
@@ -1169,9 +1206,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       : const Center(child: CircularProgressIndicator()),
                 ),
 
+                // 多选操作条（全选/反选/删除选中/取消）。只在多选时占位，
+                // 平时 composer 仍贴屏幕底（2026-10-25 那条"尽量矮"定案不破）。
+                if (_messageSelectionMode)
+                  _buildMessageSelectionBar(isGenerating),
                 // 附件预览已并入 composer 卡片（chips 行，可单个删除）。
                 _buildInputBar(isGenerating, modelState),
               ],
+            ),
             ),
           ),
         ),
@@ -2452,7 +2494,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
               final unit = units[index];
               final isLiveTurn =
                   (uiState.running || generating) && index == units.length - 1;
-              return switch (unit) {
+              final rendered = switch (unit) {
                 UserUnit(:final message) => ChatBubble(
                     role: message.role.name,
                     content: message.content,
@@ -2485,6 +2527,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                     mediaCards: mediaCards,
                   ),
               };
+              // 多选勾选态 / 长按入口包在这里（不改气泡本体，气泡不该知道"被选中"
+              // 这件事——它同时被智能体回合区、输入区预览等处复用）。
+              return _wrapUnitSelection(unit, rendered, live: isLiveTurn);
             },
           ),
           ),
@@ -2500,6 +2545,226 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
       AgentUiState ui, List<ChatMessage> tools, bool isLiveTurn) {
     if (isLiveTurn && ui.running) return ui.tools;
     return parsedToolActivities(tools);
+  }
+
+  // =========================================================================
+  // 消息多选删除（2026-12-27 用户需求：一键全选，反选后删除）
+  //
+  // 选择粒度 = **展示单元**（一个用户气泡 / 一整个智能体回合），不是存储行：
+  // 一个回合在库里是十几行 🔧/💭/信封/媒体卡，按行勾会删出"只剩回答没过程"
+  // 或"只剩过程没回答"的残局，下次 groupMessages 把孤儿行挂到邻居回合上，
+  // 看起来像删错了。取数/勾选/反选全部走 agent_workflow 的 unitMessageIds
+  // 一族（单口径：勾的、全选的、反选的、删的是同一批 id）。
+  // =========================================================================
+
+  /// 当前会话**可勾选**的展示单元，剔掉两类不可选项：
+  ///  - 正在生成的 live 回合（末位）：那条 assistant 行还被流式写入方
+  ///    saveMessage 持着，删了会原地复活，统计条还会记着一条没答案的行；
+  ///  - 没有任何存储行的空壳单元（勾了删不掉，比不给勾更糟）。
+  List<RenderUnit> _selectableUnits() {
+    final units = groupMessages(
+            ref.read(messagesProvider(_currentConversationId)).valueOrNull ??
+                const <ChatMessage>[])
+        .where((u) => unitMessageIds(u).isNotEmpty)
+        .toList();
+    final uiState = ref.read(agentUiStateProvider)[_currentConversationId] ??
+        const AgentUiState();
+    final generating =
+        ref.read(runningTurnsProvider).containsKey(_currentConversationId);
+    if ((uiState.running || generating) && units.isNotEmpty) units.removeLast();
+    return units;
+  }
+
+  /// 给展示单元套上「长按进多选 / 多选时勾选」的外壳。
+  ///
+  /// 为什么不塞进 ChatBubble：气泡被回合区、输入区预览等处复用，"被选中"是
+  /// 对话页的选择态，不是气泡的属性。非多选态只加一层 `onLongPress`，且
+  /// `HitTestBehavior.translucent`——气泡内部的图片预览/文本选择手势更深，
+  /// 在手势仲裁里照常赢外层，外层只接没人接的长按。
+  Widget _wrapUnitSelection(RenderUnit unit, Widget child,
+      {required bool live}) {
+    if (!_messageSelectionMode) {
+      return GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onLongPress: live ? null : () => _enterMessageSelection(unit: unit),
+        child: child,
+      );
+    }
+    final theme = Theme.of(context);
+    final selected = isUnitSelected(_selectedMessageIds, unit);
+    final selectable = !live && unitMessageIds(unit).isNotEmpty;
+    final checkbox = Checkbox(
+      value: selected,
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      visualDensity: VisualDensity.compact,
+      onChanged: selectable ? (_) => _toggleUnit(unit) : null,
+    );
+    return Material(
+      // 选中态整块染色（不靠只亮一个小勾）：一屏十几条时"哪些勾上了"要能
+      // 一眼扫出来，反选之后尤其需要。
+      color: selected
+          ? theme.colorScheme.primaryContainer.withValues(alpha: 0.35)
+          : Colors.transparent,
+      child: InkWell(
+        onTap: selectable ? () => _toggleUnit(unit) : null,
+        child: Row(
+          children: [
+            SizedBox(
+              width: 40,
+              child: selectable
+                  ? Center(child: checkbox)
+                  : Tooltip(message: '正在生成，不能选', child: Center(child: checkbox)),
+            ),
+            Expanded(
+              // 选择态把整块内容对指针透明：点图片卡/链接/页脚按钮时不该
+              // 打开预览或触发播报，而该翻转这一块的勾选——多选模式里
+              // "点这条 = 选这条"必须没有例外。
+              child: IgnorePointer(
+                ignoring: true,
+                child: child,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _enterMessageSelection({RenderUnit? unit}) {
+    setState(() {
+      _messageSelectionMode = true;
+      // 长按某条 = 进来就带上它（聊天 App 惯例：长按 = 我要对这条做点什么）。
+      if (unit != null && !isUnitSelected(_selectedMessageIds, unit)) {
+        toggleUnitSelection(_selectedMessageIds, unit);
+      }
+    });
+  }
+
+  void _exitMessageSelection() {
+    if (!_messageSelectionMode && _selectedMessageIds.isEmpty) return;
+    setState(() {
+      _messageSelectionMode = false;
+      _selectedMessageIds.clear();
+    });
+  }
+
+  void _toggleUnit(RenderUnit unit) {
+    setState(() => toggleUnitSelection(_selectedMessageIds, unit));
+  }
+
+  void _doSelectAll() {
+    setState(() => selectAllUnits(_selectedMessageIds, _selectableUnits()));
+  }
+
+  /// 反选只在**可勾选范围**内翻转（不可选项已有的勾选原样保留，见 helper 注释）。
+  void _doInvert() {
+    setState(() => invertUnitSelection(_selectedMessageIds, _selectableUnits()));
+  }
+
+  /// 多选操作条（形态对齐「会话」面板的批量选择条）：动作全在条上，
+  /// 顶栏只留进/出开关——一个动作一个家，别处不重复一份。
+  Widget _buildMessageSelectionBar(bool isGenerating) {
+    final units = _selectableUnits();
+    final total = units.length;
+    final picked = units
+        .where((u) => isUnitSelected(_selectedMessageIds, u))
+        .length;
+    final style = TextStyle(fontSize: 12, color: Colors.grey.shade600);
+    return Material(
+      elevation: 2,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Divider(height: 1),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+              child: Row(children: [
+                Text(isGenerating && total == 0
+                    ? '正在生成，稍后可选'
+                    : '已选 $picked / $total 条', style: style),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: total == 0 ? null : _doSelectAll,
+                  icon: const Icon(Icons.select_all, size: 18),
+                  label: const Text('全选'),
+                ),
+                TextButton.icon(
+                  onPressed: total == 0 ? null : _doInvert,
+                  icon: const Icon(Icons.flip_to_back, size: 18),
+                  label: const Text('反选'),
+                ),
+                const SizedBox(width: 4),
+                OutlinedButton.icon(
+                  onPressed: picked == 0 ? null : _confirmBulkDeleteMessages,
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  label: Text('删除选中($picked)'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Colors.red.shade700,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                ),
+              ]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 删除确认：口径与操作条一致——删的是**当前显示为选中**的那几块，
+  /// id 由单元现取（不直接信集合里的旧 id，避免列表刷新后留下删不掉的残 id）。
+  Future<void> _confirmBulkDeleteMessages() async {
+    final convId = _currentConversationId;
+    if (convId.isEmpty) return;
+    final units = groupMessages(
+        ref.read(messagesProvider(convId)).valueOrNull ?? const <ChatMessage>[]);
+    final targets =
+        units.where((u) => isUnitSelected(_selectedMessageIds, u)).toList();
+    if (targets.isEmpty) return;
+    final ids = <String>{for (final u in targets) ...unitMessageIds(u)};
+    final nUnits = targets.length;
+    final nRows = ids.length;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除消息'),
+        content: Text(
+            '确定删除选中的 $nUnits 条消息吗？\n智能体回合会连同其工具调用、思考过程等记录一并删除'
+            '（共 $nRows 条记录），不可恢复。'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消')),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    final deleted = await ref
+        .read(chatNotifierProvider.notifier)
+        .deleteMessagesByIds(convId, ids.toList());
+    if (!mounted) return;
+    if (deleted == 0) {
+      // provider 拒绝的唯一已知原因：本会话正在生成（流式行删了会原地复活）。
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('正在生成，先停止再删除')));
+      return;
+    }
+    setState(() {
+      _selectedMessageIds.clear();
+      _messageSelectionMode = false;
+    });
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text('已删除 $nUnits 条消息（$nRows 行记录）')));
   }
 
   /// 计划模式文本前缀（P3 模式行「计划」chip 切换；/plan 由 chat_provider 消费）。
@@ -3464,10 +3729,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             const Divider(height: 1),
             SafeArea(
               child: Padding(
-                padding: const EdgeInsets.all(12),
+                padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
                 child: Row(children: [
-                  Text('已选 ${_selectedConversations.length} 个'),
+                  Text('已选 ${_selectedConversations.length} / '
+                      '${_visibleConversationIds().length} 个',
+                      style: TextStyle(
+                          fontSize: 12, color: Colors.grey.shade600)),
                   const Spacer(),
+                  // 全选/反选（2026-12-27）：作用域 = **当前可见**（搜索过滤后）
+                  // 的会话；范围外（被过滤掉的）勾选不动。
+                  TextButton.icon(
+                    onPressed: _visibleConversationIds().isEmpty
+                        ? null
+                        : _doSelectAllConversations,
+                    icon: const Icon(Icons.select_all, size: 18),
+                    label: const Text('全选'),
+                  ),
+                  TextButton.icon(
+                    onPressed: _visibleConversationIds().isEmpty
+                        ? null
+                        : _doInvertConversations,
+                    icon: const Icon(Icons.flip_to_back, size: 18),
+                    label: const Text('反选'),
+                  ),
+                  const SizedBox(width: 4),
                   OutlinedButton.icon(
                     onPressed: _selectedConversations.isEmpty
                         ? null
@@ -3486,6 +3771,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         ],
       ),
     );
+  }
+
+  /// 会话面板**当前可见**的会话 id（走 [_groupConversations] 同一套过滤，
+  /// 含搜索框的标题过滤）。「全选/反选」是对看得见的东西说话：搜索框打着字时
+  /// 全选只覆盖过滤结果，被过滤掉的会话保持原勾选状态。
+  List<String> _visibleConversationIds() {
+    final pinned = ref.read(settingsProvider).pinnedConversationIds.toSet();
+    final groups =
+        _groupConversations(ref.read(conversationsProvider), pinned);
+    return [for (final g in groups) ...g.value.map((c) => c.id)];
+  }
+
+  void _doSelectAllConversations() {
+    setState(() =>
+        selectIdsInScope(_selectedConversations, _visibleConversationIds()));
+  }
+
+  void _doInvertConversations() {
+    setState(() =>
+        invertIdsInScope(_selectedConversations, _visibleConversationIds()));
   }
 
   /// 按查询过滤 + 分组：置顶 / 今天 / 昨天 / 7 天内 / 更早。

@@ -92,6 +92,14 @@ class TurnUnit extends RenderUnit {
   /// 与 todoCard（B4）同纪律走过程区图片卡。
   final List<ChatMessage> mediaCards;
 
+  /// 本回合在存储层占用的**全部**消息 id（🔧 工具行 / 💭 思考存档 / 步答行 /
+  /// 🔔 通知 / turnTrace 信封 / ☑ 清单 / 📋 计划 / 媒体卡 / 回答）。
+  ///
+  /// 存在的理由：多选删除按**展示单元**删（用户看到的一块 = 删的一块），而
+  /// 存储层一个回合是十几行。只删 answer 会留下一串孤儿 🔧/💭 行——下次
+  /// [groupMessages] 把它们挂到相邻回合上，看起来像"删了一半还删错了"。
+  final List<String> memberIds;
+
   const TurnUnit(this.tools, this.answer,
       {this.thinking = const [],
       this.trace,
@@ -100,8 +108,57 @@ class TurnUnit extends RenderUnit {
       this.notices = const [],
       this.todoCard,
       this.planCard,
-      this.mediaCards = const []});
+      this.mediaCards = const [],
+      this.memberIds = const []});
 }
+
+/// 一个展示单元对应的存储消息 id（多选删除的唯一取数口）。
+///
+/// 用户气泡 = 它自己一行；智能体回合 = 整回合的行（见 [TurnUnit.memberIds]）。
+/// 选择、全选、反选、删除四处必须走同一个口径，否则"勾的"和"删的"会不一致。
+List<String> unitMessageIds(RenderUnit unit) => switch (unit) {
+      UserUnit(:final message) => [message.id],
+      TurnUnit(:final memberIds) => memberIds,
+    };
+
+/// 该单元是否已被选中（回合要求整组 id 都在集合里，防"删半截"）。
+bool isUnitSelected(Set<String> selected, RenderUnit unit) {
+  final ids = unitMessageIds(unit);
+  return ids.isNotEmpty && ids.every(selected.contains);
+}
+
+/// 切换一个单元的勾选（整组进 / 整组出）。返回新集合（原地改，便于 setState）。
+Set<String> toggleUnitSelection(Set<String> selected, RenderUnit unit) {
+  final ids = unitMessageIds(unit);
+  if (isUnitSelected(selected, unit)) {
+    selected.removeAll(ids);
+  } else {
+    selected.addAll(ids);
+  }
+  return selected;
+}
+
+/// 全选：把 [units]（调用方须已剔除不可选项，如正在生成的 live 回合）
+/// 的全部行 id 并入集合。
+Set<String> selectAllUnits(Set<String> selected, Iterable<RenderUnit> units) {
+  for (final u in units) {
+    selected.addAll(unitMessageIds(u));
+  }
+  return selected;
+}
+
+/// 反选：在 [units] 范围内逐单元翻转，范围外（如 live 回合）的勾选**不动**。
+///
+/// 为什么不是 `selected = allIds.difference(selected)`：那样会把不可选项
+/// 已经存在的勾选一并抹掉，等于"反选顺手丢了别人的选择"。
+Set<String> invertUnitSelection(
+    Set<String> selected, Iterable<RenderUnit> units) {
+  for (final u in units) {
+    toggleUnitSelection(selected, u);
+  }
+  return selected;
+}
+
 
 /// 把原始消息流按回合重排为展示单元。
 ///
@@ -175,6 +232,9 @@ List<RenderUnit> groupMessages(List<ChatMessage> messages) {
       final referenced = trace.where((i) => i.type == 'tool').length;
       if (referenced > 0 && traceTools.length < referenced) trace = null;
     }
+    // 整回合的存储行 id（多选删除的口径来源）。turnMessages 里 notice 会被
+    // 收两次（分派处 + 末尾统一收集），去重即可；插入序保留 = 稳定 key。
+    final memberIds = turnMessages.map((m) => m.id).toSet().toList();
     units.add(TurnUnit(toolList, pendingAnswer,
         thinking: thinkingList,
         trace: trace,
@@ -183,7 +243,8 @@ List<RenderUnit> groupMessages(List<ChatMessage> messages) {
         notices: [...pendingNotices],
         todoCard: pendingTodo,
         planCard: pendingPlan,
-        mediaCards: [...pendingMediaCards]));
+        mediaCards: [...pendingMediaCards],
+        memberIds: memberIds));
     pendingTools.clear();
     pendingThinking.clear();
     pendingStepTexts.clear();
@@ -1610,7 +1671,7 @@ class AgentTurnBlock extends StatelessWidget {
               // 页脚集中到回合尾动作区（一条信息一个家）。
               showFooter: false,
             ),
-          // 回合尾动作区：时间/耗时·tok/s/复制/分享/TTS 每回合一次。
+          // 回合尾动作区：时间/Prefill·Decode tok/s/复制/分享/TTS 每回合一次。
           // 独立进列表流（无 ChatBubble 外层），自补 16px 消息列轴。
           if (answer != null)
             Padding(

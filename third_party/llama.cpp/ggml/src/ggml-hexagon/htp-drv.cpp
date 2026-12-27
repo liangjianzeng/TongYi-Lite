@@ -342,21 +342,45 @@ int htpdrv_init() {
     static bool initialized = false;
 #ifdef _WIN32
     std::string drv_path = get_driver_path() + "\\" + "libcdsprpc.dll";
-#else
-    std::string drv_path = "libcdsprpc.so";
 #endif
     if (initialized) {
         GGML_LOG_INFO("ggml-hex: Driver already loaded\n");
         return AEE_SUCCESS;
     }
-    GGML_LOG_INFO("ggml-hex: Loading driver %s\n", drv_path.c_str());
 
-    fs::path path{ drv_path.c_str() };
-    dl_handle_ptr handle { dl_load_library(path) };
+    fs::path path;
+    dl_handle_ptr handle;
+#ifdef _WIN32
+    path   = fs::path{ drv_path.c_str() };
+    handle = dl_handle_ptr{ dl_load_library(path) };
     if (!handle) {
         GGML_LOG_ERROR("ggml-hex: failed to load %s: %s\n", path.u8string().c_str(), dl_error());
         return AEE_EUNABLETOLOAD;
     }
+#else
+    // [L281 2026-12-27] App-domain dlopen candidate ladder. On K90 (A17) libcdsprpc.so
+    // exists only under /vendor/lib64/ and the untrusted_app linker namespace can refuse
+    // bare-name resolution that the shell domain happily performs (field: identical
+    // drop-compiled so loads the driver in shell domain but htpdrv_init is never reached
+    // from the App domain; rival APK in the *same* SELinux domain succeeds, so the
+    // differentiator is runtime inputs, not policy). Try the vendor absolute path first,
+    // then fall back to the historical bare name (shell/Windows-side flows keep working;
+    // success path logs exactly the driver actually loaded).
+    static const char * const drv_candidates[] = { "/vendor/lib64/libcdsprpc.so", "libcdsprpc.so" };
+    for (const char * cand : drv_candidates) {
+        path = fs::path{ cand };
+        GGML_LOG_INFO("ggml-hex: Loading driver %s\n", cand);
+        handle = dl_handle_ptr{ dl_load_library(path) };
+        if (handle) {
+            break;
+        }
+        GGML_LOG_INFO("ggml-hex: driver candidate %s failed (%s), trying next\n", cand, dl_error());
+    }
+    if (!handle) {
+        GGML_LOG_ERROR("ggml-hex: failed to load %s: %s\n", path.u8string().c_str(), dl_error());
+        return AEE_EUNABLETOLOAD;
+    }
+#endif
 
 #define dlsym(drv, type, pfn, symbol, ignore)                               \
     do {                                                                    \

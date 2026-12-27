@@ -110,7 +110,16 @@ MessageRole messageRoleFromName(Object? name) {
 class InferenceStats {
   final int firstTokenMs; // 首 token 延迟（发送到首个 token 的时间）
   final int totalMs;      // 总耗时
-  final double tokPerSec; // 生成速率（token/秒）
+  final double tokPerSec; // 生成速率（token/秒）＝ 气泡上的 Decode 口径
+  /// Prefill 吞吐（tok/s）＝ 本轮真正灌进 KV 的 prompt token / prefill 耗时。
+  ///
+  /// 为什么气泡上的「首Tok」换成它（2026-12-27 用户需求）：首 token 延迟把
+  /// 「模型加载 + 排队 + prefill」混成一个数——端侧从 200ms 到 40s 都可能，
+  /// 看的人只能判断"慢不慢"，判断不了"慢在哪一段"。prefill tok/s 与
+  /// Decode tok/s 并排才读得出是**权重带宽不够**（decode 低）还是
+  /// **算力/n_ubatch 不够**（prefill 低）。0 = 无原生 stats（API 路线、
+  /// 旧数据、智能体多步回合无单步口径）→ 界面按约定省略，不编数字。
+  final double prefillTokPerSec;
   final int visionMs;     // 视觉编码耗时（仅视觉回复 >0）
   final int audioMs;      // 听音时间（音频编码耗时，仅语音回复 >0）
   /// 本步实际走的推理路线（'local' = 端侧原生引擎，'api' = OpenAI 兼容后端）。
@@ -127,6 +136,7 @@ class InferenceStats {
     required this.firstTokenMs,
     required this.totalMs,
     required this.tokPerSec,
+    this.prefillTokPerSec = 0,
     this.visionMs = 0,
     this.audioMs = 0,
     this.route,
@@ -136,6 +146,7 @@ class InferenceStats {
         'firstTokenMs': firstTokenMs,
         'totalMs': totalMs,
         'tokPerSec': tokPerSec,
+        'prefillTokPerSec': prefillTokPerSec,
         'visionMs': visionMs,
         'audioMs': audioMs,
         if (route != null) 'route': route,
@@ -145,6 +156,7 @@ class InferenceStats {
         firstTokenMs: (map['firstTokenMs'] as num?)?.toInt() ?? 0,
         totalMs: (map['totalMs'] as num?)?.toInt() ?? 0,
         tokPerSec: (map['tokPerSec'] as num?)?.toDouble() ?? 0,
+        prefillTokPerSec: (map['prefillTokPerSec'] as num?)?.toDouble() ?? 0,
         visionMs: (map['visionMs'] as num?)?.toInt() ?? 0,
         audioMs: (map['audioMs'] as num?)?.toInt() ?? 0,
         route: map['route'] as String?,

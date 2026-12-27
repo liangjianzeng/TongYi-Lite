@@ -413,7 +413,8 @@ class ChatBubble extends StatelessWidget {
 }
 
 /// 消息动作行（2026-10-25 阶段 3，DSH MessageIconActions 同位）：
-/// `[时间] · [耗时 X · N tok/s] · [复制] [分享] [TTS]`。
+/// `[时间] · [Prefill N tok/s · Decode M tok/s] · [复制] [分享] [TTS]`
+/// （读数口径见 [_formatStats]）。
 /// 从 ChatBubble 页脚抽出——智能体回合把它放在**回合尾**渲染一次
 /// （showFooter:false 抑制气泡内页脚），普通聊天/用户消息仍随气泡。
 class MessageActionsRow extends StatelessWidget {
@@ -596,26 +597,33 @@ class MessageActionsRow extends StatelessWidget {
     return '${dt.month}/${dt.day} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
   }
 
+  /// 气泡页脚的推理读数（2026-12-27 用户定案）：
+  /// `Prefill 312.4 tok/s · 视觉 1.2s · 听音 830ms · Decode 12.3 tok/s`
+  ///
+  /// 三处删改的理由：
+  ///  - **首Tok → Prefill tok/s**：首 token 延迟是「加载＋排队＋prefill」的混合数，
+  ///    只知道慢、不知道慢在哪；换成 prefill 吞吐，与 Decode 并排就能判是权重
+  ///    带宽受限还是算力/`n_ubatch` 受限（端侧调参真正用得上的读数）。
+  ///  - **去掉「耗时」**：整条 = prefill + decode + 媒体编码之和，与后面两项
+  ///    完全同源，既不指认瓶颈又随输出长度漂移，是无信息量的重复数。
+  ///  - **裸 tok/s 加 Decode 前缀**：现在一行里有两个速率，不带标签就是猜谜。
+  ///  缺项（0）按约定省略整段，不显示 0 占位。
   String _formatStats(InferenceStats s) {
-    final first = s.firstTokenMs > 0
-        ? (s.firstTokenMs >= 1000
-            ? '首Tok ${(s.firstTokenMs / 1000).toStringAsFixed(1)}s · '
-            : '首Tok ${s.firstTokenMs}ms · ')
-        : '';
-    final total = s.totalMs >= 1000
-        ? '${(s.totalMs / 1000).toStringAsFixed(1)}s'
-        : '${s.totalMs}ms';
-    final rate = s.tokPerSec.toStringAsFixed(1);
-    final vision = s.visionMs > 0
-        ? (s.visionMs >= 1000
-            ? ' · 视觉 ${(s.visionMs / 1000).toStringAsFixed(1)}s'
-            : ' · 视觉 ${s.visionMs}ms')
-        : '';
-    final audio = s.audioMs > 0
-        ? (s.audioMs >= 1000
-            ? ' · 听音 ${(s.audioMs / 1000).toStringAsFixed(1)}s'
-            : ' · 听音 ${s.audioMs}ms')
-        : '';
-    return '$first$vision$audio · 耗时 $total · $rate tok/s';
+    final parts = <String>[
+      if (s.prefillTokPerSec > 0) 'Prefill ${_formatRate(s.prefillTokPerSec)} tok/s',
+      if (s.visionMs > 0) '视觉 ${_formatMs(s.visionMs)}',
+      if (s.audioMs > 0) '听音 ${_formatMs(s.audioMs)}',
+      'Decode ${_formatRate(s.tokPerSec)} tok/s',
+    ];
+    return parts.join(' · ');
   }
+
+  /// <1s 取整毫秒，≥1s 一位小数秒（与原「首Tok/视觉/听音」口径一致）。
+  static String _formatMs(int ms) =>
+      ms >= 1000 ? '${(ms / 1000).toStringAsFixed(1)}s' : '${ms}ms';
+
+  /// 速率统一一位小数（`Prefill 312.4 tok/s · Decode 12.3 tok/s`，2026-12-27
+  /// 用户定案）：Prefill 端侧可达几百 tok/s，但个位数量级的差异就是调参依据
+  /// （n_ubatch 拆 burst 前后差的就是那点），收成整数会把要看的分辨率抹掉。
+  static String _formatRate(double v) => v.toStringAsFixed(1);
 }

@@ -1463,12 +1463,18 @@ class ChatNotifier extends StateNotifier<bool> {
         final tokensPerSec = genMs > 0
             ? realTokens * 1000 / genMs
             : (totalMs > 0 ? realTokens * 1000 / totalMs : 0.0);
+        // Prefill 吞吐（气泡「Prefill N tok/s」）。API 路线没有原生
+        // t_prompt_ms/n_prompt → 0，界面省略（宁缺毋假）。
+        final prefillTps =
+            useApi ? 0.0 : InferenceService.prefillTokPerSec(genStats);
 
         manager.appendInferenceLog(
           '响应 | $realTokens tokens | 首token ${firstTokenMs}ms | 生成 ${genMs.round()}ms'
           '${visionMs > 0 ? ' | 视觉 ${visionMs}ms' : ''}'
           '${audioMs > 0 ? ' | 听音 ${audioMs}ms' : ''} | 总耗时 ${totalMs}ms'
-          ' | ${tokensPerSec.toStringAsFixed(1)} tok/s | 输出 ${fullResponse.length} 字',
+          ' | Decode ${tokensPerSec.toStringAsFixed(1)} tok/s'
+          ' | Prefill ${prefillTps.toStringAsFixed(1)} tok/s'
+          ' | 输出 ${fullResponse.length} 字',
         );
 
         // Step 5: Persist final assistant message (clear streaming flag).
@@ -1479,6 +1485,7 @@ class ChatNotifier extends StateNotifier<bool> {
             firstTokenMs: firstTokenMs,
             totalMs: totalMs,
             tokPerSec: tokensPerSec,
+            prefillTokPerSec: prefillTps,
             visionMs: visionMs,
             audioMs: audioMs,
             // 路线随 stats 落库，统计条才能分路线算（见 InferenceStats.route）。
@@ -2518,7 +2525,8 @@ class ChatNotifier extends StateNotifier<bool> {
     }
     // 智能体回答的指标：本地路线取原生末步（答案步）的 n_gen/t_gen_ms，
     // 与普通聊天同一口径（tok/s 与推理日志一致）；API 路线无原生 stats，
-    // 保持不显示。首 Tok 对多步回合无单步语义，置 0 → 界面省略首Tok。
+    // 保持不显示。Prefill 同理取**末步答案步**的那一次 prefill（多步回合没有
+    // 单步语义，工具步的 prefill 不进这条），取不到留 0 → 界面省略。
     InferenceStats? answerStats;
     // 本地路线：原生 getInferenceStats 同时携带 KV 缓存占比字段
     // （kv_used / kv_ctx），供输入框上下文占用圈展示本地上下文占用。
@@ -2534,6 +2542,7 @@ class ChatNotifier extends StateNotifier<bool> {
           firstTokenMs: 0,
           totalMs: gms.round(),
           tokPerSec: n * 1000 / gms,
+          prefillTokPerSec: InferenceService.prefillTokPerSec(genStats),
           route: 'local',
         );
       }
@@ -3391,6 +3400,30 @@ class ChatNotifier extends StateNotifier<bool> {
     debugPrint('[ManualCompact] conv=$conversationId folded=${folded.length} '
         'deleted=${deleteIds.length} est=$est tok');
     return (deleteIds.length + folded.length, summaryChars);
+  }
+
+  /// 对话区多选删除（2026-12-27 用户需求：一键全选、反选后删除）。
+  ///
+  /// 调用方（home_screen）按**展示单元**取数：一个智能体回合在存储层是十几行
+  /// （🔧 工具 / 💭 思考 / 步答 / 🔔 通知 / turnTrace 信封 / ☑ 清单 / 媒体卡 /
+  /// 回答），必须整组交给这里删——只删回答会留下孤儿行，下次 groupMessages
+  /// 把它们挂到相邻回合上，看起来像"删了一半还删错了"（口径见 unitMessageIds）。
+  /// 删除走 storage.deleteMessages，它会广播 messageChanges →
+  /// messagesProvider 自动重查，界面不需要手动刷列表。
+  /// 返回真正提交的行数；本会话正在生成时**拒绝**（返回 0）——流式写入方还
+  /// 持有那条 assistant 行的 id，删了它还会 saveMessage 原地复活。
+  Future<int> deleteMessagesByIds(
+      String conversationId, List<String> ids) async {
+    final uniq = ids.toSet().toList();
+    if (uniq.isEmpty) return 0;
+    if (_activeTurns.containsKey(conversationId)) {
+      debugPrint('[ChatNotifier] 多选删除被拒：会话 $conversationId 正在生成');
+      return 0;
+    }
+    await _storage.deleteMessages(uniq);
+    await _refreshConversationMeta(conversationId);
+    debugPrint('[ChatNotifier] 多选删除 conv=$conversationId rows=${uniq.length}');
+    return uniq.length;
   }
 
   /// 溢写存储：超长工具输出落盘 `ApplicationSupport/agent_spill/`，

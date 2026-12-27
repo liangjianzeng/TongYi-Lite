@@ -179,11 +179,11 @@ static int detect_gpu_layers() {
 struct GenStats {
     int    n_gen       = 0;   // real llama.cpp decoded tokens (tok/s numerator)
     double t_gen_ms    = 0;   // pure generation wall time (tok/s denom, excludes prefill)
-    double t_prompt_ms = 0;   // prompt prefill time (diagnostics only)
+    double t_prompt_ms = 0;   // prompt prefill time (气泡 Prefill tok/s 的分母)
     double t_vision_ms = 0;   // image-encode (vision) wall time, ms — "识图时间"
     double t_audio_ms  = 0;   // audio-encode (speech) wall time, ms — "听音时间"
     int    lcp_prefix  = -1;  // B5: LCP 增量 prefill 保住的 token 数（-1 = 无测量）
-    int    n_prompt    = 0;   // B5: 本次请求 prompt token 总数（LCP 分母）
+    int    n_prompt    = 0;   // B5: 本次请求 prompt token 总数（LCP 分母 / Prefill 分子）
 };
 static GenStats g_last_stats;
 
@@ -2714,6 +2714,11 @@ struct InferenceEngine {
         g_last_stats.t_prompt_ms = t_prompt_ms;
         g_last_stats.t_vision_ms = t_vision_ms;
         g_last_stats.t_audio_ms  = t_audio_ms;
+        // Prefill 吞吐（气泡「Prefill N tok/s」）的分子同样要回写：视觉路径
+        // 不走 token-LCP（上面刚 full clear），前缀复用恒 0。漏写会留着**上一轮
+        // 文本回合**的 n_prompt/lcp_prefix，带图回合就报出一个凭空的速率。
+        g_last_stats.n_prompt    = (int)n_prompt_tokens;
+        g_last_stats.lcp_prefix  = 0;
         LOGI("vision generation done: %d tokens, %.1f tok/s (prompt %.0fms, gen %.0fms, 识图 %.0fms, 听音 %.0fms)",
              n_gen, t_gen_ms > 0 ? (n_gen * 1000.0 / t_gen_ms) : 0.0,
              t_prompt_ms, t_gen_ms, t_vision_ms, t_audio_ms);
