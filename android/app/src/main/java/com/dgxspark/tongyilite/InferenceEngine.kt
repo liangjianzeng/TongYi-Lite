@@ -40,7 +40,24 @@ class InferenceEngine(private val context: Context) {
         private const val TAG = "InferenceEngine"
         private const val DEFAULT_N_CTX = 4096
 
+        // [L283] MainActivity.attachBaseContext 注入（companion 首触早于任何 MethodChannel，
+        // 此刻必已就绪）。null 时跳过注入走默认——行为等价旧版。
+        @Volatile @JvmStatic var nativeLibDir: String? = null
+
         init {
+            // [L283 2026-12-27] hexagon 启动环境三件套——必须在 loadLibrary 前：htp-probe 的
+            // registry 枚举（capability/arch/config）发生在库加载链，晚于 handleLoadModel 的
+            // setenv 是死钮（12:11 判例）。对家 dex 实锤 Java 层预注入 ADSP_LIBRARY_PATH；
+            // SOFTFAIL/ARCH 为实验钮（验证后移除），攻 A17 上 capability err 20 迫降 v73 →
+            // uri 0x14（本机 v79 硬件疑拒 v73 skel）假说。
+            nativeLibDir?.let { dir ->
+                runCatching {
+                    android.system.Os.setenv("ADSP_LIBRARY_PATH", dir, true)
+                    android.system.Os.setenv("GGML_HEXAGON_UNSIGN_SOFTFAIL", "1", true)
+                    android.system.Os.setenv("GGML_HEXAGON_ARCH", "v79", true)
+                    android.util.Log.i(TAG, "hexagon env preset: ADSP=$dir UNSIGN_SOFTFAIL=1 ARCH=v79")
+                }.onFailure { android.util.Log.w(TAG, "hexagon env preset failed: ${it.message}") }
+            }
             // useLegacyPackaging=true in build.gradle.kts ensures .so files
             // are extracted to /data/app/<pkg>/lib/arm64-v8a/ on install,
             // making System.loadLibrary() work reliably.

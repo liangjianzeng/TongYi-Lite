@@ -39,7 +39,7 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
-        android:name="${applicationName}"
+        android:name=".App"
         android:label="TongYi-Lite"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
