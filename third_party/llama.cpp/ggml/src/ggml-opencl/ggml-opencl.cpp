@@ -38905,6 +38905,26 @@ static bool ggml_cl_mul_mat_id_batched(ggml_backend_t backend,
             const char * e = getenv("GGML_OPENCL_MOE_GEMM_RAGFIX");
             return e && e[0] == '1';
         }();
+        // [L305 路由审计（L215 兑现面）] n1 误入 tile＝白付 3-5× 的边界路径审计：
+        // 决策输入全现形（tok/M/K/en/min_tok/shape_any/kernel 在否→最终臂）。
+        // 防刷屏：仅小 tok（decode/verify 形）或落 gemm 时打；GGML_OPENCL_MOE_ROUTE_AUDIT=1 全打。
+        {
+            static const bool route_audit_all = [] {
+                const char * e = getenv("GGML_OPENCL_MOE_ROUTE_AUDIT");
+                return e && e[0] == '1';
+            }();
+            const bool will_gemm = i3_gemm_en && i3_tok >= i3_gemm_min_tok && (i3_M % 64) == 0 &&
+                    ((i3_K >= i3_M) || tyl_i3_gemm_shape_any());
+            if (route_audit_all || i3_tok <= 8 || will_gemm) {
+                static long long audit_ctr = 0;
+                if (++audit_ctr % (route_audit_all ? 1 : 64) == 0 || i3_tok <= 8) {
+                    GGML_LOG_INFO("moe-route-audit: tok=%lld M=%lld K=%lld cols=%lld en=%d min=%d any=%d -> %s\n",
+                                  (long long) i3_tok, (long long) i3_M, (long long) i3_K, i3_cols,
+                                  (int) i3_gemm_en, i3_gemm_min_tok, (int) tyl_i3_gemm_shape_any(),
+                                  will_gemm ? "GEMM/tile" : "GEMV");
+                }
+            }
+        }
         if (i3_gemm_en && i3_tok >= i3_gemm_min_tok && (i3_M % 64) == 0 &&
                 // [app 审计定罪手术 2026-12-18 深夜] app 双跑审计 [GEMM-AUDIT]：44/44
                 // 全中 ffn_down 形 K=512/M=2048 u16（NMSE 2.5~9.8，bad1e-2 ~39万/52万），
