@@ -4173,8 +4173,26 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
                   this->session_id, (unsigned long long) this->queue_id, this->n_hvx, opt_nhmx,
                   (unsigned long long) this->vtcm_size, (unsigned long long) this->max_vmem,
                   (unsigned) opt_power_mode);
-    err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, this->vtcm_size, this->max_vmem,
-                          (uint32_t) opt_power_mode);
+    // [L301 对家文化复刻·手拼 start] wire dump 定谳（wd21798361658）：我方 QAIC stub
+    // sc=0x02010000 与对家逐位同值，但 stub 只备 pra[1] 一条，vendor 按
+    // REMOTE_SCALARS_LENGTH(sc)=3 读三条——pra[1]/[2] 栈垃圾＝unmarshal 拒＝0x8000040e。
+    // 对家手写 wrapper（78460-784e0）＝三条目全预归零。弃 stub 直 invoke 照抄对家。
+    struct htp_start_pack {
+        uint32_t sess_id;      // 相对偏移按对家 48B 块：[16]=sp+16 基址起算
+        uint32_t pad0;
+        uint64_t dsp_queue_id;
+        uint32_t n_hvx;
+        uint32_t n_hmx;
+        uint64_t vtcm_size;
+        uint64_t max_vmem;
+        uint32_t power_mode;
+        uint32_t pad1;
+    };
+    static_assert(sizeof(htp_start_pack) == 48, "start wire pack must match vendor 48B");
+    htp_start_pack sp{ this->session_id, 0, this->queue_id, this->n_hvx, opt_nhmx,
+                       this->vtcm_size, this->max_vmem, (uint32_t) opt_power_mode, 0 };
+    remote_arg pra[3] = { { { (void *) &sp, 48 } }, { { nullptr, 0 } }, { { nullptr, 0 } } };
+    err = remote_handle64_invoke(this->handle, 0x02010000u, pra);  // 对家 start sc 字面
     if (err != 0) {
         GGML_LOG_ERROR("ggml-hex: %s failed to start session: 0x%08x\n", this->c_name(), (unsigned) err);
         throw std::runtime_error("ggml-hex: iface start failed (see log for details)");
