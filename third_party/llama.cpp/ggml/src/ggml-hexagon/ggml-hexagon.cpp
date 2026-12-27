@@ -3860,7 +3860,15 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         GGML_LOG_INFO("htp-probe unsigned rc=0x%x\n", (unsigned) err);
         if (err != AEE_SUCCESS) {
             GGML_LOG_ERROR("ggml-hex: %s failed to enable unsigned PD : error 0x%x\n", this->c_name(), err);
-            throw std::runtime_error("ggml-hex: remote_session_control(unsign) failed (see log for details)");
+            // [L268 K90 experiment] A17/user build rejects self-declared unsign (0x14), but the
+            // donor prebuilt std-named skel may still load via system allowlist — our hard
+            // requirement may be self-inflicted. GGML_HEXAGON_UNSIGN_SOFTFAIL=1 downgrades to
+            // WARN+continue (default unset = hard fail, product semantics unchanged).
+            if (!getenv("GGML_HEXAGON_UNSIGN_SOFTFAIL")) {
+                throw std::runtime_error("ggml-hex: remote_session_control(unsign) failed (see log for details)");
+            }
+            GGML_LOG_WARN("ggml-hex: %s unsign softfail ON — continuing without unsigned declaration\n",
+                          this->c_name());
         }
     }
 
