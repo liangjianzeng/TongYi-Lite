@@ -4154,6 +4154,14 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
     this->op_batch = new ggml_hexagon_opbatch(this, opt_opbatch, this->max_vmem);
 
     // Start dspqueue/opbatch processing
+    // [L297 K90 wire 探针] start 0x8000040e 对家同值 sc（0x2010000 hand-written stub）
+    // 却 EUNSUPPORTED——wire 级对账：参数组打印＋（stub 侧 nLen 由 htp-probe-wire 行补）。
+    // 对家线级金标准（836b8-836dc 反汇编）：48B 线性 [16:sess 24:dq 32:nvx,nhx
+    // 40:vtcm,vmem 56:power]，inbufs=1。
+    GGML_LOG_INFO("htp-probe start args: sess=%u dq=0x%llx nhvx=%u nhmx=%u vtcm=0x%llx maxvmem=0x%llx pwr=%u\n",
+                  this->session_id, (unsigned long long) this->queue_id, this->n_hvx, opt_nhmx,
+                  (unsigned long long) opt_vtcm_size, (unsigned long long) this->max_vmem,
+                  (unsigned) opt_power_mode);
     err = htp_iface_start(this->handle, this->session_id, this->queue_id, this->n_hvx, opt_nhmx, opt_vtcm_size, this->max_vmem,
                           (uint32_t) opt_power_mode);
     if (err != 0) {
