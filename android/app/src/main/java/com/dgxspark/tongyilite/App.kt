@@ -29,6 +29,10 @@ class App : Application() {
             // →export 野 deref SIGSEGV 判例 14:36/14:41 两轮）。对家官方同段反汇编
             // (836c0) n=1-2 队列 ~1.4/1.1KB。缩 n=1 验证尺寸闸假说；配额钉死后改正式值。
             android.system.Os.setenv("GGML_HEXAGON_OPQUEUE", "1", true)
+            // [L295 K90 判决主实验] 单变量：pinned→FASTRPC_MAP_FD(1) 系我方增强路径
+            // （对家 host mmap(bool) 反汇编 823b0 map_type 恒∈{2,0,3} 永不用 1）。
+            // 1MiB ring mapping 0xE 判例 15:22。VTCM_PIN=0 关 pinned＝全走 FD_DELAYED(2)。
+            android.system.Os.setenv("GGML_HEXAGON_VTCM_PIN", "0", true)
             Log.i("TongYiLiteApp", "hexagon env preset: ADSP=$dir UNSIGN_SOFTFAIL=1 ARCH=v79")
         }.onFailure {
             Log.w("TongYiLiteApp", "hexagon env preset failed: ${it.message}")
