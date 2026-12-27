@@ -229,7 +229,12 @@ enum htp_op_flags {
 // Wire ABI version for host/skel pairing. Bump whenever *anything* about the
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
 // Version 8: add HTP_TYPE_IQ2_NL_G16 (45), HTP_TYPE_IQ3_NL_G16 (46), HTP_TYPE_IQ5_NL_G16 (47).
-#define HTP_IFACE_ABI_VERSION 8
+// [L291 K90 CALIBRATED] 8 系 L245 换装期拍脑袋值（当时无 skel 可对账）。真机实证：
+// 对家官方 skel（sha 19555c05）err=0x0 报 7，对家官方 host 反汇编 `cmp w4,#0x7`
+// （8338c）＝vendored 配对 skel 的合同真值 7。NL_G16 三型系我方增量，对家 skel 无
+// 对应实现＝该三型模型运行时单 op 拒（已知边界，现役测试模 lfm3-q4_0/15B-IQ3_XXS
+// 均不触；自构 skel 工具链到位日回 8）。
+#define HTP_IFACE_ABI_VERSION 7
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.

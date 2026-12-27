@@ -41,10 +41,18 @@
 
 ## libggml-htp-v79.so — HTP 骨架 v79（k90 / SM8750），M1-MOE-002
 
-- **来源**: 同 v73 构建链（WSL + Hexagon SDK 6.7.0.0），
-  `wsl_build_skel.sh v79`（2026-12-24 构建）。
-- **SHA256**: `979ae395ced836d573814225ecd4fb310a908db7a808631314883ca1f9d62c8f`
-  （1,876,424 B，ELF 32-bit QUALCOMM DSP6，SWIV 段已加）。
+- **来源**: [L290-L291] **对家官方 APK 导出件**（v0.5.10 包内 `lib/arm64-v8a/`，主机档
+  `/tmp/mobi_apk_k90_v0510/`）——K90 同机活体亲测 `Active runtime: NPU_HEXAGON`
+  （_bench/g3_mobi_r1_watch.log 11:08 归档）。**换装缘由（墙根案，L290）**：原 WSL 自构件
+  （2026-12-24 `wsl_build_skel.sh v79` 时代）早于 L245 host 换装批两天＝host/skel 错配，
+  host 喊 `htp_iface_abi_version` RPC skel 无入口 → `wire ABI mismatch host=8 skel=0
+  (err=0x80000414)` pinned GPUOpenCL。skel 系 OEM 预签名预编译件（skel 路线原始设计＝
+  vendored 供体，L246 判例），本机无 Hexagon 编译器无法自构新版。
+- **SHA256**: `19555c05addb43dfbe8adc24ab4954da2c71ce951a0c9a5fe595a9da3e977607`
+  （1,872,696 B，ELF 32-bit QUALCOMM DSP6）。旧自构件备份
+  `/tmp/skel_v79_mine_backup_979ae395.so`（`979ae395ced836…`，1,876,424 B，abi RPC 缺）。
+- **配对纪律**: 本 skel 与产品 `libggml-hexagon.so`（L245 对家增强版底＋我方补丁）配对使用；
+  任何一方单独升级需重验 `wire ABI negotiated abi=8` 行（:3990 pairing 闸）。
 - **v79 = 哪台机器**: HTP 架构 v79 = Snapdragon 8 Elite（SM8750）一代，
   对应 k90（M332BF，`ro.soc.model=SM8750`，Android 17）。2026-12-24 k90 首跑
   hexagon 即因本目录只有 v73 而 `failed to open session`（fastrpc 报
