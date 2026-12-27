@@ -4189,7 +4189,7 @@ void ggml_hexagon_session::allocate(const ggml_hexagon_device_config & config) n
         uint32_t pad1;
     };
     static_assert(sizeof(htp_start_pack) == 48, "start wire pack must match vendor 48B");
-    htp_start_pack sp{ this->session_id, 0, this->queue_id, this->n_hvx, opt_nhmx,
+    htp_start_pack sp{ this->session_id, 0, this->queue_id, this->n_hvx, (uint32_t) opt_nhmx,
                        this->vtcm_size, this->max_vmem, (uint32_t) opt_power_mode, 0 };
     remote_arg pra[3] = { { { (void *) &sp, 48 } }, { { nullptr, 0 } }, { { nullptr, 0 } } };
     err = remote_handle64_invoke(this->handle, 0x02010000u, pra);  // 对家 start sc 字面
