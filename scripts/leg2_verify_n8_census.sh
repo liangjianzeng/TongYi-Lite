@@ -22,10 +22,11 @@ probe_port() {  # 双 server 自探（判例：USB 来回换主）
 A="$(probe_port)"
 
 preflight() {
-  local s; s=$($A shell settings get global stay_on_while_plugged_in | tr -d '\r')
-  [ "$s" = "0" ] || { $A shell svc power stayon false; echo "stayon $s -> 0 (trace!)"; }
-  local mem; mem=$($A shell "grep MemAvailable /proc/meminfo" | grep -o '[0-9]*')
-  [ "$mem" -ge 4194304 ] || { echo "MemAvailable ${mem}kB <4GB，休机再跑"; exit 2; }
+  # 五件套机检（L319 判例）＋instrument 实弹验收（L320 空枪判例）
+  "$(dirname "$0")/../tool/k90_precheck.sh" "$K90" || { echo "precheck RED → 禁开工"; exit 2; }
+  local apk; apk=$($A shell pm path com.dgxspark.tongyilite | head -1 | tr -d '\r' | sed 's/package://')
+  [ "$($A shell "unzip -p $apk lib/arm64-v8a/libggml-opencl.so | grep -ac moe-route-audit" | tr -d '\r')" = "1" ] \
+    || { echo "装机包缺 instrument（空枪）→ 先 install -r 真包"; exit 2; }
 }
 
 census_window() {  # $1=window(1|2) $2=round
@@ -35,17 +36,21 @@ census_window() {  # $1=window(1|2) $2=round
     "$MODEL_ID" "$nonce" > /tmp/census_cmd.json
   $A shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
   $A push /tmp/census_cmd.json "$CMD" >/dev/null
-  # ids 区抓取：AUDIT 路由行（ids/expert-hit 族）全量落盘后本地 grep（判例：在线翻主 buffer 必扑空）
-  ( timeout 240 $A logcat -d -v time 2>/dev/null > "$OUT_DIR/raw_w${w}_r${rnd}.log" ) &
+  # ids 区抓取：**logcat -T 0 follow 流**（-d 是生成中快照，半窗判例 L321）落盘后本地 grep
+  $A shell "logcat -c" 2>/dev/null
+  ( timeout 300 $A logcat -v time > "$OUT_DIR/raw_w${w}_r${rnd}.log" 2>/dev/null ) &
   local LP=$!
   for _ in $(seq 1 48); do
     sleep 5
-    $A shell "test -f $ACK" 2>/dev/null | grep -q . && break
+    $A shell "test -f $ACK && cat $ACK" 2>/dev/null | grep -q "$nonce" && break
   done
+  sleep 3   # 尾窗：最后几条 audit 行入盘再收流
   wait $LP 2>/dev/null || true
-  grep -aoE "ids[^)]{0,120}|expert[_ ]?hit[^,;]{0,80}|selected=[a-z]+" "$OUT_DIR/raw_w${w}_r${rnd}.log" \
+  # 抓取模式对 instrument 真源字面量（L321 幻想判据判例：moe-route-audit 行格式 ggml-opencl.cpp:38921）
+  grep -aoE "moe-route-audit: [^\"]*|ids[^)]{0,120}|expert[_ ]?hit[^,;]{0,80}" "$OUT_DIR/raw_w${w}_r${rnd}.log" \
     > "$OUT_DIR/ids_w${w}_r${rnd}.txt" || true
   echo "window=$w round=$rnd ids_lines=$(wc -l < "$OUT_DIR/ids_w${w}_r${rnd}.txt")"
+  [ -s "$OUT_DIR/ids_w${w}_r${rnd}.txt" ] || echo "  WARN: 零行（哑火？）w$w r$rnd"
   $A shell "input keyevent KEYCODE_SLEEP" 2>/dev/null
   sleep 150
 }
