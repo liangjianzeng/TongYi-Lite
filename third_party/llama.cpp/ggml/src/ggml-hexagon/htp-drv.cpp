@@ -199,6 +199,22 @@ HTPDRV_API int remote_handle64_open(const char * name, remote_handle64 * ph) {
 }
 
 HTPDRV_API int remote_handle64_invoke(remote_handle64 h, uint32_t dwScalars, remote_arg * pra) {
+    // [L299 K90 wire dump] 对家 start sc=0x2010000 → REMOTE_SCALARS_LENGTH=3＝pra 3 条目
+    // （buf,fd?），我方 QAIC stub LENGTH=2——wire 级对棺取证：打全部 pra 条目字节。
+    {
+        const uint32_t mid = (dwScalars >> 16) & 0xFF;
+        if (mid >= 1 && mid <= 13) {
+            const uint32_t n = ((dwScalars >> 24) & 0xF) + 1;
+            char hexbuf[3 * 96 + 1];
+            int hp = 0;
+            const unsigned char * p = (const unsigned char *) pra;
+            uint32_t dump_bytes = n * 16 < 96 ? n * 16 : 96;
+            for (uint32_t i = 0; i < dump_bytes && hp + 2 < (int)sizeof(hexbuf); i += 1, hp += 2)
+                hp += snprintf(hexbuf + hp, 3, "%02x", p[i]);
+            hexbuf[hp] = 0;
+            GGML_LOG_INFO("htp-probe wire: mid=%u sc=0x%08x n=%u bytes=[%s]\n", mid, dwScalars, n, hexbuf);
+        }
+    }
     return remote_handle64_invoke_pfn(h, dwScalars, pra);
 }
 
