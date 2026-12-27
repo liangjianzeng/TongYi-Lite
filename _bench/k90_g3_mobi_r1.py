@@ -29,8 +29,7 @@ import hashlib, os, re, subprocess, sys, time
 
 DEV  = os.environ.get("P_DEV", "<redacted-serial>")
 PORT = os.environ.get("P_PORT", "5037")
-APK  = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                   "..", "_probe", "mobi-v0.5.12-debug.apk"))
+APK  = os.environ.get("P_APK", "/home/jianzengliang/MyWork/TongYi-Lite/_probe/mobi-v0.5.12-debug.apk")  # [L277] 容器级 _probe 正位
 SHA  = "fe653b4c21e470ad4571b9b3e1833e91d9ae716c607d411f097ab4e06e0692d0"
 PKG  = "com.mobiinfer.demo"
 ACT  = None  # 起包后从 dumpsys 自取
@@ -48,7 +47,8 @@ def main():
     # 0) 隐私/设备自检
     h = hashlib.sha256(open(APK, "rb").read()).hexdigest()
     assert h == SHA, f"APK sha256 不符: {h[:16]}… 拒跑（隐私/正品闸）"
-    assert "<redacted-serial>" == DEV, "G3 只准 K90（跨代禁抄铁律）"
+    model = sh("getprop ro.product.model").strip()
+    assert model == "M332BF", f"G3 只准 K90（跨代禁抄铁律）：实机={model}"  # [L277] 机型硬核验替代序列号串比（USB/tailscale 双通道通用）
     assert sh("settings get global stay_on_while_plugged_in").strip() == "0", "常亮闸未关，拒跑"
     sh("am force-stop com.tencent.mm")
 
