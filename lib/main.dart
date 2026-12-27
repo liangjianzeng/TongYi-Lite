@@ -1,4 +1,4 @@
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show debugPrint; // [L290] kDebugMode→闸移 measure_cmd，此处唯 debugPrint
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -177,9 +177,10 @@ class TongYiLiteApp extends ConsumerWidget {
             // 之下，轮询 /storage/emulated/0/TongYiLite/measure_cmd.json 执行
             // 「加载模型 + 发一条 prompt」，宿主机 adb 免点击取证（见
             // services/measure_cmd.dart 的判读说明）。
-            // kDebugMode 是编译期常量：release 下这行折叠成与今天逐字一致的
-            // `child ?? const SizedBox.shrink()`，挂件本身也不起 Timer。
-            child: kDebugMode
+            // [L290] 闸升 measureChannelEnabled：debug 常开；release 带
+            // --dart-define=TONGYI_MEASURE_CHANNEL=true 才挂（真判件）。出货 build
+            // 编译期 false＝这行折叠成与今天逐字一致的 `child ?? const SizedBox.shrink()`。
+            child: measureChannelEnabled
                 ? Stack(
                     // passthrough：非定位子节点沿用父级约束（根视图给的是紧约束），
                     // 与今天「MediaQuery 直接套 Navigator」的布局逐像素一致。

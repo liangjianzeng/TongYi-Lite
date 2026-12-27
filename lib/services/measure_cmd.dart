@@ -88,6 +88,13 @@ const Duration _kBusyRetryInterval = Duration(milliseconds: 200);
 
 int _nowMs() => DateTime.now().millisecondsSinceEpoch;
 
+/// [L290] 测量通道总闸：debug 常开；release 经 `--dart-define=TONGYI_MEASURE_CHANNEL=true`
+/// 显式开（真判件专用——release 性能形态下收 measure_cmd 出 t/s，DEBUGGABLE 假说终审
+/// 依赖此道）。出货 build 不带该钮＝编译期 false，与 kDebugMode 原闸逐字等效（tree-shake
+/// 掉 Timer），零行为变化语义不破。
+const bool measureChannelEnabled =
+    kDebugMode || bool.fromEnvironment('TONGYI_MEASURE_CHANNEL');
+
 /// 测量命令轮询挂件（无 UI）。只在 [kDebugMode] 下起表。
 /// [测量口 2026-12-20 verify税山] contextSize 覆盖位：measure_cmd 解析写入，
 /// model_provider 加载路由消费（null=跟随设置）。每轮命令重设，无跨轮残留。
@@ -119,8 +126,8 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
   @override
   void initState() {
     super.initState();
-    // release（含 profile）与非 Android：不建表——这条路径上没有任何 IO。
-    if (!kDebugMode || !Platform.isAndroid) return;
+    // 非 Android / 闸关（出货 release 含 profile）：不建表——这条路径上没有任何 IO。
+    if (!measureChannelEnabled || !Platform.isAndroid) return;
     _timer = Timer.periodic(_kPollInterval, (_) => _poll());
   }
 
