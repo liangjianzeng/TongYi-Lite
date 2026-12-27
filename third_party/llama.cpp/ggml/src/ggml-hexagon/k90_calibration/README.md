@@ -11,3 +11,7 @@ L286）。本目录为**权威副本**：真机构建若改 `HEXAGON_SDK_ROOT` �
   GET_DSP_INFO=2。
 - `remote_rpc_get_uri` **无 session_id 头字段**（对家 w2=48 实证；旧 7 字段版=uri 0xe）。
 - 其余 4 struct datalen 与对家逐一对账（24/8/48/24）。
+
+## L292 追加校准件（同纪律勿回退）
+- dspqueue.h：`dspqueue_t` 真值 **uint64_t**（int32 截断＝export 野 deref SIGSEGV 判例；vendor create 句柄系 64 位指针态）。
+- rpcmem.h：`RPCMEM_DEFAULT_ROOT=25`、`RPCMEM_DEFAULT_FLAGS=CACHED`（对家 host 反汇编 8adbc `mov w0,#0x19/mov w1,#1` 实证；heapid=1 被 vendor 拒＝alloc NULL）。
