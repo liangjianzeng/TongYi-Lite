@@ -6,11 +6,11 @@ set -u
 DEV="${DEV:-<redacted-serial>}"
 SRC="/home/jianzengliang/MyWork/TongYi-Lite/_probe/mobi_model_r1"
 DST="/data/local/tmp/mobi_full/models"
-ADB="adb -s $DEV"
+ADB="adb -P ${P_PORT:-5037} -s $DEV"
 fail=0; pushed=0; skipped=0
 $ADB shell "mkdir -p $DST/experts-htp-tiled" || { echo "DEV 不可达（先跑 runbook 连机段）"; exit 9; }
 while read -r size path; do
-  remote_sz=$($ADB shell "stat -c%s $DST/$path 2>/dev/null" | tr -d '\r[:space:]')
+  remote_sz=$($ADB shell "stat -c%s $DST/$path 2>/dev/null" </dev/null | tr -d '\r[:space:]')
   if [ "$remote_sz" = "$size" ]; then skipped=$((skipped+1)); continue; fi
   ok=0
   for try in 1 2 3; do
@@ -18,11 +18,11 @@ while read -r size path; do
     big=0; [ "$size" -gt 1073741824 ] && big=1
     tgt="$DST/$path"; [ "$big" = 1 ] && tgt="$DST/$path.part"
     mkdir -p "$(dirname "$DST/$path")" 2>/dev/null
-    $ADB shell "mkdir -p $(dirname "$tgt")" >/dev/null 2>&1
-    if $ADB push "$SRC/$path" "$tgt" >/dev/null 2>&1; then
-      rsz=$($ADB shell "stat -c%s $tgt 2>/dev/null" | tr -d '\r[:space:]')
+    $ADB shell "mkdir -p $(dirname "$tgt")" >/dev/null 2>&1 </dev/null
+    if $ADB push "$SRC/$path" "$tgt" >/dev/null 2>&1 </dev/null; then
+      rsz=$($ADB shell "stat -c%s $tgt 2>/dev/null" </dev/null | tr -d '\r[:space:]')
       if [ "$rsz" = "$size" ]; then
-        [ "$big" = 1 ] && $ADB shell "mv '$tgt' '$DST/$path'"
+        [ "$big" = 1 ] && $ADB shell "mv '$tgt' '$DST/$path'" </dev/null
         ok=1; break
       fi
     fi
