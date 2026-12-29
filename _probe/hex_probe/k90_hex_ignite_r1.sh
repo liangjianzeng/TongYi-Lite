@@ -35,6 +35,9 @@ D=$D
 cd \$D
 export LD_LIBRARY_PATH=\$D
 export ADSP_LIBRARY_PATH="\$D;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp"
+# [20261229 点火腿] A17/user build 拒 self-declared unsign (0x14)＝树内 [L268 K90 experiment] 已知；
+# GGML_HEXAGON_UNSIGN_SOFTFAIL=1 降级 WARN+继续（donor std-named skel 或经系统 allowlist 装载）。
+export GGML_HEXAGON_UNSIGN_SOFTFAIL=1
 exec ./hex_probe1 "\$@"
 EOF
 $ADB -s $DEV push /tmp/run_hex_k90.sh $D/ >/dev/null
