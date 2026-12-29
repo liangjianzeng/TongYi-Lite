@@ -13,6 +13,18 @@ extern "C" {
 #include <remote.h>
 #include <dspqueue.h>
 
+/* [L329 构建门判例 2026-12-29] vendor drop（fe20e167 P2）带入类型名
+   dspqueue_error_callback_t（htp-drv.cpp dspqueue_create 包装第 6 参用），
+   而 SDK 6.7.0.0 的 dspqueue.h 只有 dspqueue_callback_t / dspqueue_mdq_callback_t
+   ——drop 后首次全量 native 构建（12-25 APK 早于 drop）才暴露。签名与本地
+   k90_calibration/dspqueue.h shim 逐字节一致，且与 SDK dspqueue_callback_t
+   （queue, AEEResult, context）→ void 为 C++ 同一类型（异名同型）：包装定义
+   与 SDK :492 声明构成重声明而非重载歧义，nullptr 实参调用不受影响。
+   此处补 typedef，零行为变化。 */
+typedef void (*dspqueue_error_callback_t)(dspqueue_t queue,
+                                          AEEResult error,
+                                          void *context);
+
 #if defined(_WIN32) && !defined(__MINGW32__)
 #    ifdef GGML_BACKEND_BUILD
 #        define HTPDRV_API __declspec(dllexport) extern
