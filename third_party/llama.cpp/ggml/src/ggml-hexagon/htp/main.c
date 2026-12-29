@@ -1190,6 +1190,21 @@ AEEResult htp_iface_start(remote_handle64 handle, uint32_t sess_id, uint64_t dsp
         dma_ptr_curr += size_dma_q;
     }
 
+    // 补回丢失的主派发线程 htp_thread_t 束初始化（成员定义见 htp-ctx.h main_th，
+    // 使用处 ssm-scan-ops.c:1492 htp_tensor_read(&ctx->main_th, …)）。
+    // 槽位锚（树内反推）：work-queue.c:39 注释 "worker contexts (0 = main, 1..n_workers = workers)"；
+    // work-queue.c:101 n<=1 时主线程直接跑 &q->context[0].th → 主线程身份 = 槽位 0；
+    // htp_thread_init（htp-thread.h:26-31）按 htp_thread_alloc_id 顺序令 context[i] 得
+    // tid=i、dma_q=&dma[i]、trace=&trace[i] → 主线程 = dma[0] / &trace[0]。
+    // 故 main_th 镜像 context[0]。不走 htp_thread_init()：其原子计数器会把随后
+    // work_queue_init 的 worker tid 整体后移（worker 拿到 dma[1..n_hvx]，n_hvx==n_threads
+    // 时 dma[n_hvx] 越界）。安全性：dma[0]/trace[0] 仅主线程使用（worker 用 context[1..]），
+    // htp_tensor_read 同步 push+flush 无并发；trace[0].max_events 未启用时为 0，
+    // htp_trace_event（htp-trace.h:19）直接返回。
+    ctx->main_th.tid   = 0;
+    ctx->main_th.dma_q = ctx->dma[0];
+    ctx->main_th.trace = &ctx->trace[0];
+
     ctx->ddr_spad_size = HTP_DDR_SPAD_SIZE;
     ctx->ddr_spad_base = memalign(128, ctx->ddr_spad_size);
 

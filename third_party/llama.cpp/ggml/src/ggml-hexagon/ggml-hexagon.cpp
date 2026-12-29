@@ -7574,16 +7574,24 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
                   "please update hexagon_type to match ggml_type");
     static_assert((unsigned int) HTP_TYPE_Q2_0 == (unsigned int) GGML_TYPE_Q2_0,
                   "please update hexagon_type to match ggml_type");
-    /* IQ*_NL assert dropped: placeholder types, see NOTE(landmine) */
-    /* IQ*_NL assert dropped: placeholder types, see NOTE(landmine) */
-    /* IQ*_NL assert dropped: placeholder types, see NOTE(landmine) */
-    /* IQ*_NL assert dropped: placeholder types, see NOTE(landmine) */
-    /* IQ*_NL assert dropped: placeholder types, see NOTE(landmine) */
-    // NOTE(landmine): donor fork pins IQ*_NL at 43..47; our ggml.h reserves them at 44..48
-// (id 43 = F8_E4M3 here). These five quant types are compile-only placeholders: our GGML files
-// never carry them, so they never hit the DSP wire; the donor skel (43..47 table) stays
-// consistent for the types we ship (iq3_xxs/q8_0/... upstream numbering, asserted below).
-// If anyone implements IQ*_NL end-to-end, re-align ggml.h + htp-ops.h HTP_TYPE_* + the skel table.
+    // NOTE(landmine) [RESOLVED 2026-12-29 lead B4]: donor pinned IQ*_NL at 43..47; htp-ops.h
+    // re-aligned to ggml.h truth 44..48 (id 43 = F8_E4M3, ggml.h:262/267-271) and the five
+    // IQ*_NL asserts restored below, plus the F8_E4M3 assert. The five IQ*_NL types remain
+    // compile-only placeholders: our GGML files never carry them, so they never hit the DSP
+    // wire; the renumbering has no live wire impact. The donor skel (43..47 table) stays
+    // consistent for the types we ship (iq3_xxs/q8_0/... upstream numbering).
+    static_assert((unsigned int) HTP_TYPE_IQ2_NL     == (unsigned int) GGML_TYPE_IQ2_NL,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ3_NL     == (unsigned int) GGML_TYPE_IQ3_NL,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ2_NL_G16 == (unsigned int) GGML_TYPE_IQ2_NL_G16,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ3_NL_G16 == (unsigned int) GGML_TYPE_IQ3_NL_G16,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_IQ5_NL_G16 == (unsigned int) GGML_TYPE_IQ5_NL_G16,
+                  "please update hexagon_type to match ggml_type");
+    static_assert((unsigned int) HTP_TYPE_F8_E4M3    == (unsigned int) GGML_TYPE_F8_E4M3,
+                  "please update hexagon_type to match ggml_type");
 static_assert((unsigned int) HTP_TYPE_BF16 == (unsigned int) GGML_TYPE_BF16,
                   "please update hexagon_type to match ggml_type");
 

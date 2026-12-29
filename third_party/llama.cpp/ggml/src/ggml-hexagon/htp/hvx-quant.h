@@ -18,6 +18,10 @@
 #include "ggml-common.h"
 #include "ggml-impl.h"
 
+// 补回丢失的 IQ2/IQ3/IQ5_NL 与 IQ*_NL_G16 块布局/QK 常量（定义处丢失，使用处已提交）。
+// 必须在 ggml-common.h / ggml-impl.h 之后包含（需要 ggml_half 与 static_assert 宏）。
+#include "hex-quant-compat.h"
+
 // Keep out-of-line so outer DMA / per-head loops (set_rows_thread_dma_q8_0_*, rope_set_rows_quant_q8_0)
 // do not hoist HVX mask vectors across DMA calls and spill them to the stack.
 static __attribute__((noinline, unused)) void hvx_quantize_row_q8_0_f32(

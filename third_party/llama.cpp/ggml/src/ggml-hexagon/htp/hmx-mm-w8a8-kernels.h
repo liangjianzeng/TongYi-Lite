@@ -2,6 +2,23 @@
 
 #include "hmx-w8a8-utils.h"
 
+// 补回丢失的 W8A8 HMX K-group 常量（使用处已提交：本头文件 :244/:1571/:2734 等与
+// matmul-hmx-w8a8.c:14/:62；定义处丢失）。推导锚（树内使用处反推）：
+//  - 每 K-tile = 32 个 K 元素：:2634 k_block = n_k_tiles << 5；:1923
+//    tile_dst_base = tile_row_base + (k_start >> 5) * HTP_MM_HMX_TILE_SIZE；
+//    matmul-hmx-w8a8.c:1038 n_k_tiles = k >> 5。
+//  - 恒等式 KGROUP（每组 K 元素数）= KGROUP_TILES（每组 tile 数）× 32：
+//    :2640 k_start = g * KGROUP；:2734 tail_tiles = n_k_tiles - (n_groups-1) * KGROUP_TILES；
+//    :2750 kt_base = g * KGROUP_TILES（tile 索引 = K >> 5）。
+//  - 名字语义 "_2k"（规则 1 允许名字语义作推导源）：满组快路径函数名
+//    quantize_act_superblock_quad_f16_to_u8_sm_2k（:1908）与 rescale_*_weight_superblock_2k
+//    （:235-244）→ 满组 = 2K = 2048 个 K 元素 → KGROUP = 2048，KGROUP_TILES = 2048/32 = 64。
+//  - 佐证：:1937 快路径 for step < KGROUP_TILES/2、off = step*64（fp16 元素）→ 覆盖
+//    KGROUP_TILES/2 × 64 = 2048 = 满组宽度；:2174 kt += 4、:2447 step < KGROUP_TILES/2;
+//    step += 4 均整除；:351 assert(tiles_per_group >= 2 && (tiles_per_group & 1) == 0) 满足。
+#define HTP_MM_HMX_W8A8_KGROUP_TILES 64
+#define HTP_MM_HMX_W8A8_KGROUP       (HTP_MM_HMX_W8A8_KGROUP_TILES * 32)
+
 typedef void (*int_rescale_superblock_fn_t)(
         const uint8_t * restrict src_base,
         uint8_t * restrict dst_wt,

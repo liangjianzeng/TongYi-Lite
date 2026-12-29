@@ -24,12 +24,21 @@ enum htp_data_type {
     HTP_TYPE_F16    = 1,
     HTP_TYPE_Q4_0   = 2,
     HTP_TYPE_Q4_1   = 3,
+    // 补回丢失枚举（使用处已提交：hmx-mm-w8a8-kernels.h:688/:1531-1549 resolve switch、
+    // matmul-hvx.c、matmul-internal.h:180/251）。值锚：ggml/include/ggml.h:225-262 的
+    // GGML_TYPE_* + 本枚举头注释「First set of values must match the ggml_type」契约 +
+    // ggml-hexagon.cpp:7551-7576 static_assert 同步模式。仅新增、不改既有值（线 ABI 不变）。
+    // [已决 2026-12-29 lead B4 裁决] 原 F8_E4M3=43 与占位 IQ2_NL=43 撞号（ggml.h:263-266
+    // landmine）——现按 ggml.h 真值插 F8_E4M3=43，IQ*_NL 占位 43..47 顺移 44..48（见下）。
+    HTP_TYPE_Q5_0   = 6,
+    HTP_TYPE_Q5_1   = 7,
     HTP_TYPE_Q8_0   = 8,
     HTP_TYPE_Q2_K   = 10,
     HTP_TYPE_Q3_K   = 11,
     HTP_TYPE_Q4_K   = 12,
     HTP_TYPE_Q5_K   = 13,
     HTP_TYPE_Q6_K   = 14,
+    HTP_TYPE_IQ2_XXS = 16, // 锚 ggml.h:235 GGML_TYPE_IQ2_XXS = 16（use: matmul-internal.h:180/251）
     HTP_TYPE_IQ3_XXS = 18,
     HTP_TYPE_IQ4_NL = 20,
     HTP_TYPE_I16    = 25,
@@ -37,13 +46,18 @@ enum htp_data_type {
     HTP_TYPE_I64    = 27,
     HTP_TYPE_BF16   = 30,
     HTP_TYPE_MXFP4  = 39,
+    HTP_TYPE_NVFP4  = 40, // 锚 ggml.h:259 GGML_TYPE_NVFP4 = 40（use: resolve switch / matmul-hvx.c）
     HTP_TYPE_Q1_0   = 41,
     HTP_TYPE_Q2_0   = 42,
-    HTP_TYPE_IQ2_NL     = 43,
-    HTP_TYPE_IQ3_NL     = 44,
-    HTP_TYPE_IQ2_NL_G16 = 45,
-    HTP_TYPE_IQ3_NL_G16 = 46,
-    HTP_TYPE_IQ5_NL_G16 = 47,
+    // 锚 ggml/include/ggml.h:262 GGML_TYPE_F8_E4M3=43 + :267-271 IQ*_NL=44..48（lead B4 裁决
+    // 2026-12-29：htp-ops.h 循 ggml.h 真值，donor 43..47 顺移）。五型 IQ*_NL 系编译期占位
+    // （ggml.h:263-266：本仓 GGML 文件从不携带、never hit the wire），顺移无线上 ABI 影响。
+    HTP_TYPE_F8_E4M3 = 43,
+    HTP_TYPE_IQ2_NL     = 44,
+    HTP_TYPE_IQ3_NL     = 45,
+    HTP_TYPE_IQ2_NL_G16 = 46,
+    HTP_TYPE_IQ3_NL_G16 = 47,
+    HTP_TYPE_IQ5_NL_G16 = 48,
 
     HTP_TYPE_INVALID
 };
@@ -152,7 +166,7 @@ enum htp_op_code {
 #define HTP_OP_MAX_INPUTS      10    // aka GGML_MAX_SRCS
 #define HTP_OP_MAX_OUTPUTS     4
 #define HTP_OP_MAX_PARAMS      16    // aka GGML_MAX_OP_PARAMS
-#define HTP_OP_MAX_KERN_PARAMS 32
+#define HTP_OP_MAX_KERN_PARAMS 48  // [B3] 32->48: merged htp_mm_kernel_params = 156B; blob 48x4B = 192B (headroom 36B)
 
 #define HTP_OP_MAX_BUFS        256   // fits 40-layer chunk_paging (~120-200 bufs) in 1 opbatch
 #define HTP_OP_MAX_TENSORS     65534 // must stay under 64K (uint16)
@@ -228,13 +242,21 @@ enum htp_op_flags {
 
 // Wire ABI version for host/skel pairing. Bump whenever *anything* about the
 // host<->skel wire contract changes (IDL methods, opcodes, descriptors, etc.).
-// Version 8: add HTP_TYPE_IQ2_NL_G16 (45), HTP_TYPE_IQ3_NL_G16 (46), HTP_TYPE_IQ5_NL_G16 (47).
+// Version 8: add HTP_TYPE_IQ2_NL_G16 (46), HTP_TYPE_IQ3_NL_G16 (47), HTP_TYPE_IQ5_NL_G16 (48).
 // [L291 K90 CALIBRATED] 8 系 L245 换装期拍脑袋值（当时无 skel 可对账）。真机实证：
 // 对家官方 skel（sha 19555c05）err=0x0 报 7，对家官方 host 反汇编 `cmp w4,#0x7`
 // （8338c）＝vendored 配对 skel 的合同真值 7。NL_G16 三型系我方增量，对家 skel 无
 // 对应实现＝该三型模型运行时单 op 拒（已知边界，现役测试模 lfm3-q4_0/15B-IQ3_XXS
 // 均不触；自构 skel 工具链到位日回 8）。
-#define HTP_IFACE_ABI_VERSION 7
+// [B3 2026-12-29 落刀] abi 7->8：本树自构配对即 v8（可选5 准文）。8 承载：
+// ① htp_mm_kernel_params 合并还原（packed-156；10 员 HEAD 逐字回植＋出处标，
+// HEAD 兼容位、bytes 0-39 与 HEAD 布局逐字节同构）；② kernel_params blob
+// 32->48 员（192B，headroom 36B）；③ host 侧同树镜像同一 matmul-ops.h（单一
+// 真源，无独立 host 镜像定义）；④ flags bit0 ≡ pipeline 同源双写
+// （htp-kparams.cpp 填充侧钉死，单侧写＝runtime 失配）。旧对家 skel（合同真值
+// 7）遇 v8 host＝部署期配对约束：IDL 无 abi RPC、运行期不可探测（main.c 协商
+// 闸休眠，引文见 round10 三件套）。
+#define HTP_IFACE_ABI_VERSION 8
 
 // stop() returns this when compute/queue teardown succeeded but one or more DSP
 // mappings could not be unmapped; the context is kept for a close() retry.

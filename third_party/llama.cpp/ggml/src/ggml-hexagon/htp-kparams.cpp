@@ -924,7 +924,18 @@ static bool htp_kparams_solve_hmx_mm(
 
     kparams->n_hmx              = 1;
     const bool moe_hmx_pipe     = ggml_hexagon_cfg_resolve_moe_hmx_pipeline(opt_moe_hmx_pipeline);
-    kparams->pipeline           = pipeline || (is_matmul_id && moe_hmx_pipe);
+    // [B3 edit-6] flags bit0 ≡ pipeline — single-source dual-write (lead ruling
+    // 2026-12-29). HEAD-lineage skel kernels (matmul-hmx-w8a8.c:1029/1555/2101,
+    // matmul-hmx-f16.c:1218/1936/2490) consume kparams->flags & HTP_MM_FLAG_PIPELINE;
+    // worktree matmul-ops.c consumes kparams->pipeline. HEAD ground truth built a
+    // flags byte once (head htp-kparams.cpp:880-893, bits PIPELINE|FWHT|GROUPED);
+    // the worktree dropped the field and wrote pipeline only. Both members must be
+    // written from this ONE value here; one-side-only write = runtime mismatch.
+    // FWHT/GROUPED bits stay 0 until the product-path fill restores them (tracked
+    // separately); memset in htp_kparams_solve_matmul_impl guarantees the 0 default.
+    const bool mm_pipeline      = pipeline || (is_matmul_id && moe_hmx_pipe);
+    kparams->pipeline           = mm_pipeline ? 1 : 0;
+    kparams->flags              = mm_pipeline ? HTP_MM_FLAG_PIPELINE : 0;
     // Opt-in only, default off: lets the DSP fall back to the legacy serial HMX
     // skeleton for compact Q3_K experts (GGML_HEXAGON_MOE_HMX_SERIAL=1).
     kparams->moe_hmx_serial     = (is_matmul_id && opt_moe_hmx_serial) ? 1 : 0;

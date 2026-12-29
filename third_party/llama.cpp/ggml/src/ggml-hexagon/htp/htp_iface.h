@@ -227,6 +227,63 @@ typedef struct htp_iface_pmu_conf htp_iface_pmu_conf;
 struct htp_iface_pmu_conf {
    uint32 events[8];
 };
+typedef struct htp_iface_slab_table_stats htp_iface_slab_table_stats;
+struct htp_iface_slab_table_stats {
+   uint32 n_slots;
+   uint32 n_local0;
+   uint32 valid_now;
+   uint32 max_slots;
+   uint32 n_weights;
+   uint32 n_local0_1;
+   uint32 reserved;
+   uint32 reserved2;
+   uint64 base0;
+   uint64 base1;
+   uint64 base0_1;
+   uint64 base1_1;
+   uint64 publishes;
+   uint64 releases;
+};
+typedef struct htp_iface_hap_payload htp_iface_hap_payload;
+struct htp_iface_hap_payload {
+   uint32 op;
+   uint32 flags;
+   int32 fd;
+   uint32 seed;
+   uint32 write;
+   int32 status;
+   uint32 aux0;
+   uint32 aux1;
+   uint64 len;
+   uint64 addr;
+   uint64 out_va;
+   uint64 out_pa;
+   uint64 out_len;
+   uint64 out_bad;
+   uint64 heap_bytes_free;
+   uint64 heap_bytes_used;
+   uint64 heap_seg_free;
+   uint64 heap_seg_used;
+};
+typedef struct htp_iface_mmap_counters htp_iface_mmap_counters;
+struct htp_iface_mmap_counters {
+   uint32 live_mmaps;
+   uint32 peak_mmaps;
+   uint32 table_size;
+   uint32 reserved;
+   uint64 live_bytes;
+   uint64 peak_bytes;
+   uint64 mmap_calls;
+   uint64 munmap_calls;
+   uint64 reuse;
+   uint64 defrag;
+   uint64 drop;
+   uint64 full;
+   uint64 fail;
+   uint64 batches;
+   uint64 map_us;
+   uint64 unmap_us;
+};
 /**
     * Opens the handle in the specified domain.  If this is the first
     * handle, this creates the session.  Typically this means opening
@@ -264,85 +321,9 @@ __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_munmap)(remote_handle64 _
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_profiler)(remote_handle64 _h, uint32 mode, const htp_iface_pmu_conf* pmu) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_etm)(remote_handle64 _h, uint32 enable) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_hwinfo)(remote_handle64 _h, uint32* n_threads, uint32* n_hvx, uint32* n_hmx, uint64* vtcm_size) __QAIC_HEADER_ATTRIBUTE;
-/* --- hand-extended (qaic-faithful) from htp_iface.idl appends -----------------
- * Method numbers: capabilities=9, mmap_stats=10, slab_table=11, hap_cmd=12,
- * mmap_extended=13, abi_version=14 (IDL order + 2, per qaic convention; the IDL
- * pins capabilities at its slot). Structures copied verbatim from htp_iface.idl.
- * Regenerate with qaic when the SDK toolchain is available; keep wire-ABI in
- * sync with HTP_IFACE_ABI_VERSION (htp-ops.h) and the skel in libggml-htp-vNN.so.
- */
-#ifndef htp_iface_mmap_counters_DEFINED
-#define htp_iface_mmap_counters_DEFINED
-typedef struct htp_iface_mmap_counters htp_iface_mmap_counters;
-struct htp_iface_mmap_counters {
-    uint32 live_mmaps;
-    uint32 peak_mmaps;
-    uint32 table_size;
-    uint32 reserved;
-    uint64 live_bytes;
-    uint64 peak_bytes;
-    uint64 mmap_calls;
-    uint64 munmap_calls;
-    uint64 reuse;
-    uint64 defrag;
-    uint64 drop;
-    uint64 full;
-    uint64 fail;
-    uint64 batches;
-    uint64 map_us;
-    uint64 unmap_us;
-};
-#endif
-#ifndef htp_iface_slab_table_stats_DEFINED
-#define htp_iface_slab_table_stats_DEFINED
-typedef struct htp_iface_slab_table_stats htp_iface_slab_table_stats;
-struct htp_iface_slab_table_stats {
-    uint32 n_slots;
-    uint32 n_local0;
-    uint32 valid_now;
-    uint32 max_slots;
-    uint32 n_weights;
-    uint32 n_local0_1;
-    uint32 reserved;
-    uint32 reserved2;
-    uint64 base0;
-    uint64 base1;
-    uint64 base0_1;
-    uint64 base1_1;
-    uint64 publishes;
-    uint64 releases;
-};
-#endif
-#ifndef htp_iface_hap_payload_DEFINED
-#define htp_iface_hap_payload_DEFINED
-typedef struct htp_iface_hap_payload htp_iface_hap_payload;
-struct htp_iface_hap_payload {
-    uint32 op;
-    uint32 flags;
-    int32  fd;
-    uint32 seed;
-    uint32 write;
-    int32  status;
-    uint32 aux0;
-    uint32 aux1;
-    uint64 len;
-    uint64 addr;
-    uint64 out_va;
-    uint64 out_pa;
-    uint64 out_len;
-    uint64 out_bad;
-    uint64 heap_bytes_free;
-    uint64 heap_bytes_used;
-    uint64 heap_seg_free;
-    uint64 heap_seg_used;
-};
-#endif
-__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_capabilities)(remote_handle64 _h, uint32* flags) __QAIC_HEADER_ATTRIBUTE;
-__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_mmap_stats)(remote_handle64 _h, htp_iface_mmap_counters* stats) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_slab_table)(remote_handle64 _h, htp_iface_slab_table_stats* stats) __QAIC_HEADER_ATTRIBUTE;
-__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_hap_cmd)(remote_handle64 _h, const htp_iface_hap_payload* cmd, htp_iface_hap_payload* out_cmd) __QAIC_HEADER_ATTRIBUTE;
-__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_mmap_extended)(remote_handle64 _h, uint32 fd, uint64 size) __QAIC_HEADER_ATTRIBUTE;
-__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_abi_version)(remote_handle64 _h, uint32* abi_version) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_hap_cmd)(remote_handle64 _h, const htp_iface_hap_payload* cmd, htp_iface_hap_payload* resp) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_mmap_stats)(remote_handle64 _h, htp_iface_mmap_counters* stats) __QAIC_HEADER_ATTRIBUTE;
 #ifndef htp_iface_URI
 #define htp_iface_URI "file:///libhtp_iface_skel.so?htp_iface_skel_handle_invoke&_modver=1.0"
 #endif /*htp_iface_URI*/

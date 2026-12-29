@@ -1,6 +1,7 @@
 #ifndef HTP_CTX_H
 #define HTP_CTX_H
 
+#include "dma-proxy.h"
 #include "dma-queue.h"
 #include "hmx-queue.h"
 #include "htp-dcache.h"
@@ -19,6 +20,14 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+
+// dma_proxy_t = struct dma_proxy_s *（完整定义在 dma-proxy.h:36/53）。htp_context 仅持句柄指针。
+// 2026-12-29 Stage 2：恢复 HEAD 的 #include "dma-proxy.h"（HEAD htp-ctx.h:4 首枚 include）。
+// 原注释"不引入以免 qurt_futex.h 等 DSP 专用头进 host"的前提已验证不成立：本头 39 个 include 点
+// 全为 skel 侧（.c ＋ matmul-internal.h:22/htp-fence.h:11/slab-registry.h:6/hap-va-probe.h:19），
+// host .cpp 链零达。dma_proxy_push/pop（dma-proxy.h:64/:88）＋ ctx->dma_proxy 成员引用的 14 个
+// 错误（matmul-hmx-w8a8.c ×14）由本 include 修复。前置声明保留（与 include 共存无害）。
+struct dma_proxy_s;
 
 #ifndef HTP_MAX_NTHREADS
 #define HTP_MAX_NTHREADS 10
@@ -136,6 +145,13 @@ struct htp_context {
     work_queue_t           hvx_queue;
     hmx_queue_t            hmx_queue;
 
+    // 补回丢失成员：DMA 预取代理句柄（使用处 matmul-hmx-w8a8.c:717/753/933/958/1300/1327/
+    // 1791/1853/2397/2434 把 ctx->dma_proxy 传入 dma_proxy_push/pop）。dma_proxy_t 即
+    // struct dma_proxy_s *（dma-proxy.h:53），此处用前置声明的指针类型，语义同 dma_proxy_t。
+    // skel 内部成员（host .cpp 不引用 htp_context / dma_proxy）。初始化在丢失的 skel 启动路径
+    // （Stage 2 恢复），此处仅补声明消成员访问错。
+    struct dma_proxy_s *   dma_proxy;
+
     uint32_t               n_threads;
     uint32_t               n_hvx;
     struct fastdiv_values  n_hvx_div;
@@ -193,6 +209,12 @@ struct htp_context {
     struct htp_ops_context octx;
 
     qurt_thread_t          main_thread;
+    // 主派发线程的 htp_thread_t 束（tid/dma_q/trace），供 op 处理线程直接做
+    // DMA/标量读取（如 ssm-scan-ops.c:1492 htp_tensor_read(&ctx->main_th, …)）。
+    // 成员名/类型由使用处反推：htp_tensor_read 首参为 const htp_thread_t *，
+    // 调用形如 &octx->ctx->main_th → 必为 struct htp_context 的 htp_thread_t 值成员。
+    // 初始化见 main.c htp_iface_start（镜像 hvx work-queue 的 context[0] = 主线程槽位）。
+    htp_thread_t           main_th;
     void *                 main_stack;
     atomic_bool            killed;
     size_t                 footprint;

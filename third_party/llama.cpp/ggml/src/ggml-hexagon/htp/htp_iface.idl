@@ -10,6 +10,71 @@ struct htp_iface_pmu_conf {
     uint32 events[8];
 };
 
+// [20261229 IDL extension] slab-table stats + HAP probe payload.
+// Wire layout pinned by usage sites: host ggml-hexagon.cpp :6516/:6722-7138 and
+// skel htp/main.c :1419/:1444 (_Static_assert sizeof(htp_hap_cmd)==sizeof(payload))
+// /hap-va-probe.h :54 struct htp_hap_cmd. Field order = wire order, do not reorder.
+struct htp_iface_slab_table_stats {
+    uint32 n_slots;
+    uint32 n_local0;
+    uint32 valid_now;
+    uint32 max_slots;
+    uint32 n_weights;
+    uint32 n_local0_1;
+    uint32 reserved;
+    uint32 reserved2;
+    uint64 base0;
+    uint64 base1;
+    uint64 base0_1;
+    uint64 base1_1;
+    uint64 publishes;
+    uint64 releases;
+};
+
+struct htp_iface_hap_payload {
+    uint32 op;
+    uint32 flags;
+    int32 fd;
+    uint32 seed;
+    uint32 write;
+    int32 status;
+    uint32 aux0;
+    uint32 aux1;
+    uint64 len;
+    uint64 addr;
+    uint64 out_va;
+    uint64 out_pa;
+    uint64 out_len;
+    uint64 out_bad;
+    uint64 heap_bytes_free;
+    uint64 heap_bytes_used;
+    uint64 heap_seg_free;
+    uint64 heap_seg_used;
+};
+
+// [20261229 IDL extension] mmap table telemetry query (DSP-side slot occupancy).
+// Wire layout pinned by usage sites: host ggml-hexagon.cpp :169-188 (p1a_dsp_mmap_json)
+// and skel htp/main.c :1401-1432 (htp_iface_mmap_stats). Field order = wire order,
+// mirrors struct htp_mmap_stats (htp-mmap-stats.h :23-40) 1:1; do not reorder.
+struct htp_iface_mmap_counters {
+    uint32 live_mmaps;
+    uint32 peak_mmaps;
+    uint32 table_size;
+    uint32 reserved;
+    uint64 live_bytes;
+    uint64 peak_bytes;
+    uint64 mmap_calls;
+    uint64 munmap_calls;
+    uint64 reuse;
+    uint64 defrag;
+    uint64 drop;
+    uint64 full;
+    uint64 fail;
+    uint64 batches;
+    uint64 map_us;
+    uint64 unmap_us;
+};
+
 interface htp_iface : remote_handle64 {
     AEEResult start(in uint32 sess_id, in uint64 dsp_queue_id, in uint32 n_hvx, in uint32 n_hmx, in uint64 vtcm_size, in uint64 max_vmem, in uint32 power_mode);
     AEEResult stop();
@@ -18,6 +83,9 @@ interface htp_iface : remote_handle64 {
     AEEResult profiler(in uint32 mode, in htp_iface_pmu_conf pmu);
     AEEResult etm(in uint32 enable);
     AEEResult hwinfo(rout uint32 n_threads, rout uint32 n_hvx, rout uint32 n_hmx, rout uint64 vtcm_size);
+    AEEResult slab_table(rout htp_iface_slab_table_stats stats);
+    AEEResult hap_cmd(in htp_iface_hap_payload cmd, rout htp_iface_hap_payload resp);
+    AEEResult mmap_stats(rout htp_iface_mmap_counters stats);
 };
 
 #endif /* HTP_IDL */

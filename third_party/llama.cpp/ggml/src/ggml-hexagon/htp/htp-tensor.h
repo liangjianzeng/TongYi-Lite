@@ -7,6 +7,13 @@
 #include "hex-bitmap.h"
 #include "hex-common.h"
 #include "hex-fastdiv.h"
+// htp_tensor_read() 原型需要 htp_thread_t（定义在 htp-thread.h）。
+// htp-tensor.c 自身只经 dma-copy.h 间接拿到部分类型，htp_thread_t 此前并不可见。
+#include "htp-thread.h"
+
+// 补回丢失的声明：定义处 htp-tensor.c:21（extern 非 static），声明头丢失，
+// 使用处 ssm-scan-ops.c:1492。签名逐字取自定义处。
+size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, const struct htp_tensor * src);
 
 #define HTP_TENSOR_MDEV_LINE_SIZE   128
 
@@ -20,11 +27,27 @@
 #define HTP_TENSOR_TILE_N_ROWS      32
 
 #define HTP_TENSOR_TILE_SIZE_F16    2048
+#define HTP_TENSOR_TILE_SIZE_F8_E4M3 1024
 #define HTP_TENSOR_TILE_SIZE_Q4_0   576
 #define HTP_TENSOR_TILE_SIZE_Q4_1   640
+#define HTP_TENSOR_TILE_SIZE_Q5_0   704
+#define HTP_TENSOR_TILE_SIZE_Q5_1   768
 #define HTP_TENSOR_TILE_SIZE_Q8_0   1088
 #define HTP_TENSOR_TILE_SIZE_IQ4_NL 576
 #define HTP_TENSOR_TILE_SIZE_MXFP4  544
+#define HTP_TENSOR_TILE_SIZE_NVFP4  576
+#define HTP_TENSOR_TILE_SIZE_IQ2_XXS    264
+#define HTP_TENSOR_TILE_SCRATCH_IQ2_XXS 256
+#define HTP_IQ2XXS_NIBBLE_BYTES         128   // 16 words for vlut16, padded to a vector
+#define HTP_IQ2XXS_GRID_BYTES           512   // 256 entries x 8 elements x 2-bit magnitude code
+#define HTP_IQ2XXS_TABLE_BYTES          (HTP_IQ2XXS_NIBBLE_BYTES + HTP_IQ2XXS_GRID_BYTES)
+#define HTP_IQ2XXS_LANE_OFF_BYTES       128   // per-lane copy offsets for grid gathers, one vector
+#define HTP_IQ2XXS_GRID_COPIES          16    // gather lane h reads copy (h % 16) to spread bank conflicts
+#define HTP_IQ2XXS_GRID_SKEW            4     // bank skew between copies
+#define HTP_IQ2XXS_GRID_STRIDE          (HTP_IQ2XXS_GRID_BYTES + HTP_IQ2XXS_GRID_SKEW)
+#define HTP_IQ2XXS_GRID_REGION          (HTP_IQ2XXS_GRID_COPIES * HTP_IQ2XXS_GRID_STRIDE)
+#define HTP_IQ2XXS_GRID_OFF             (HTP_IQ2XXS_NIBBLE_BYTES + HTP_IQ2XXS_LANE_OFF_BYTES)
+#define HTP_IQ2XXS_LUT_BYTES            ((HTP_IQ2XXS_GRID_OFF + HTP_IQ2XXS_GRID_REGION + 127) & ~127)
 #define HTP_TENSOR_TILE_SIZE_Q4_K   640
 #define HTP_TENSOR_TILE_SIZE_Q5_K   768
 #define HTP_TENSOR_TILE_SIZE_Q6_K   896
@@ -160,6 +183,8 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
         case HTP_TYPE_IQ3_XXS: return HTP_TENSOR_TILE_SIZE_IQ3_XXS;
         case HTP_TYPE_IQ4_NL:  return HTP_TENSOR_TILE_SIZE_IQ4_NL;
         case HTP_TYPE_Q4_1:   return HTP_TENSOR_TILE_SIZE_Q4_1;
+        case HTP_TYPE_Q5_0:   return HTP_TENSOR_TILE_SIZE_Q5_0;
+        case HTP_TYPE_Q5_1:   return HTP_TENSOR_TILE_SIZE_Q5_1;
         case HTP_TYPE_Q4_K:   return HTP_TENSOR_TILE_SIZE_Q4_K;
         case HTP_TYPE_Q8_0:   return HTP_TENSOR_TILE_SIZE_Q8_0;
         case HTP_TYPE_Q5_K:   return HTP_TENSOR_TILE_SIZE_Q5_K;
@@ -174,7 +199,10 @@ static inline uint32_t htp_tensor_get_tile_size(int type) {
         case HTP_TYPE_IQ3_NL_G16: return HTP_TENSOR_TILE_SIZE_IQ3_NL_G16;
         case HTP_TYPE_IQ5_NL_G16: return HTP_TENSOR_TILE_SIZE_IQ5_NL_G16;
         case HTP_TYPE_MXFP4:  return HTP_TENSOR_TILE_SIZE_MXFP4;
+        case HTP_TYPE_NVFP4:  return HTP_TENSOR_TILE_SIZE_NVFP4;
+        case HTP_TYPE_IQ2_XXS: return HTP_TENSOR_TILE_SIZE_IQ2_XXS;
         case HTP_TYPE_F16:    return HTP_TENSOR_TILE_SIZE_F16;
+        case HTP_TYPE_F8_E4M3: return HTP_TENSOR_TILE_SIZE_F8_E4M3;
         default:              return 0;
     }
 }
@@ -193,7 +221,9 @@ static inline uint32_t htp_tensor_get_tile_k(int type) {
 }
 
 static inline uint32_t htp_tensor_get_tile_padded_size(int type) {
-    return (htp_tensor_get_tile_size(type) + 127u) & ~127u;
+    // IQ2_XXS: the last 256 B of the padded tile are the vgather scratch of its vec-dot
+    const uint32_t scratch = (type == HTP_TYPE_IQ2_XXS) ? HTP_TENSOR_TILE_SCRATCH_IQ2_XXS : 0u;
+    return (htp_tensor_get_tile_size(type) + scratch + 127u) & ~127u;
 }
 
 static inline bool htp_tensor_is_tiled(const struct htp_tensor * t) {
@@ -205,11 +235,16 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_F32:    return ne00 * 4;
         case HTP_TYPE_F16:
         case HTP_TYPE_BF16:   return ne00 * 2;
+        case HTP_TYPE_F8_E4M3: return ne00;
         case HTP_TYPE_Q8_0:   return (ne00 / 32) * 34;
         case HTP_TYPE_Q4_0:
         case HTP_TYPE_IQ4_NL: return (ne00 / 32) * 18;
         case HTP_TYPE_Q4_1:   return (ne00 / 32) * 20;
+        case HTP_TYPE_Q5_0:   return (ne00 / 32) * 22;
+        case HTP_TYPE_Q5_1:   return (ne00 / 32) * 24;
         case HTP_TYPE_MXFP4:  return (ne00 / 32) * 17;
+        case HTP_TYPE_NVFP4:  return (ne00 / 64) * 36;
+        case HTP_TYPE_IQ2_XXS: return (ne00 / 256) * 66;
         case HTP_TYPE_Q2_K:   return (ne00 / 256) * 84;
         case HTP_TYPE_Q2_0:   return (ne00 / 64) * 18;
         case HTP_TYPE_IQ2_NL:     return (ne00 / 32) * 10;
@@ -227,6 +262,17 @@ static inline uint32_t htp_tensor_get_row_size(int type, uint32_t ne00) {
         case HTP_TYPE_I64:    return ne00 * 8;
         default:              return 0;
     }
+}
+
+// 补回丢失的定义：张量总字节数 = 行宽 × 行数。
+// 推导锚（树内使用处反推）：
+//  - htp-tensor.c:34-41 htp_tensor_read 内部 total_bytes =
+//    htp_tensor_get_row_size(type, ne0) * ne1 * ne2 * ne3，且要求 dst_size >= total_bytes；
+//  - 使用处 ssm-scan-ops.c:1487-1492：ids_bytes = hex_round_up(htp_tensor_nbytes(ids), 128)
+//    作为 htp_tensor_read 的 dst_size，故 htp_tensor_nbytes 必等于上述 total_bytes
+//    （round_up(…,128) >= total_bytes 时读取才成功）。
+static inline size_t htp_tensor_nbytes(const struct htp_tensor * t) {
+    return (size_t) htp_tensor_get_row_size(t->type, t->ne[0]) * t->ne[1] * t->ne[2] * t->ne[3];
 }
 
 #endif // HTP_TENSOR_H

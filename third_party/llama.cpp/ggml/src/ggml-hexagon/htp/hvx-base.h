@@ -301,6 +301,75 @@ static inline HVX_Vector hvx_vec_mul_f32_f32(HVX_Vector a, HVX_Vector b) {
 
 #endif // __HVX_ARCH__ < 79
 
+// ---------------------------------------------------------------------------
+// [20261229 skel2 B1] Recovery of six missing HVX helpers (A-line matmul
+// subsystem; definitions existed only in the pre-d53d160ae worktree). Every
+// body is reconstructed from in-tree anchors only (no guessed values); each
+// anchor is cited. Placement: hvx-base.h is on the include chain of all failing
+// TUs (matmul-hmx-w8a8.c via hmx-w8a8-utils.h->hvx-utils.h; matmul-hmx-f16.c
+// via hmx-utils.h:7; matmul-hvx.c via sibling-helper compile evidence), and the
+// helpers these mirror (hvx_vec_f32_to_f16, hvx_vec_mul_f32_f32, hvx_vmem) live here.
+// ---------------------------------------------------------------------------
+
+// f32 (Vsf) -> qf32. Anchor: hvx_vec_f32_to_f16_shuff above (:149-159) performs the
+// identical Vsf->qf32 step. Usage: hmx-w8a8-utils.h:75, hmx-fa-w8a8-kernels.h:552.
+static inline HVX_Vector hvx_vec_f32_to_qf32(HVX_Vector v) {
+#if __HVX_ARCH__ >= 81
+    return Q6_Vqf32_equals_Vsf(v);
+#else
+    return Q6_Vqf32_vadd_VsfVsf(v, Q6_V_vzero());
+#endif
+}
+
+// qf32 -> i32, round-to-nearest. Anchor: Q6_Vw_equals_Vsf rounds to nearest
+// (dsv4-hc-ops.c:155); qf32->int chain Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(v)) is the
+// codebase pattern (unary-ops.c:998, dsv4-hc-ops.c:180-183). Usage: hmx-w8a8-utils.h:93.
+static inline HVX_Vector hvx_vec_i32_from_qf32_rnd(HVX_Vector v_qf) {
+    return Q6_Vw_equals_Vsf(Q6_Vsf_equals_Vqf32(v_qf));
+}
+
+// qf32/Vsf vector * fp32 scalar carried as a uint32_t bit pattern. Anchor:
+// hmx-fa-w8a8-kernels.h:538-541 (uint32_t da0..da3) + :557-560 (result feeds
+// Q6_Vqf32_vmpy_Vqf32Vqf32). Broadcast bits, multiply via hvx_vec_mul_f32_f32 above.
+// FLAG(lead): assumes uint32_t holds IEEE-754 fp32 bits (name "sf_scalar"); if da is
+// fixed-point a conversion is required. E2E numeric gate — assumption pending E2E
+// numeric verification (lead ruling 2026-12-29: retain as-is, verify at first E2E run).
+static inline HVX_Vector hvx_vec_qf32_mul_sf_scalar(HVX_Vector v, uint32_t sf_bits) {
+    return hvx_vec_mul_f32_f32(v, Q6_V_vsplat_R(sf_bits));
+}
+
+// f32 pair -> f16, saturating to the f16 range before conversion (prevents bias/scale
+// output overflow to inf). Clamp anchors: vf16_max=65504.0f / vf16_min=-65504.0f and the
+// Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v,min),max) idiom on the f16 path
+// (gated-delta-net-ops.c:830-831/916-917/1060-1061). Base = hvx_vec_f32_to_f16 (dealt,
+// :161): both consumers are LINEAR output stores (hmx-mm-w8a8-kernels.h:3185-3188,
+// hmx-mm-f16-kernels.h:1114-1115) which use the dealt form everywhere else.
+// FLAG(lead): an HMX tile-path consumer would want hvx_vec_f32_to_f16_shuff instead.
+static inline HVX_Vector hvx_vec_f32_to_f16_clamped(HVX_Vector v0, HVX_Vector v1) {
+    const HVX_Vector f16_min = hvx_vec_splat_f32(-65504.0f);
+    const HVX_Vector f16_max = hvx_vec_splat_f32(65504.0f);
+    v0 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v0, f16_min), f16_max);
+    v1 = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(v1, f16_min), f16_max);
+    return hvx_vec_f32_to_f16(v0, v1);
+}
+
+// IEEE-754 f32 multiply (round-to-nearest, non-contracted). Anchor: HVX_OP_MUL_F32
+// (hvx-arith.h:45/51), byte-identical to hvx_vec_mul_f32_f32 above. No in-tree anchor
+// distinguishes _ieee from the plain form. FLAG(lead): if a fast/approx plain form is
+// intended on __HVX_ARCH__<79, adjudicate; currently delegates to hvx_vec_mul_f32_f32.
+static inline HVX_Vector hvx_vec_mul_f32_f32_ieee(HVX_Vector a, HVX_Vector b) {
+    return hvx_vec_mul_f32_f32(a, b);
+}
+
+// Non-temporal aligned full-128B vector store. Anchor: paired with HMX_STORE_VEC_u /
+// HMX_INT_STORE_VEC_u (plain unaligned, hmx-mm-f16-kernels.h:1102, hmx-mm-w8a8-kernels.h:
+// 3178); the "_nt" sibling targets write-combining output. 2-arg signature from
+// HMX_STORE_VEC_nt / HMX_INT_STORE_VEC_nt macros (:1101 / :3177 callers). Body = aligned
+// HVX_Vector store via hvx_vmem (:12); NT-ness is a destination-memory property.
+static inline void hvx_vmem_store_nt(void * dst, HVX_Vector v) {
+    hvx_vmem(dst) = v;
+}
+
 static inline HVX_Vector hvx_vec_load_act_tile(const uint8_t * y_q, uint32_t kt, HVX_Vector * v_act_all) {
     if (kt % 4 == 0) {
         *v_act_all = hvx_vmem(y_q + kt * 32);

@@ -272,18 +272,18 @@ struct Interface {
 #define __QAIC_SLIM_EXPORT
 #endif
 
-static const Type types[2];
-static const Type* const typeArrays[1] = {&(types[0])};
-static const StructType structTypes[1] = {{0x1,&(typeArrays[0]),0x20,0x0,0x20,0x4,0x1,0x4}};
-static const Type types[2] = {{0x20,{{(const uintptr_t)&(types[1]),(const uintptr_t)0x8}}, 8,0x4},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4}};
-static const Parameter parameters[8] = {{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)0x0,0}}, 4,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),3,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,0,0},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8,0,0},{0x20,{{(const uintptr_t)&(structTypes[0]),0}}, 6,0x4,0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,3,0},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8,3,0}};
-static const Parameter* const parameterArrays[16] = {(&(parameters[3])),(&(parameters[4])),(&(parameters[3])),(&(parameters[3])),(&(parameters[4])),(&(parameters[4])),(&(parameters[3])),(&(parameters[6])),(&(parameters[6])),(&(parameters[6])),(&(parameters[7])),(&(parameters[3])),(&(parameters[5])),(&(parameters[0])),(&(parameters[1])),(&(parameters[2]))};
-static const Method methods[8] = {{REMOTE_SCALARS_MAKEX(0,0,0x2,0x0,0x0,0x1),0x4,0x0,2,2,(&(parameterArrays[13])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x0,0x1,0x0),0x0,0x0,1,1,(&(parameterArrays[15])),0x1,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x2c,0x0,13,7,(&(parameterArrays[0])),0x8,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x0,0x0,0x0),0x0,0x0,0,0,0,0x0,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x10,0x0,4,2,(&(parameterArrays[0])),0x8,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x4,0x0,1,1,(&(parameterArrays[0])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x24,0x0,2,2,(&(parameterArrays[11])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x1,0x0,0x0),0x0,0x18,4,4,(&(parameterArrays[7])),0x1,0x8}};
-static const Method* const methodArrays[9] = {&(methods[0]),&(methods[1]),&(methods[2]),&(methods[3]),&(methods[4]),&(methods[5]),&(methods[6]),&(methods[5]),&(methods[7])};
-static const char strings[155] = "dsp_queue_id\0power_mode\0n_threads\0vtcm_size\0profiler\0max_vmem\0sess_id\0hwinfo\0enable\0events\0munmap\0n_hmx\0n_hvx\0start\0close\0mmap\0stop\0open\0etm\0pmu\0uri\0fd\0h\0";
-static const uint16_t methodStrings[30] = {110,62,0,104,98,34,53,13,70,24,104,98,34,44,19,141,84,122,149,39,132,145,152,137,77,91,149,116,152,127};
-static const uint16_t methodStringsArrays[9] = {20,27,0,29,17,25,13,23,8};
-__QAIC_SLIM_EXPORT const Interface __QAIC_SLIM(htp_iface_slim) = {9,&(methodArrays[0]),0,0,&(methodStringsArrays [0]),methodStrings,strings};
+static const Type types[4];
+static const Type* const typeArrays[49] = {&(types[1]),&(types[1]),&(types[3]),&(types[1]),&(types[1]),&(types[3]),&(types[1]),&(types[1]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[1]),&(types[1]),&(types[1]),&(types[1]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[1]),&(types[1]),&(types[1]),&(types[1]),&(types[1]),&(types[1]),&(types[1]),&(types[1]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[2]),&(types[0])};
+static const StructType structTypes[4] = {{0x1,&(typeArrays[48]),0x20,0x0,0x20,0x4,0x1,0x4},{0xe,&(typeArrays[34]),0x50,0x0,0x50,0x8,0x1,0x8},{0x12,&(typeArrays[0]),0x70,0x0,0x70,0x8,0x1,0x8},{0x10,&(typeArrays[18]),0x70,0x0,0x70,0x8,0x1,0x8}};
+static const Type types[4] = {{0x20,{{(const uintptr_t)&(types[1]),(const uintptr_t)0x8}}, 8,0x4},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4}};
+static const Parameter parameters[12] = {{SLIM_IFPTR32(0x8,0x10),{{(const uintptr_t)0x0,0}}, 4,SLIM_IFPTR32(0x4,0x8),0,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),3,0},{SLIM_IFPTR32(0x4,0x8),{{(const uintptr_t)0xdeadc0de,(const uintptr_t)0}}, 0,SLIM_IFPTR32(0x4,0x8),0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,0,0},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8,0,0},{0x20,{{(const uintptr_t)&(structTypes[0]),0}}, 6,0x4,0,0},{0x4,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x4,3,0},{0x8,{{(const uintptr_t)0,(const uintptr_t)1}}, 2,0x8,3,0},{0x50,{{(const uintptr_t)&(structTypes[1]),0}}, 6,0x8,3,0},{0x70,{{(const uintptr_t)&(structTypes[2]),0}}, 6,0x8,0,0},{0x70,{{(const uintptr_t)&(structTypes[2]),0}}, 6,0x8,3,0},{0x70,{{(const uintptr_t)&(structTypes[3]),0}}, 6,0x8,3,0}};
+static const Parameter* const parameterArrays[20] = {(&(parameters[3])),(&(parameters[4])),(&(parameters[3])),(&(parameters[3])),(&(parameters[4])),(&(parameters[4])),(&(parameters[3])),(&(parameters[6])),(&(parameters[6])),(&(parameters[6])),(&(parameters[7])),(&(parameters[9])),(&(parameters[10])),(&(parameters[3])),(&(parameters[5])),(&(parameters[0])),(&(parameters[1])),(&(parameters[11])),(&(parameters[8])),(&(parameters[2]))};
+static const Method methods[11] = {{REMOTE_SCALARS_MAKEX(0,0,0x2,0x0,0x0,0x1),0x4,0x0,2,2,(&(parameterArrays[15])),0x4,0x1},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x0,0x1,0x0),0x0,0x0,1,1,(&(parameterArrays[19])),0x1,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x2c,0x0,13,7,(&(parameterArrays[0])),0x8,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x0,0x0,0x0),0x0,0x0,0,0,0,0x0,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x10,0x0,4,2,(&(parameterArrays[0])),0x8,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x4,0x0,1,1,(&(parameterArrays[0])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x0,0x0,0x0),0x24,0x0,2,2,(&(parameterArrays[13])),0x4,0x0},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x1,0x0,0x0),0x0,0x18,4,4,(&(parameterArrays[7])),0x1,0x8},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x1,0x0,0x0),0x0,0x50,1,1,(&(parameterArrays[18])),0x1,0x8},{REMOTE_SCALARS_MAKEX(0,0,0x1,0x1,0x0,0x0),0x70,0x70,2,2,(&(parameterArrays[11])),0x8,0x8},{REMOTE_SCALARS_MAKEX(0,0,0x0,0x1,0x0,0x0),0x0,0x70,1,1,(&(parameterArrays[17])),0x1,0x8}};
+static const Method* const methodArrays[12] = {&(methods[0]),&(methods[1]),&(methods[2]),&(methods[3]),&(methods[4]),&(methods[5]),&(methods[6]),&(methods[5]),&(methods[7]),&(methods[8]),&(methods[9]),&(methods[10])};
+static const char strings[567] = "heap_bytes_used\0heap_bytes_free\0heap_seg_used\0heap_seg_free\0munmap_calls\0dsp_queue_id\0mmap_calls\0peak_bytes\0live_bytes\0table_size\0peak_mmaps\0live_mmaps\0mmap_stats\0n_local0_1\0slab_table\0power_mode\0publishes\0reserved2\0n_weights\0max_slots\0valid_now\0n_threads\0vtcm_size\0unmap_us\0releases\0reserved\0n_local0\0profiler\0max_vmem\0batches\0out_bad\0out_len\0hap_cmd\0base1_1\0base0_1\0n_slots\0sess_id\0defrag\0out_pa\0out_va\0status\0hwinfo\0enable\0events\0munmap\0reuse\0write\0flags\0base1\0base0\0n_hmx\0n_hvx\0start\0close\0fail\0full\0drop\0resp\0addr\0aux1\0aux0\0seed\0mmap\0stop\0open\0etm\0pmu\0uri\0fd\0h\0";
+static const uint16_t methodStrings[103] = {344,348,506,452,561,529,446,405,524,519,340,514,398,391,336,328,16,0,46,32,509,506,452,561,529,446,405,524,519,340,514,398,391,336,328,16,0,46,32,152,157,141,130,119,284,108,97,86,60,440,384,504,499,494,320,268,266,174,157,368,293,236,226,216,163,284,206,464,458,360,352,196,275,482,376,73,476,470,256,311,185,412,246,476,470,256,302,191,553,426,534,561,125,544,557,564,549,419,433,561,488,564,539};
+static const uint16_t methodStringsArrays[12] = {93,100,73,102,90,98,86,96,81,57,0,39};
+__QAIC_SLIM_EXPORT const Interface __QAIC_SLIM(htp_iface_slim) = {12,&(methodArrays[0]),0,0,&(methodStringsArrays [0]),methodStrings,strings};
 #endif //_HTP_IFACE_SLIM_H
 
 
@@ -408,76 +408,69 @@ static __inline int _stub_method_5(remote_handle64 _handle, uint32_t _mid, uint3
    return _nErr;
 }
 __QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_hwinfo)(remote_handle64 _handle, uint32* n_threads, uint32* n_hvx, uint32* n_hmx, uint64* vtcm_size) __QAIC_STUB_ATTRIBUTE {
-    uint32_t _mid = 8;
-    return _stub_method_5(_handle, _mid, (uint32_t*)n_threads, (uint32_t*)n_hvx, (uint32_t*)n_hmx, (uint64_t*)vtcm_size);
+   uint32_t _mid = 8;
+   return _stub_method_5(_handle, _mid, (uint32_t*)n_threads, (uint32_t*)n_hvx, (uint32_t*)n_hmx, (uint64_t*)vtcm_size);
 }
-/* --- hand-extended (qaic-faithful) stubs for htp_iface.idl appends.
- * Method ids pinned: capabilities=9, mmap_stats=10, slab_table=11, hap_cmd=12,
- * mmap_extended=13, abi_version=14. Mirror of htp_iface.h declarations;
- * regenerate with qaic when the Hexagon SDK toolchain is available.
- */
-static __inline int _stub_method_6(remote_handle64 _handle, uint32_t _mid, uint32_t _rout0[1]) {
-    int _numIn[1] = {0};
-    remote_arg _pra[1] = {0};
-    uint64_t _primROut[1]= {0};
-    int _nErr = 0;
-    _numIn[0] = 0;
-    _pra[(_numIn[0] + 0)].buf.pv = (void*)_primROut;
-    _pra[(_numIn[0] + 0)].buf.nLen = sizeof(_primROut);
-    _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _pra));
-    _COPY(_rout0, 0, _primROut, 0, 4);
-    _CATCH_FARF(_nErr) {
-       _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _mid, __func__);
-    }
-    return _nErr;
-}
-__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_capabilities)(remote_handle64 _handle, uint32* flags) __QAIC_STUB_ATTRIBUTE {
-    uint32_t _mid = 9;
-    return _stub_method_6(_handle, _mid, (uint32_t*)flags);
-}
-static __inline int _stub_method_7(remote_handle64 _handle, uint32_t _mid, void* _routBuf, size_t _routLen) {
-    remote_arg _pra[1] = {0};
-    int _nErr = 0;
-    _pra[0].buf.pv = _routBuf;
-    _pra[0].buf.nLen = _routLen;
-    _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _pra));
-    _CATCH_FARF(_nErr) {
-       _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _mid, __func__);
-    }
-    return _nErr;
-}
-__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_mmap_stats)(remote_handle64 _handle, htp_iface_mmap_counters* stats) __QAIC_STUB_ATTRIBUTE {
-    uint32_t _mid = 10;
-    return _stub_method_7(_handle, _mid, (void*)stats, sizeof(htp_iface_mmap_counters));
+static __inline int _stub_method_6(remote_handle64 _handle, uint32_t _mid, uint64_t _rout0[10]) {
+   int _numIn[1] = {0};
+   remote_arg _pra[1] = {0};
+   uint64_t _primROut[10]= {0};
+   int _nErr = 0;
+   _numIn[0] = 0;
+   _pra[(_numIn[0] + 0)].buf.pv = (void*)_primROut;
+   _pra[(_numIn[0] + 0)].buf.nLen = sizeof(_primROut);
+   _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _pra));
+   _COPY(_rout0, 0, _primROut, 0, 80);
+   _CATCH_FARF(_nErr) {
+      _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _mid, __func__);
+   }
+   return _nErr;
 }
 __QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_slab_table)(remote_handle64 _handle, htp_iface_slab_table_stats* stats) __QAIC_STUB_ATTRIBUTE {
-    uint32_t _mid = 11;
-    return _stub_method_7(_handle, _mid, (void*)stats, sizeof(htp_iface_slab_table_stats));
+   uint32_t _mid = 9;
+   return _stub_method_6(_handle, _mid, (uint64_t*)stats);
 }
-static __inline int _stub_method_8(remote_handle64 _handle, uint32_t _mid, const void* _inBuf, size_t _inLen, void* _routBuf, size_t _routLen) {
-    remote_arg _pra[2] = {0};
-    int _nErr = 0;
-    _pra[0].buf.pv = (void*)_inBuf;
-    _pra[0].buf.nLen = _inLen;
-    _pra[1].buf.pv = _routBuf;
-    _pra[1].buf.nLen = _routLen;
-    _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 1, 1, 0, 0), _pra));
-    _CATCH_FARF(_nErr) {
-       _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 1, 1, 0, 0), _mid, __func__);
-    }
-    return _nErr;
+static __inline int _stub_method_7(remote_handle64 _handle, uint32_t _mid, uint64_t _in0[14], uint64_t _rout1[14]) {
+   int _numIn[1] = {0};
+   remote_arg _pra[2] = {0};
+   uint64_t _primIn[14]= {0};
+   uint64_t _primROut[14]= {0};
+   int _nErr = 0;
+   _numIn[0] = 0;
+   _pra[0].buf.pv = (void*)_primIn;
+   _pra[0].buf.nLen = sizeof(_primIn);
+   _pra[(_numIn[0] + 1)].buf.pv = (void*)_primROut;
+   _pra[(_numIn[0] + 1)].buf.nLen = sizeof(_primROut);
+   _COPY(_primIn, 0, _in0, 0, 112);
+   _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 1, 1, 0, 0), _pra));
+   _COPY(_rout1, 0, _primROut, 0, 112);
+   _CATCH_FARF(_nErr) {
+      _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 1, 1, 0, 0), _mid, __func__);
+   }
+   return _nErr;
 }
-__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_hap_cmd)(remote_handle64 _handle, const htp_iface_hap_payload* cmd, htp_iface_hap_payload* out_cmd) __QAIC_STUB_ATTRIBUTE {
-    uint32_t _mid = 12;
-    return _stub_method_8(_handle, _mid, (const void*)cmd, sizeof(htp_iface_hap_payload), (void*)out_cmd, sizeof(htp_iface_hap_payload));
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_hap_cmd)(remote_handle64 _handle, const htp_iface_hap_payload* cmd, htp_iface_hap_payload* resp) __QAIC_STUB_ATTRIBUTE {
+   uint32_t _mid = 10;
+   return _stub_method_7(_handle, _mid, (uint64_t*)cmd, (uint64_t*)resp);
 }
-__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_mmap_extended)(remote_handle64 _handle, uint32 fd, uint64 size) __QAIC_STUB_ATTRIBUTE {
-    uint32_t _mid = 13;
-    return _stub_method_2(_handle, _mid, (uint32_t*)&fd, (uint64_t*)&size);
+static __inline int _stub_method_8(remote_handle64 _handle, uint32_t _mid, uint64_t _rout0[14]) {
+   int _numIn[1] = {0};
+   remote_arg _pra[1] = {0};
+   uint64_t _primROut[14]= {0};
+   int _nErr = 0;
+   _numIn[0] = 0;
+   _pra[(_numIn[0] + 0)].buf.pv = (void*)_primROut;
+   _pra[(_numIn[0] + 0)].buf.nLen = sizeof(_primROut);
+   _TRY_FARF(_nErr, __QAIC_REMOTE(remote_handle64_invoke)(_handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _pra));
+   _COPY(_rout0, 0, _primROut, 0, 112);
+   _CATCH_FARF(_nErr) {
+      _QAIC_FARF(RUNTIME_ERROR, "ERROR 0x%x: handle=0x%"PRIx64", scalar=0x%x, method ID=%d: %s failed\n", _nErr , _handle, REMOTE_SCALARS_MAKEX(0, _mid, 0, 1, 0, 0), _mid, __func__);
+   }
+   return _nErr;
 }
-__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_abi_version)(remote_handle64 _handle, uint32* abi_version) __QAIC_STUB_ATTRIBUTE {
-    uint32_t _mid = 14;
-    return _stub_method_6(_handle, _mid, (uint32_t*)abi_version);
+__QAIC_STUB_EXPORT AEEResult __QAIC_STUB(htp_iface_mmap_stats)(remote_handle64 _handle, htp_iface_mmap_counters* stats) __QAIC_STUB_ATTRIBUTE {
+   uint32_t _mid = 11;
+   return _stub_method_8(_handle, _mid, (uint64_t*)stats);
 }
 #ifdef __cplusplus
 }
