@@ -43,11 +43,14 @@ preflight() {
 run_round() {  # $1=臂参数：B=vmem 二分步 MiB 数 / C=n_ctx 值
   local p="$1" rnd="$2" nonce="brk${ARM}_${p}_r${rnd}_$(date +%s)"
   $A shell "logcat -c; am force-stop $APK; rm -f $CMD $ACK" 2>/dev/null
-  local nctx=2048 extra=""
-  if [ "$ARM" = "C" ]; then nctx="$p"; fi
+  local nctx=4096 extra=""   # [L329] 臂A/B 默认钉明事实条件 4096（原 n_ctx 键错位，事实一直是配置值）
+  if [ "$ARM" = "C" ]; then nctx="$p"; fi   # 臂C 阶梯真生效（键修后 512/1024/2048 实打实变 ctx）
   # 臂B 的 32MiB 二分＝由外层二分器喂 $p（本次尝试的 vmem 上限 MiB）；探针自跑，我们只读计数器与成败
   if [ "$ARM" = "B" ]; then extra=""; fi
-  printf '{"modelId":"%s","prompt":"请用三句话介绍量子计算的基本原理。","tag":"bracket","timeoutMs":300000,"backend":"opencl","nonce":"%s","n_ctx":%s,"n_threads":4,"temperature":0,"max_tokens":64}' \
+  # [L329 键漂移修复] n_ctx/temperature/max_tokens→contextSize/temp/maxTokens
+  # （真键 measure_cmd.dart:192/202/266）；temp0 greedy；newSession:true 灭历史滚动；
+  # n_threads 摘除。臂C 阶梯值经 $nctx 注入 contextSize（解析器下限 512，阶梯合规）。
+  printf '{"modelId":"%s","prompt":"请用三句话介绍量子计算的基本原理。","tag":"bracket","timeoutMs":300000,"backend":"opencl","nonce":"%s","contextSize":%s,"temp":0,"maxTokens":0,"newSession":true}' \
     "$MODEL_ID" "$nonce" "$nctx" > /tmp/brk_cmd.json
   if [ "$ARM" = "B" ]; then
     # 用 conf 面钉探针上限（measure 口 env 只认 conf，L271 判例）——二分器设定

@@ -42,7 +42,10 @@ census_window() {  # $1=window(1|2) $2=round
   else
     $A shell "rm -f /storage/emulated/0/TongYiLite/vk_flags.conf"   # 窗1＝产品默认零闩
   fi
-  printf '{"modelId":"%s","prompt":"请依次用一句话介绍春、夏、秋、冬四个季节，每个季节单独成行。","tag":"census","timeoutMs":300000,"backend":"opencl","nonce":"%s","n_ctx":2048,"n_threads":4,"temperature":0,"max_tokens":64}' \
+  # [L329 键漂移修复] n_ctx/temperature/max_tokens→contextSize/temp/maxTokens
+  # （真键 measure_cmd.dart:192/202/266）；temp0 greedy 牌面；newSession:true 灭
+  # 历史滚动（窗间互不污染）；n_threads 摘除（解析器不认）。
+  printf '{"modelId":"%s","prompt":"请依次用一句话介绍春、夏、秋、冬四个季节，每个季节单独成行。","tag":"census","timeoutMs":300000,"backend":"opencl","nonce":"%s","contextSize":4096,"temp":0,"maxTokens":0,"newSession":true}' \
     "$MODEL_ID" "$nonce" > /tmp/census_cmd.json
   $A shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
   $A push /tmp/census_cmd.json "$CMD" >/dev/null

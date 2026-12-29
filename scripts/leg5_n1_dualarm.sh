@@ -29,7 +29,11 @@ run_arm() {  # $1=GEMM(0|1) $2=round
   adb -s "$K90" shell "am force-stop $APK; rm -f $CMD $ACK" 2>/dev/null
   # env 闩走 vk_flags.conf 面（L271 判例：measure 口 env 只认 conf 文件，setenv 不透传）
   adb -s "$K90" shell "echo GGML_OPENCL_MOE_GEMM=$gemm > /storage/emulated/0/TongYiLite/vk_flags.conf; echo GGML_OPENCL_MOE_GEMM_RAGFIX=0 >> /storage/emulated/0/TongYiLite/vk_flags.conf"
-  printf '{"modelId":"%s","prompt":"请逐句解释李白的《静夜思》，每句一行。","tag":"%s","timeoutMs":240000,"backend":"opencl","nonce":"%s","n_ctx":2048,"n_threads":4,"temperature":0,"max_tokens":64,"arm":"decode"}' \
+  # [L329 键漂移修复] n_ctx/temperature/max_tokens→contextSize/temp/maxTokens（真键
+  # measure_cmd.dart:192/202/266）；temp0＝genwin 比值判据的两臂同 token 序前提
+  # （:41 注释原判例，此前被 temperature 键错位静默破坏）；newSession:true 灭历史
+  # 滚动（force-stop 每轮重启本已近 clean-room，此键把语义钉死）；n_threads 摘除。
+  printf '{"modelId":"%s","prompt":"请逐句解释李白的《静夜思》，每句一行。","tag":"%s","timeoutMs":240000,"backend":"opencl","nonce":"%s","contextSize":4096,"temp":0,"maxTokens":0,"newSession":true,"arm":"decode"}' \
     "$(basename "$MODEL" .gguf)" "$TAG" "$nonce" > /tmp/leg5_cmd.json
   adb -s "$K90" shell "input keyevent KEYCODE_WAKEUP; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
   adb -s "$K90" push /tmp/leg5_cmd.json "$CMD" >/dev/null

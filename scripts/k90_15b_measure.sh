@@ -43,7 +43,14 @@ for r in $(seq 1 "$ROUNDS"); do
     $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
   done
   [ "$LOK" = 1 ] || echo "round=$r WARN：launch 验证未过（3 次重试后），仍 push——NO_ACK 时现场保全兜底"
-  printf '{"modelId":"%s","prompt":"请用三句话介绍量子计算的基本原理。","tag":"%s","timeoutMs":280000,"backend":"opencl","nonce":"%s","n_ctx":2048,"n_threads":4,"temperature":0,"max_tokens":64}' "$MODEL_ID" "$TAG" "$NONCE" > /tmp/k15b.json
+  # [L329 键漂移修复] 原 n_ctx/temperature/max_tokens 三键与解析器错位
+  # （真键 contextSize/temp/maxTokens，measure_cmd.dart:192/202/266）＝历史全程
+  # 静默被忽略：事实条件一直是 ctx4096（配置值）/temp0.7（硬编码）/无上限/历史逐轮滚动。
+  # 现名义化对齐事实＋纪律：contextSize4096（事实钉明）/ temp0（greedy 牌面 :200，
+  # 首真用＝换带锚点，X3 重锚）/ maxTokens0（事实无上限，92-93tok 自然带为锚）/
+  # newSession:true（R2' 判例灭历史滚动，今日 r1 实测 prompt 829ms clean-room）/
+  # n_threads 摘除（解析器不认该键，线程数随 app 配置）。
+  printf '{"modelId":"%s","prompt":"请用三句话介绍量子计算的基本原理。","tag":"%s","timeoutMs":280000,"backend":"opencl","nonce":"%s","contextSize":4096,"temp":0,"maxTokens":0,"newSession":true}' "$MODEL_ID" "$TAG" "$NONCE" > /tmp/k15b.json
   $A push /tmp/k15b.json "$CMD" >/dev/null
   echo "round=$r nonce=$NONCE pushed, waiting ack..."
   DONE=0
