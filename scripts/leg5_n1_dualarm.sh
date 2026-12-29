@@ -20,7 +20,15 @@ preflight() {
     || { echo "装机包缺 instrument（空枪）→ 先 install -r 真包"; exit 2; }
   # conf 路自证：env 闩写进去 app 读得到（权限复位前这里必炸）
   adb -s "$K90" shell "echo SANITY_LINE=1 > /storage/emulated/0/TongYiLite/vk_flags.conf.test && cat /storage/emulated/0/TongYiLite/vk_flags.conf.test" 2>/dev/null | grep -q SANITY || { echo "conf 读写不通（存储权限？）"; exit 2; }
-  adb -s "$K90" shell "rm -f /storage/emulated/0/TongYiLite/vk_flags.conf.test; ps -A | grep -cE 'llama|test-backend'" | grep -qv '^0$' && { echo "busy: other load, wait"; exit 2; }
+  # [L330 判例] busy 检查禁用「管线 && {...}」收尾函数：计数 0 时 grep -qv '^0$' rc=1
+  # →函数返回非零→set -e 在 preflight 调用点静默杀脚本（L330 leg5 秒退案；外层 tee
+  # 又掩 rc 看似 0）。改 if/fi＋显式 return 0。
+  local busy
+  if ! busy=$(adb -s "$K90" shell "rm -f /storage/emulated/0/TongYiLite/vk_flags.conf.test; ps -A | grep -cE 'llama|test-backend'" | tr -d '\r'); then
+    echo "busy 检查 adb 调用失败"; exit 2
+  fi
+  if [ "$busy" != "0" ]; then echo "busy: other load ($busy), wait"; exit 2; fi
+  return 0
 }
 
 run_arm() {  # $1=GEMM(0|1) $2=round

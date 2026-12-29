@@ -36,8 +36,11 @@ preflight() {
   $A shell "logcat -d 2>/dev/null | grep -ac 'HTP0 new session'" | grep -qv '^0$' \
     || { echo "NPU 未点火（HTP0 零行）——臂B/C 与 NPU 同池，候 HEXAGON_Tools，禁空烧"; exit 2; }
   # vmem env 洁净闸：GGML_HEXAGON_VMEM 若被 conf 钉死，measure 探针哑火
-  $A shell "cat /storage/emulated/0/TongYiLite/vk_flags.conf 2>/dev/null" | grep -aq "GGML_HEXAGON_VMEM" \
-    && { echo "conf 里钉了 GGML_HEXAGON_VMEM＝探针被旁路，先撤该行"; exit 2; }
+  # [L330 判例] 同 leg5 型 set -e 陷阱：洁净态 grep -aq rc=1 收尾函数→调用点静默杀。改 if/fi＋显式 return。
+  if $A shell "cat /storage/emulated/0/TongYiLite/vk_flags.conf 2>/dev/null" | grep -aq "GGML_HEXAGON_VMEM"; then
+    echo "conf 里钉了 GGML_HEXAGON_VMEM＝探针被旁路，先撤该行"; exit 2
+  fi
+  return 0
 }
 
 run_round() {  # $1=臂参数：B=vmem 二分步 MiB 数 / C=n_ctx 值
