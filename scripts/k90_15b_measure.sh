@@ -1,11 +1,19 @@
 #!/bin/bash
 # K90 15B 实机 t/s（用户令＝唯一要交的数；L308 事故后安全版）
 # 用法：先人工确认 K90 可用（微信退干净/看屏），然后 K90=<adb目标> ./k90_15b_measure.sh [X3|X1]
+# 可选 env：MODEL_ID=<models/ 下文件名去 .gguf> TAG=<ack标签>（LCO 复测用；默认 IQ3_XXS/k15b）
 # 纪律：守卫余量禁 <512（L308 判例）；腿前 mem 预检；X3/冷却 150s/temp0/MT64/CTX2048；WAKEUP 即用即 SLEEP
+# 20261229 冻结案加固：①launch 验证（wakefulness+前台焦点，3 重试）②轮内屏幕守卫（每 ~60s 查 Dozing 即复醒）
+#   ③NO_ACK 现场保全（wakefulness/focus/app_pid/cgroup.freeze/尾日志）④MODEL_ID/TAG 可覆盖
+#   根因：stay_on_while_plugged_in 是 GLOBAL 键，护航误写 system → 屏 WAKEUP 后 ~10s 超时息屏
+#   → Greeze FZ screen_off 冻结 app → 轮询 Timer 停摆 → NO_ACK（r2/r3 连体判例，日志 1129 场）。
 set -euo pipefail
 K90="${K90:?adb target, e.g. <redacted-tailscale>:5555}"
 ROUNDS="${1:-X3}"; ROUNDS="${ROUNDS#X}"
 APK=com.dgxspark.tongyilite
+MODEL_ID="${MODEL_ID:-MiniCPM5-15B-A2.5B-IQ3_XXS}"
+TAG="${TAG:-k15b}"
+MODELS=/storage/emulated/0/TongYiLite/models
 CMD=/storage/emulated/0/TongYiLite/measure_cmd.json
 ACK=/storage/emulated/0/TongYiLite/measure_ack.json
 A="adb -s $K90"
@@ -19,23 +27,44 @@ AVAIL=$($A shell "grep MemAvailable /proc/meminfo" | grep -o '[0-9]*')
 AVAIL_GB=$((AVAIL/1048576))
 echo "MemAvailable=${AVAIL_GB}GB"
 [ "$AVAIL_GB" -ge 9 ] || { echo "AVAIL<9GB：请先清后台（微信等）再跑，禁压守卫硬来（L308 判例）"; exit 2; }
+$A shell "test -f $MODELS/$MODEL_ID.gguf" 2>/dev/null || { echo "模型文件缺失：$MODELS/$MODEL_ID.gguf"; exit 2; }
 
 for r in $(seq 1 "$ROUNDS"); do
-  NONCE="k15b_r${r}_$(date +%s)"
+  NONCE="${TAG}_r${r}_$(date +%s)"
   $A shell "am force-stop $APK; rm -f $CMD $ACK; input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
-  printf '{"modelId":"MiniCPM5-15B-A2.5B-IQ3_XXS","prompt":"请用三句话介绍量子计算的基本原理。","tag":"k15b","timeoutMs":280000,"backend":"opencl","nonce":"%s","n_ctx":2048,"n_threads":4,"temperature":0,"max_tokens":64}' "$NONCE" > /tmp/k15b.json
+  # launch 验证（冻结案 20261229：不验证就 push，冻结轮白跑 300s）
+  LOK=0
+  for _ in 1 2 3; do
+    sleep 3
+    ST=$($A shell "dumpsys power | grep -m1 mWakefulness; dumpsys window | grep -m1 mCurrentFocus" 2>/dev/null | tr -d '\r' || true)
+    WF=$(printf '%s' "$ST" | grep -o 'mWakefulness=[A-Za-z]*' | head -1 | cut -d= -f2 || true)
+    if [ -n "$WF" ] && [ "$WF" != "Dozing" ] && [ "$WF" != "Off" ] && printf '%s' "$ST" | grep -q "$APK"; then LOK=1; break; fi
+    echo "round=$r launch-verify retry (wakefulness=${WF:-?} focus=$(printf '%s' "$ST" | grep -o 'mCurrentFocus.*' | head -1 | cut -c1-60))"
+    $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
+  done
+  [ "$LOK" = 1 ] || echo "round=$r WARN：launch 验证未过（3 次重试后），仍 push——NO_ACK 时现场保全兜底"
+  printf '{"modelId":"%s","prompt":"请用三句话介绍量子计算的基本原理。","tag":"%s","timeoutMs":280000,"backend":"opencl","nonce":"%s","n_ctx":2048,"n_threads":4,"temperature":0,"max_tokens":64}' "$MODEL_ID" "$TAG" "$NONCE" > /tmp/k15b.json
   $A push /tmp/k15b.json "$CMD" >/dev/null
   echo "round=$r nonce=$NONCE pushed, waiting ack..."
   DONE=0
-  for _ in $(seq 1 60); do   # ≤300s
+  for i in $(seq 1 60); do   # ≤300s
     sleep 5
     if $A shell "test -f $ACK" >/dev/null 2>&1; then
       ACKJ=$($A shell "head -c 700 $ACK" 2>/dev/null || true)
       echo "$ACKJ" | tr ',' '\n' | grep -E '"ok"|decode|tok|tFirst|error|backend' || true
       DONE=1; break
     fi
+    # 轮内屏幕守卫：每 ~60s 查一次，Dozing 即复醒（防 mid-round 超时冻结）
+    if [ $((i % 12)) -eq 0 ]; then
+      WF=$($A shell "dumpsys power | grep -m1 mWakefulness" 2>/dev/null | tr -d '\r' || true)
+      case "$WF" in *Dozing*|*Off*) echo "round=$r mid-round re-wake ($WF)"; \
+        $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard" 2>/dev/null || true ;; esac
+    fi
   done
-  [ "$DONE" = 1 ] || echo "round=$r NO_ACK(300s)——查 logcat：adb -s $K90 logcat -d | grep -aE 'TongYiLite|llama|oom'"
+  if [ "$DONE" != 1 ]; then
+    echo "round=$r NO_ACK(300s)——现场保全："
+    $A shell 'dumpsys power | grep -m1 mWakefulness; dumpsys window | grep -m1 mCurrentFocus; P=$(pidof com.dgxspark.tongyilite); echo app_pid=$P; for f in /sys/fs/cgroup/apps/uid_*/pid_$P/cgroup.freeze; do [ -f "$f" ] && echo "cgroup.freeze=$f:$(cat $f 2>/dev/null)"; done; logcat -d -t 400 | grep -aE "TongYiLite|llama|Greeze|PolicyMaker|oom" | tail -8' 2>/dev/null || true
+  fi
   # 内容判据（防假绿，禁 tok-md5）
   $A shell "head -c 700 $ACK" 2>/dev/null | grep -q "responsePreview" && \
     echo "  preview: $($A shell "head -c 700 $ACK" 2>/dev/null | grep -o '"responsePreview":"[^"]*' | cut -c20-80)"
