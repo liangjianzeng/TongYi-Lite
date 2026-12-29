@@ -9,11 +9,17 @@
 #include "hex-fastdiv.h"
 // htp_tensor_read() 原型需要 htp_thread_t（定义在 htp-thread.h）。
 // htp-tensor.c 自身只经 dma-copy.h 间接拿到部分类型，htp_thread_t 此前并不可见。
+// 仅 DSP 侧拉此链：htp-thread.h → dma-queue.h → hex-utils.h 拖进 qurt_memory.h/
+// qurt.h（Hexagon SDK 头），HLOS（Android NDK/宿主）没有；按 htp-drv.h:46 判例
+// 以 __hexagon__ 区分 DSP/HLOS。HLOS 侧零调用方（htp_tensor_read/htp_thread_t
+// 在 htp/ 目录外无引用），声明与包含一并收进守卫。
+#ifdef __hexagon__
 #include "htp-thread.h"
 
 // 补回丢失的声明：定义处 htp-tensor.c:21（extern 非 static），声明头丢失，
 // 使用处 ssm-scan-ops.c:1492。签名逐字取自定义处。
 size_t htp_tensor_read(const htp_thread_t * th, void * dst, size_t dst_size, const struct htp_tensor * src);
+#endif
 
 #define HTP_TENSOR_MDEV_LINE_SIZE   128
 

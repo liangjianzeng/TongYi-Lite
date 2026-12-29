@@ -19,6 +19,9 @@
 #   tool\build_apk.ps1 -CleanNative       # 清 .cxx 全量重编 NDK
 #   tool\build_apk.ps1 -Analyze           # 构建前 flutter analyze
 #   tool\build_apk.ps1 -Install           # adb install -r（需连手机）
+#   tool\build_apk.ps1 -Measure           # release 带测量通道钮：--dart-define=TONGYI_MEASURE_CHANNEL=true
+#                                         # （2026-12-29 判例 L342：漏钮→MeasureCmdProbe 编译期 tree-shake，
+#                                         #  测量探针空跑零消费；测量腿的 release build 必带此钮）
 #   tool\build_apk.ps1 -KeyFrom <path>    # 从备份部署 key.properties（或 $env:TONGYI_KEY_PATH）
 #
 # 机器层约定（不进 git）：%USERPROFILE%\.gradle\gradle.properties 配
@@ -29,6 +32,7 @@
 param(
     [switch]$Release, [switch]$Debug, [switch]$Check, [switch]$Fast,
     [switch]$CleanNative, [switch]$Analyze, [switch]$Install,
+    [switch]$Measure,
     [string]$KeyFrom = ""
 )
 $ErrorActionPreference = "Stop"
@@ -123,7 +127,9 @@ for ($mi = 0; $mi -lt $Modes.Count; $mi++) {
         Write-Host "== [fast] flutter assemble $m"
         $out = "build\flutter-assemble-$m"
         $platform = if ($m -eq "debug") { "debug_android_application" } else { "release_android_application" }
-        & $Flutter assemble -o $out --define=BuildMode=$m --define=TargetPlatform=android-arm64 $platform
+        # -Measure 钮：flutter assemble 同样收 --dart-define（2026-12-29 L342 判例）
+        $measDef = if ($Measure) { @("--dart-define=TONGYI_MEASURE_CHANNEL=true") } else { @() }
+        & $Flutter assemble -o $out --define=BuildMode=$m --define=TargetPlatform=android-arm64 @measDef $platform
         if ($LASTEXITCODE) { throw "flutter assemble 失败" }
         $inter = "build\app\intermediates\flutter\$m"
         if ($m -eq "debug") {
@@ -147,7 +153,9 @@ for ($mi = 0; $mi -lt $Modes.Count; $mi++) {
             # 兜底循环永不重入 → 拿旧 APK 过签名验收报“完成”。改索引 for + $mi-- 重入同 mode。
             if ($LASTEXITCODE) { Warn "flutter build apk --debug 失败 → 自动转两步法（根因 3）"; $Fast = $true; $mi--; continue }
         } else {
-            & $Flutter build apk --release --target-platform android-arm64
+            if ($Measure) { Write-Host "== 测量钮：--dart-define=TONGYI_MEASURE_CHANNEL=true" -ForegroundColor Yellow }
+            $measDef = if ($Measure) { @("--dart-define=TONGYI_MEASURE_CHANNEL=true") } else { @() }
+            & $Flutter build apk --release --target-platform android-arm64 @measDef
             if ($LASTEXITCODE) { throw "flutter build apk 失败" }
         }
     }

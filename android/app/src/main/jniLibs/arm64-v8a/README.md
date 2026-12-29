@@ -23,8 +23,12 @@
   `-DDSP_VERSION=v73 -DCMAKE_BUILD_TYPE=Release`，构建脚本
   `npu-restart/m1/wsl_build_skel.sh`（qairt 之外独立下载的 Qualcomm 社区版 SDK）。
   非 MobiInfer 预构拷贝（供体只作参照对照）。
-- **SHA256**: `179C40D3FE31F909F0A8CB0E562EFF018459394E0D0E2AB796B69DC68D559F99`
-  （1,883,848 B，ELF 32-bit QUALCOMM DSP6，SWIV 段已加）。
+- **SHA256**: `60440543cb65ead126624db4226da0bcf46338eee9658ddd1082a2a6a91985cd`
+  （2,347,816 B，ELF 32-bit QUALCOMM DSP6，SWIV 段已加）。
+  **2026-12-29 晚再生（IDL 补表配对）**: 与 v79 同批 `wsl_build_skel.sh v73` 重建，
+  htp_iface.idl 追加的 abi_version/capabilities/mmap_extended 进派发表（case 12-14），
+  与 host abi8 配对。前件 `31B12CB4…`（1,884,104 B，12/25 构）见 git 历史；
+  再前件 `179C40D3…`（1,883,848 B）为 12/25 前入库版。
 - **为什么入库**: Android FastRPC 运行时从 app 解包 lib 目录加载 skel
   （`htp_lib_dir()`：GGML_HEXAGON_LIBHTP_DIR → 模块目录 → ../lib；gradle
   `useLegacyPackaging=true` 把 jniLibs 解包到 `/data/app/<pkg>/lib/`）。
@@ -47,10 +51,15 @@
   入库的对家供体件属 abi-7 时代（dc1dfa98 把 wire ABI 定为 7），当前 host
   `HTP_IFACE_ABI_VERSION=8`（htp-ops.h:259）；main.c:839-841 ABI 闸拒启不配对件。
   用户路由决策「产品路＋自构配对 v79」＝自构件为产品配对主体，供体降为配对验证参照。
-- **SHA256**: `4fdfb59d21685f9814782c6d6345cffc7f0a5b2a478eaacd9d09515eb6c3d061`
-  （2,253,704 B，ELF 32-bit QUALCOMM DSP6，htp_iface_abi_version=8）。Android 侧
+- **SHA256**: `39bc23f718e09443d02091e650b9393b34eadad439bbe6f80d1f4ffc2e3140e7`
+  （2,253,864 B，ELF 32-bit QUALCOMM DSP6，htp_iface_abi_version=8）。Android 侧
   `DSPRPC_CONTROL_UNSIGNED_MODULE` 无签名要求（ggml-hexagon/CMakeLists.txt:48），
   jniLibs 直装即生效，无需 .cat 重签（.cat 签名仅 Windows 路径）。
+- **2026-12-29 晚二次再生（IDL 补表）**: `htp_iface.idl` 追加 abi_version/capabilities/
+  mmap_extended 三条（skel htp/main.c :613/:1383/:1393 早已实现、host ggml-hexagon.cpp
+  :927/:6856 仍在调，fc39e964 再生丢表致 host 编不过）；qaic 再生＋重建于 22:28
+  （`wsl_build_skel.sh v79`），派发表 case 12-14 进表，既有 case 0-11 方法号不动。
+  前件 `4fdfb59d…`（2,253,704 B）见 git 历史 8881673e。
 - **历史（L290-L291，2026-12-24 对家供体件）**: v0.5.10 APK 导出
   `19555c05addb43dfbe8adc24ab4954da2c71ce951a0c9a5fe595a9da3e977607`（1,872,696 B），
   K90 同机活体亲测 `Active runtime: NPU_HEXAGON`（_bench/g3_mobi_r1_watch.log 归档）。

@@ -324,6 +324,9 @@ __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_hwinfo)(remote_handle64 _
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_slab_table)(remote_handle64 _h, htp_iface_slab_table_stats* stats) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_hap_cmd)(remote_handle64 _h, const htp_iface_hap_payload* cmd, htp_iface_hap_payload* resp) __QAIC_HEADER_ATTRIBUTE;
 __QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_mmap_stats)(remote_handle64 _h, htp_iface_mmap_counters* stats) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_abi_version)(remote_handle64 _h, uint32* abi_version) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_capabilities)(remote_handle64 _h, uint32* flags) __QAIC_HEADER_ATTRIBUTE;
+__QAIC_HEADER_EXPORT AEEResult __QAIC_HEADER(htp_iface_mmap_extended)(remote_handle64 _h, uint32 fd, uint64 size) __QAIC_HEADER_ATTRIBUTE;
 #ifndef htp_iface_URI
 #define htp_iface_URI "file:///libhtp_iface_skel.so?htp_iface_skel_handle_invoke&_modver=1.0"
 #endif /*htp_iface_URI*/

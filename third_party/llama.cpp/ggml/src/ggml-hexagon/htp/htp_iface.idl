@@ -86,6 +86,16 @@ interface htp_iface : remote_handle64 {
     AEEResult slab_table(rout htp_iface_slab_table_stats stats);
     AEEResult hap_cmd(in htp_iface_hap_payload cmd, rout htp_iface_hap_payload resp);
     AEEResult mmap_stats(rout htp_iface_mmap_counters stats);
+    // [20261229 IDL 补表] fc39e964 再生只按本 IDL 出表，丢了三条 skel 早已实现
+    // （htp/main.c :613/:1383/:1393）而 host 仍在调的方法——host 侧
+    // ggml-hexagon.cpp :927（capabilities，缺则 ROW.norm 融合降级）/ :6856
+    // （mmap_extended）当场编不过。越表 invoke 返 0x80000414 并把会话打成半死态
+    // （00bd4068/L292 判例），故补进 IDL 让三条 RPC 进表；追加在表尾，既有条目
+    // 方法号 0-11 不动。abi_version 供 host 越表探针恢复后用（main.c :839 start
+    // 闸以 h->abi_negotiated 判配对）；当前 host 无调用方，进表即自愈。
+    AEEResult abi_version(rout uint32 abi_version);
+    AEEResult capabilities(rout uint32 flags);
+    AEEResult mmap_extended(in uint32 fd, in uint64 size);
 };
 
 #endif /* HTP_IDL */
