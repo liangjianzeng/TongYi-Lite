@@ -1,5 +1,4 @@
-import 'package:flutter/foundation.dart' show debugPrint; // [L290] kDebugMode→闸移 measure_cmd，此处唯 debugPrint
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart'; // [L290][20261229 闸lint] foundation 的 debugPrint 经 material→widgets→foundation 同源提供，unnecessary_import 清账
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'dart:async';
