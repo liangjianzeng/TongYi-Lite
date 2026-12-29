@@ -7,7 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/model_info.dart';
 import '../models/model_catalog.dart';
 import '../services/inference_service.dart';
-import '../services/measure_cmd.dart' show measureContextSizeOverride, measureGpuLayersOverride;
+import '../services/measure_cmd.dart' show measureBackendOverride, measureContextSizeOverride, measureGpuLayersOverride;
 import '../services/model_storage_service.dart';
 import '../services/settings_service.dart' show InferenceSettings;
 import 'settings_provider.dart';
@@ -261,9 +261,11 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
 
   /// 加载形态签名：只含**重载才生效**的项——后端 / GPU 开关 / 卸载层数 /
   /// 上下文 / 智能 MoE / MTP / dspark / KV 精度 / flash-attn。
-  /// 必须取 **override 之后的生效值**：测量口的 gpuBackendOverride 与
-  /// measureGpuLayersOverride / measureContextSizeOverride 一并参与，否则
-  /// 测量口单发加载会被常规路径误判成漂移而反复重载（反之亦然）。
+  /// 必须取 **override 之后的生效值**：测量口的 gpuBackendOverride 参数与
+  /// measureBackendOverride / measureGpuLayersOverride / measureContextSizeOverride
+  /// 全局槽一并参与，否则测量口单发加载会被常规路径误判成漂移而反复重载
+  /// （反之亦然）。[L329案 2026-12-29] backend 全局槽补入：此前 ensureModelLoaded
+  /// 的期望签名只有设置值 auto、实载是覆盖值 opencl，每轮假漂移重载 ~18s。
   /// 热项（如 enableThinking，inference_engine 标"无需重载"的项）**永不**
   /// 入签名——被拉进需重载集合 = 每次发消息都白白烧一发完整加载。
   static String _expectedLoadSignature(
@@ -272,7 +274,8 @@ class ModelManagerNotifier extends StateNotifier<ModelState> {
     ModelConfig? config, {
     String? gpuBackendOverride,
   }) {
-    final effBackend = gpuBackendOverride ?? s.gpuBackend;
+    final effBackend =
+        gpuBackendOverride ?? measureBackendOverride ?? s.gpuBackend;
     final glUsed = measureGpuLayersOverride ?? s.gpuLayers;
     final ctxUsed = measureContextSizeOverride ?? s.contextSize;
     // 智能 MoE 生效值：与 loadModel 的 [M1-MOE-002] hexagon 单次强制开启

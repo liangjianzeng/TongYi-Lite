@@ -106,6 +106,15 @@ int? measureContextSizeOverride;
 /// （≈2.9-3.0GiB，M1-SETUP-003 H_cum）；降卸载层数权重缓冲随之缩小。
 int? measureGpuLayersOverride;
 
+/// [L329案 2026-12-29] backend 覆盖位：measure_cmd 解析写入，
+/// model_provider `_expectedLoadSignature` 消费（null=跟随设置）。
+/// 无此槽时：测量通道按 be=opencl 实载，而 chat_provider.ensureModelLoaded
+/// 经 expectedSignatureForCurrentSettings 算期望签名只拿设置 gpuBackend=auto
+/// → 每轮误判形态漂移 → sendMessage 内多一发卸载+重载（~18s/轮，藏在
+/// send_ms 里；load_ms 只计 load#1，TTFT 被虚抬）。与上两槽同语义：
+/// 每轮命令重设（无 backend 字段 → null），无跨轮残留。
+String? measureBackendOverride;
+
 class MeasureCmdProbe extends ConsumerStatefulWidget {
   const MeasureCmdProbe({super.key});
 
@@ -220,6 +229,9 @@ class _MeasureCmdProbeState extends ConsumerState<MeasureCmdProbe> {
       'hexagon' => 'hexagon',
       _ => 'invalid',
     };
+    // [L329案 2026-12-29] 写入全局槽（_expectedLoadSignature 消费，槽注释见
+    // 文件头）。无条件赋值 = 重置语义：本轮命令缺 backend 字段 → null → 跟随设置。
+    measureBackendOverride = backendOverride;
     // [测量口 2026-12-20 dspark 点火] dspark='1'/'0' 显式覆盖双开关（全局总闸 +
     // 该模型卡片闸）并走官方 setter 持久化——与 UI 手拨逐字节同语义，model_provider
     // 的 draft 判定链（目录声明/文件完整/尺寸≥99%）原样生效。缺省 = 跟随用户设置，

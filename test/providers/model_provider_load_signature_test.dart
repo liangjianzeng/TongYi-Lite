@@ -31,6 +31,8 @@ import 'package:tongyi_lite/providers/settings_provider.dart'
     show settingsServiceProvider;
 import 'package:tongyi_lite/providers/shared_providers.dart';
 import 'package:tongyi_lite/services/inference_service.dart';
+import 'package:tongyi_lite/services/measure_cmd.dart'
+    show measureBackendOverride;
 import 'package:tongyi_lite/services/settings_service.dart';
 
 const _inferenceChannelName = 'com.dgxspark.tongyilite/inference';
@@ -243,6 +245,40 @@ void main() {
           reason: 'enableThinking 是"无需重载"热项（inference_engine.dart 口径），'
               '被拉进签名 = 每次切思考模式白烧一发完整加载');
       expect(unloadCalls, 0);
+    });
+
+    // [L329案 2026-12-29] K90 烟测判例：测量通道带 backend=opencl 实载，
+    // ensureModelLoaded 算期望签名却只拿设置 auto → 每轮假漂移重载 ~18s
+    // （藏在 send_ms，load_ms 只计 load#1，TTFT 被虚抬）。修复 = backend
+    // 覆盖入全局槽、_expectedLoadSignature 消费（与 gl/ctx 槽同模式）。
+    test('measureBackendOverride 全局参与签名：测量口假漂移消解（L329案）',
+        () async {
+      final container = newContainer();
+      addTearDown(container.dispose);
+      final m = container.read(modelManagerProvider.notifier);
+
+      // 模拟测量口 load#1：带 backend=opencl 覆盖加载，签名落机 be=opencl。
+      expect(await m.loadModel('sig-plain', gpuBackendOverride: 'opencl'),
+          isTrue);
+      expect(m.state.loadSignature, startsWith('be=opencl|'));
+
+      // 修复前行为钉子：全局槽空 → 期望签名只有设置 auto → 假漂移。
+      expect(await m.expectedSignatureForCurrentSettings('sig-plain'),
+          startsWith('be=auto|'),
+          reason: '全局槽未写时签名必须仍跟随设置（旧行为逐字节不变）');
+
+      // 全局槽写入后：期望签名 = 实载签名 → ensureModelLoaded 短路成立。
+      measureBackendOverride = 'opencl';
+      addTearDown(() => measureBackendOverride = null);
+      expect(await m.expectedSignatureForCurrentSettings('sig-plain'),
+          m.state.loadSignature,
+          reason: '期望==在机 → chat 短路跳过重载（每轮省 ~18s）');
+
+      // 重置语义：下一轮命令缺 backend 字段 → null → 跟随设置。
+      measureBackendOverride = null;
+      expect(await m.expectedSignatureForCurrentSettings('sig-plain'),
+          startsWith('be=auto|'),
+          reason: '无跨轮残留：全局槽必须可被 null 重置回设置口径');
     });
   });
 
