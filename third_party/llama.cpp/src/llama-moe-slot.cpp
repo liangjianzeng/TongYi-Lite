@@ -3053,6 +3053,18 @@ ggml_tensor * llama_moe_slot_runtime::build_slot_ids_tensor(
                             expert_ids->ne[0], expert_ids->ne[1]);
                         if (out2 != nullptr) {
                             ggml_set_name(out2, "ffn_moe_slots_gpu");
+                            // [mi13-abort 2026-12-29] GPU 路早返回同样必须消费 lookahead_pending。
+                            // 否则 n_tokens=1 建图 lookahead 块逐层 set 的预测张量残留（消费点
+                            // 只在下方 CPU 回退路），下一次 n_tokens>1 建图若 lookahead 块
+                            // 被跳（guard n_tokens==1||moe_decode_phase；产品配置窗口 off →
+                            // phase=false）就会在 CPU 回退路消费上一建图 arena 的 stale 张量——
+                            // arena 已 reset 复用（llm_graph_result::reset 同 meta buffer 重init），
+                            // stale 地址别名新张量 → ggml.c:7812 visited-set 不变量破 → SIGABRT
+                            // （mi13 实锤：raw_migpuw_r1，warmup-off 仍炸）。K40 先例未现形因
+                            // 验证期窗口开 → phase 恒真 → lookahead 逐建图同步。图内孤儿
+                            // lookahead 子图仍被执行（浪费）；后续优化：块 guard 与 gpu_slotmap
+                            // 对齐可省。消费语义与 CPU 路一致（取走即清）。
+                            pimpl->lookahead_pending = nullptr;
                             return out2;
                         }
                     }
