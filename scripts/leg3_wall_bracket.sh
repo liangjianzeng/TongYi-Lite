@@ -44,7 +44,9 @@ preflight() {
 }
 
 run_round() {  # $1=臂参数：B=vmem 二分步 MiB 数 / C=n_ctx 值
-  local p="$1" rnd="$2" nonce="brk${ARM}_${p}_r${rnd}_$(date +%s)"
+  # [L330 判例] 同 leg5：local 单语句自引用＝set -u 雷，拆两条。
+  local p="$1" rnd="$2"
+  local nonce="brk${ARM}_${p}_r${rnd}_$(date +%s)"
   $A shell "logcat -c; am force-stop $APK; rm -f $CMD $ACK" 2>/dev/null
   local nctx=4096 extra=""   # [L329] 臂A/B 默认钉明事实条件 4096（原 n_ctx 键错位，事实一直是配置值）
   if [ "$ARM" = "C" ]; then nctx="$p"; fi   # 臂C 阶梯真生效（键修后 512/1024/2048 实打实变 ctx）

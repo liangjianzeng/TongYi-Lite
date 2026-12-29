@@ -35,7 +35,10 @@ preflight() {
 }
 
 run_arm() {  # $1=GEMM(0|1) $2=round
-  local gemm="$1" rnd="$2" nonce="${TAG}_g${gemm}_r${rnd}_$(date +%s)"
+  # [L330 判例] local 单语句多赋值＋自引用＝set -u 雷：词展开先于 local 执行，
+  # ${gemm} 展开时变量未声明→unbound variable（leg5 缺腿首跑实锤）。拆两条。
+  local gemm="$1" rnd="$2"
+  local nonce="${TAG}_g${gemm}_r${rnd}_$(date +%s)"
   adb -s "$K90" shell "logcat -c" 2>/dev/null   # 本轮专属窗（防 n_gen 串轮）
   adb -s "$K90" shell "am force-stop $APK; rm -f $CMD $ACK" 2>/dev/null
   # env 闩走 vk_flags.conf 面（L271 判例：measure 口 env 只认 conf 文件，setenv 不透传）

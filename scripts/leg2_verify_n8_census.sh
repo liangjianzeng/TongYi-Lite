@@ -34,7 +34,9 @@ preflight() {
 }
 
 census_window() {  # $1=window(1|2) $2=round
-  local w="$1" rnd="$2" nonce="census_w${w}_r${rnd}_$(date +%s)"
+  # [L330 判例] 同 leg5：local 单语句自引用＝set -u 雷，拆两条。
+  local w="$1" rnd="$2"
+  local nonce="census_w${w}_r${rnd}_$(date +%s)"
   $A shell "am force-stop $APK; rm -f $CMD $ACK" 2>/dev/null
   # env 闩面（L271：measure 口 env 只认 conf 文件；整写覆盖防串键）
   if [ "$w" = "2" ]; then
