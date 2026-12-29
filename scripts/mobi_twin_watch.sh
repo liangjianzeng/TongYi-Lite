@@ -34,4 +34,9 @@ echo "== ① 引擎性能行 =="
 grep -aiE "tok/s|tokens=|decode|prefill|ttft" "$OUT/logcat.log" | grep -aivE "MobileData|hyper_|SF-MIC|adbd" | tail -12 | cut -c1-170
 echo "== ② UI t/s 串 =="
 grep -haoE "[0-9]+\.[0-9]+ ?(t/s|tok/s|tokens/s)" "$OUT"/ui_*.xml | sort | uniq -c | sort -rn | head -5
-echo "== 产物：$OUT/（logcat.log ui_*.xml shot_*.png）——截图给 lead 读图终判 =="
+# ④ 后端/驻留证据（20261229 增，wangcai2.0 判据吸收）：t/s 数字不证 NPU 真驻留，
+#    alloc-bytes 非零才算数；alloc 全零/缺失 → 该轮记「CPU-static 疑」档，禁入 NPU 行。
+echo "== ④ 后端/驻留证据行（NPU_HEXAGON/htp/rpcmem/alloc bytes）=="
+grep -aiE "npu|hexagon|htp|rpcmem|fastrpc|alloc.*bytes|bytes.*alloc|backend" "$OUT/logcat.log" \
+  | grep -aivE "MobileData|hyper_|SF-MIC|adbd|alloc.*uid|dmabuf" | tail -15 | cut -c1-170
+echo "== 产物：$OUT/（logcat.log ui_*.xml shot_*.png）——截图给 lead 读图终判；④ 为空＝驻留证据缺失，按预注册记 CPU-static 疑档 =="
