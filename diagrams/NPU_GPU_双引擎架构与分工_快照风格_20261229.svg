@@ -1,0 +1,144 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1576" viewBox="0 0 1000 1576" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+  <rect width="1000" height="1576" fill="#141414"/>
+  <defs>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="#8a8a8a"/></marker>
+  </defs>
+
+  <!-- ===== 头部 ===== -->
+  <text x="24" y="40" fill="#ffffff" font-size="22" font-weight="700">TongYiLite GPU+NPU 双引擎方案 · 架构与分工（竖版 v1）</text>
+  <text x="976" y="62" text-anchor="end" fill="#9a9a9a" font-size="12.5">12-29 · 颜色＝状态语义 · 靶 K90 / MiniCPM5-15B · 靶 decode &gt;25 t/s</text>
+
+  <!-- 图例条 -->
+  <rect x="24" y="74" width="952" height="40" rx="8" fill="#1d1d1d" stroke="#333"/>
+  <circle cx="48" cy="94" r="6" fill="none" stroke="#6fae5c" stroke-width="2"/><text x="62" y="99" fill="#c8c8c8" font-size="13">完成</text>
+  <circle cx="128" cy="94" r="6" fill="none" stroke="#d9a520" stroke-width="2"/><text x="142" y="99" fill="#c8c8c8" font-size="13">进行中</text>
+  <circle cx="228" cy="94" r="6" fill="none" stroke="#d06060" stroke-width="2"/><text x="242" y="99" fill="#c8c8c8" font-size="13">阻塞</text>
+  <circle cx="308" cy="94" r="6" fill="none" stroke="#6a6a6a" stroke-width="2"/><text x="322" y="99" fill="#c8c8c8" font-size="13">未开工</text>
+  <text x="956" y="99" text-anchor="end" fill="#9a9a9a" font-size="13">总体：纸面 25.1＝打平 · 稳健超越唯双引擎 28-29</text>
+
+  <!-- ===== 一、架构主线 ===== -->
+  <text x="24" y="136" fill="#f0f0f0" font-size="19" font-weight="700">一、架构主线：座位对座位镜像 · 双引擎（用户锁定）</text>
+  <rect x="24" y="150" width="952" height="42" rx="8" fill="#101010" stroke="#2a2a2a"/>
+  <text x="40" y="168" fill="#c8c8c8" font-size="12">单 token 流：NPU trunk（base/verify/KV）──54 hop──▶ GPU 专家腿（batched GEMM＋draft）──▶ CPU 采样/accept</text>
+  <text x="40" y="186" fill="#8a8a8a" font-size="11.5">大内存 UMA 共享权重 · k=0 保底控制器垫后 · hop 税＝座位切分固有成本（T3 定价变量）</text>
+
+  <!-- NPU 席 -->
+  <rect x="24" y="202" width="952" height="74" rx="10" fill="#241a33" stroke="#9a6fd0"/>
+  <circle cx="46" cy="226" r="6" fill="none" stroke="#6fae5c" stroke-width="2"/>
+  <text x="62" y="231" fill="#c9a6f0" font-size="15" font-weight="700">NPU · Hexagon HTP（主算力 / trunk 全座移植）</text>
+  <text x="62" y="252" fill="#cbb8e8" font-size="12.5">base decode M=1 ＋ verify 行桶化 m∈{2,3,4,6} ＋ KV append · trunk ≈1003MiB 进墙（非全模型）· 行桶化＝换 tile 结构的硅（T2）</text>
+  <text x="62" y="269" fill="#8fce7f" font-size="12">腿A NPU trunk 准入 PASS（单座 1.30×）· 点火 K90 阻塞（A17 墙/skel 候 HEXAGON_Tools）</text>
+
+  <!-- GPU 席 -->
+  <rect x="24" y="284" width="952" height="74" rx="10" fill="#16233a" stroke="#5b8dd6"/>
+  <circle cx="46" cy="308" r="6" fill="none" stroke="#d9a520" stroke-width="2"/>
+  <text x="62" y="313" fill="#8ab8f0" font-size="15" font-weight="700">GPU · Adreno 830（专家腿 / 升档顶掉对家 CPU 腿）</text>
+  <text x="62" y="334" fill="#b8d0f0" font-size="12.5">驻留 batched GEMM：base 16-batch（MUL_MAT_ID）＋ verify m+1（现成核 IQ3X-BATCHED）＋ draft · 线B 主攻 GPU 真算 46.6ms→&lt;40ms</text>
+  <text x="62" y="351" fill="#8fce7f" font-size="12">腿B GPU 专家腿 PASS（超对家 CPU 席 2.27-3.04×）· 线B 内核优化进行中</text>
+
+  <!-- CPU 席 -->
+  <rect x="24" y="366" width="952" height="62" rx="10" fill="#232323" stroke="#6a6a6a"/>
+  <circle cx="46" cy="390" r="6" fill="none" stroke="#6fae5c" stroke-width="2"/>
+  <text x="62" y="395" fill="#c0c0c0" font-size="15" font-weight="700">CPU（退纯编排）</text>
+  <text x="62" y="416" fill="#a8a8a8" font-size="12.5">采样 / accept 对账 ＋ k=0 保底控制器 ＋ NPU↔GPU hop 调度 · 座位切分固有成本 54 hop/token（2 hop/层×27 层）</text>
+
+  <!-- 镜像说明 -->
+  <rect x="24" y="436" width="952" height="40" rx="8" fill="#1d1d1d" stroke="#333"/>
+  <text x="40" y="461" fill="#9a9a9a" font-size="12.5">镜像＝对家 NPU 座位（trunk）整座移植 · 对家 CPU 座位（专家腿 Kryo＋UFS）用 GPU 升档顶掉 · CPU 退纯编排</text>
+
+  <!-- ===== 二、问题定义 ===== -->
+  <text x="24" y="512" fill="#f0f0f0" font-size="19" font-weight="700">二、问题定义：GPU 线不慢，慢在结构</text>
+  <rect x="24" y="526" width="468" height="104" rx="10" fill="#232323" stroke="#6a6a6a"/>
+  <circle cx="46" cy="550" r="6" fill="none" stroke="#6a6a6a" stroke-width="2"/>
+  <text x="62" y="555" fill="#c0c0c0" font-size="14.5" font-weight="700">对家拆账（K90 实测）</text>
+  <text x="40" y="580" fill="#a8a8a8" font-size="12.5">整机 25 ＝ base 12 × τ3.19 ÷ verify 1.53</text>
+  <text x="40" y="600" fill="#a8a8a8" font-size="12.5">base/accept 与我方同档 → 唯一差距＝verify 结构 1.53×</text>
+  <text x="40" y="620" fill="#a8a8a8" font-size="12.5">赢在 verify 成本结构，不赢在 base</text>
+  <rect x="508" y="526" width="468" height="104" rx="10" fill="#331919" stroke="#d06060"/>
+  <circle cx="530" cy="550" r="6" fill="none" stroke="#d06060" stroke-width="2"/>
+  <text x="546" y="555" fill="#ef9a9a" font-size="14.5" font-weight="700">我方 GPU 现状（残差盘点）</text>
+  <text x="524" y="580" fill="#d8b0b0" font-size="12.5">verify 成本结构 5.4-6.3× · 核打磨上限 15-25% 填不平 3.5× 结构差</text>
+  <text x="524" y="600" fill="#d8b0b0" font-size="12.5">GPU 真算 ≈46.6ms/tok（占整步 ~55%）</text>
+  <text x="524" y="620" fill="#ef9a9a" font-size="12.5" font-weight="600">GPU 侧无剩余路径 → 必须换结构（非再优化）</text>
+
+  <!-- ===== 三、四支柱 ===== -->
+  <text x="24" y="672" fill="#f0f0f0" font-size="19" font-weight="700">三、理论根基（四支柱，全部实测/推导锚）</text>
+  <rect x="24" y="686" width="468" height="92" rx="10" fill="#20301c" stroke="#6fae5c"/>
+  <text x="40" y="712" fill="#9fd98a" font-size="14" font-weight="700">T1 投机增益恒等式</text>
+  <text x="40" y="734" fill="#b9c9b0" font-size="12">GPU 残差盘点：核臂 0.75-0.85 × 宿主臂 0.99＝组合 0.74-0.84，S&lt;1</text>
+  <text x="40" y="754" fill="#9fd98a" font-size="12" font-weight="600">→ GPU 上打磨到不了打平，必须换结构</text>
+  <rect x="508" y="686" width="468" height="92" rx="10" fill="#16233a" stroke="#5b8dd6"/>
+  <text x="524" y="712" fill="#8ab8f0" font-size="14" font-weight="700">T2 tile 失配理论（方案核心）</text>
+  <text x="524" y="734" fill="#b8d0f0" font-size="12">batch8 查询 pad 到 64 行 BM tile，7/8 FMA 白费 · DRAIN/FINISH 占 73%</text>
+  <text x="524" y="754" fill="#8ab8f0" font-size="12" font-weight="600">→ 解法＝NPU 行桶化（换 tile 结构的硅）</text>
+  <rect x="24" y="790" width="468" height="92" rx="10" fill="#33270f" stroke="#d9a520"/>
+  <text x="40" y="816" fill="#f2c14e" font-size="14" font-weight="700">T3 摊薄不对称与 hop 税</text>
+  <text x="40" y="838" fill="#d8c9a0" font-size="12">座位切分固有成本 54 hop/token——谁切分谁交（对家同样交）</text>
+  <text x="40" y="858" fill="#f2c14e" font-size="12" font-weight="600">→ hop 税是定价变量，非否决变量</text>
+  <rect x="508" y="790" width="468" height="92" rx="10" fill="#20301c" stroke="#6fae5c"/>
+  <text x="524" y="816" fill="#9fd98a" font-size="14" font-weight="700">T4 驻留前提（只在 K90 定价）</text>
+  <text x="524" y="838" fill="#b9c9b0" font-size="12">K90 大内存：全模型 6.85GB 驻留，decode 零磁盘读</text>
+  <text x="524" y="858" fill="#9fd98a" font-size="12" font-weight="600">→ 8GB 机走降档②流式，K90 走完全体</text>
+
+  <!-- ===== 四、双引擎算术 ===== -->
+  <text x="24" y="924" fill="#f0f0f0" font-size="19" font-weight="700">四、双引擎 28-29 的算术（稳健超越唯一路径）</text>
+  <rect x="24" y="938" width="952" height="92" rx="10" fill="#33270f" stroke="#d9a520"/>
+  <circle cx="46" cy="962" r="6" fill="none" stroke="#d9a520" stroke-width="2"/>
+  <text x="62" y="967" fill="#f2c14e" font-size="14.5" font-weight="700">线B（GPU 专家腿内核）× 腿C′（NPU 行桶化 verify）＝ 双引擎</text>
+  <text x="62" y="990" fill="#d8c9a0" font-size="12.5">线B：GPU 真算 base 46.6ms→&lt;40ms（内核优化主攻） · 腿C′：NPU 行桶化 verify V，K90 worst-min-V X3 中位 1.219＜1.54 门线→REACH_25</text>
+  <text x="62" y="1012" fill="#ef9a9a" font-size="12">诚实张力：双引擎相乘假设未实测（§6-6）· 纸面 25.1＝打平边界 · 稳健＞25 唯双引擎</text>
+
+  <!-- ===== 五、三档阶梯 ===== -->
+  <text x="24" y="1072" fill="#f0f0f0" font-size="19" font-weight="700">五、三档阶梯（同一设计的两种部署配置）</text>
+  <rect x="24" y="1086" width="952" height="52" rx="8" fill="#20301c" stroke="#6fae5c"/>
+  <text x="40" y="1108" fill="#9fd98a" font-size="14" font-weight="700">主案 · NPU 主算力（座位镜像）</text>
+  <text x="40" y="1128" fill="#b9c9b0" font-size="12">NPU trunk 全座 ＋ GPU 专家腿 batched ＋ CPU 纯编排 · 54 hop 固有税（腿C 定价 base≤10%/verify≤5%）</text>
+  <rect x="24" y="1146" width="952" height="52" rx="8" fill="#33270f" stroke="#d9a520"/>
+  <text x="40" y="1168" fill="#f2c14e" font-size="14" font-weight="700">降档① · split verify（旧主案，已触发）</text>
+  <text x="40" y="1188" fill="#d8c9a0" font-size="12">触发＝腿C base hop 税超预算（L183：54×0.229＝12.35ms＞8.9ms）→ base 回 GPU 零 hop，NPU 仅 verify 行桶化</text>
+  <rect x="24" y="1206" width="952" height="52" rx="8" fill="#232323" stroke="#6a6a6a"/>
+  <text x="40" y="1228" fill="#c0c0c0" font-size="14" font-weight="700">降档② · 8GB 小内存机（流式专家）</text>
+  <text x="40" y="1248" fill="#a8a8a8" font-size="12">UFS 流式＋bank 路径＋GPU matmul · 墙仍在而计算席升级（对家流式源降为我方备份路径）</text>
+
+  <!-- ===== 六、现状→目标 ===== -->
+  <text x="24" y="1300" fill="#f0f0f0" font-size="19" font-weight="700">六、现状 → 目标（完成度总览）</text>
+  <!-- row1 -->
+  <rect x="24" y="1314" width="228" height="76" rx="8" fill="#20301c" stroke="#6fae5c"/>
+  <circle cx="42" cy="1336" r="5" fill="none" stroke="#6fae5c" stroke-width="2"/><text x="54" y="1341" fill="#9fd98a" font-size="12.5" font-weight="700">腿A NPU 准入</text>
+  <text x="40" y="1362" fill="#b9c9b0" font-size="11.5">PASS 1.30×≥0.8</text>
+  <text x="40" y="1380" fill="#b9c9b0" font-size="11.5">trunk 能入座</text>
+  <rect x="264" y="1314" width="228" height="76" rx="8" fill="#20301c" stroke="#6fae5c"/>
+  <circle cx="282" cy="1336" r="5" fill="none" stroke="#6fae5c" stroke-width="2"/><text x="294" y="1341" fill="#9fd98a" font-size="12.5" font-weight="700">腿B GPU 专家腿</text>
+  <text x="280" y="1362" fill="#b9c9b0" font-size="11.5">PASS 2.27-3.04×</text>
+  <text x="280" y="1380" fill="#b9c9b0" font-size="11.5">同机超 CPU 席</text>
+  <rect x="504" y="1314" width="228" height="76" rx="8" fill="#20301c" stroke="#6fae5c"/>
+  <circle cx="522" cy="1336" r="5" fill="none" stroke="#6fae5c" stroke-width="2"/><text x="534" y="1341" fill="#9fd98a" font-size="12.5" font-weight="700">腿C′ 行桶化</text>
+  <text x="520" y="1362" fill="#b9c9b0" font-size="11.5">REACH_25</text>
+  <text x="520" y="1380" fill="#b9c9b0" font-size="11.5">V1.219＜1.54</text>
+  <rect x="744" y="1314" width="232" height="76" rx="8" fill="#331919" stroke="#d06060"/>
+  <circle cx="762" cy="1336" r="5" fill="none" stroke="#d06060" stroke-width="2"/><text x="774" y="1341" fill="#ef9a9a" font-size="12.5" font-weight="700">NPU 点火</text>
+  <text x="760" y="1362" fill="#d8b0b0" font-size="11.5">K90 A17 墙/skel</text>
+  <text x="760" y="1380" fill="#d8b0b0" font-size="11.5">候 HEXAGON_Tools</text>
+  <!-- row2 -->
+  <rect x="24" y="1400" width="228" height="76" rx="8" fill="#33270f" stroke="#d9a520"/>
+  <circle cx="42" cy="1422" r="5" fill="none" stroke="#d9a520" stroke-width="2"/><text x="54" y="1427" fill="#f2c14e" font-size="12.5" font-weight="700">线B 内核优化</text>
+  <text x="40" y="1448" fill="#d8c9a0" font-size="11.5">46.6→&lt;40ms 主攻</text>
+  <text x="40" y="1466" fill="#d8c9a0" font-size="11.5">进行中</text>
+  <rect x="264" y="1400" width="228" height="76" rx="8" fill="#232323" stroke="#6a6a6a"/>
+  <circle cx="282" cy="1422" r="5" fill="none" stroke="#6a6a6a" stroke-width="2"/><text x="294" y="1427" fill="#c0c0c0" font-size="12.5" font-weight="700">端到端联调</text>
+  <text x="280" y="1448" fill="#a8a8a8" font-size="11.5">双引擎 28-29</text>
+  <text x="280" y="1466" fill="#a8a8a8" font-size="11.5">待两修复后</text>
+  <rect x="504" y="1400" width="228" height="76" rx="8" fill="#232323" stroke="#6a6a6a"/>
+  <circle cx="522" cy="1422" r="5" fill="none" stroke="#6a6a6a" stroke-width="2"/><text x="534" y="1427" fill="#c0c0c0" font-size="12.5" font-weight="700">收益判定</text>
+  <text x="520" y="1448" fill="#a8a8a8" font-size="11.5">v(M) vs 对照线</text>
+  <text x="520" y="1466" fill="#a8a8a8" font-size="11.5">同轮计时裁决</text>
+  <rect x="744" y="1400" width="232" height="76" rx="8" fill="#331919" stroke="#d06060"/>
+  <circle cx="762" cy="1422" r="5" fill="none" stroke="#d06060" stroke-width="2"/><text x="774" y="1427" fill="#ef9a9a" font-size="12.5" font-weight="700">主阻塞</text>
+  <text x="760" y="1448" fill="#d8b0b0" font-size="11.5">NPU 点火＋measure</text>
+  <text x="760" y="1466" fill="#d8b0b0" font-size="11.5">存储权限（用户 UI）</text>
+
+  <!-- 页脚 -->
+  <text x="24" y="1512" fill="#8a8a8a" font-size="11.5">判据：alloc-bytes 非 zero ＋ using device · GPU-only 17.63 t/s 生产独立于本轮结果 · K90 同机口径终验最后</text>
+  <text x="24" y="1532" fill="#8a8a8a" font-size="11.5">出处：docs/GPU+NPU方案_理论与设计_20261224.md（§0-§3）· 台账 L155-L218 · 姊妹篇 MobiInfer 硬件分工参考档</text>
+  <text x="24" y="1552" fill="#6a6a6a" font-size="11">颜色＝状态语义：绿完成 / 黄进行中 / 红阻塞 / 灰未开工·参照；卡片角色色（紫NPU/蓝GPU/灰CPU）仅区分席位</text>
+</svg>
