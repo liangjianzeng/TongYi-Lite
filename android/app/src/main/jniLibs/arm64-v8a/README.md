@@ -41,18 +41,25 @@
 
 ## libggml-htp-v79.so — HTP 骨架 v79（k90 / SM8750），M1-MOE-002
 
-- **来源**: [L290-L291] **对家官方 APK 导出件**（v0.5.10 包内 `lib/arm64-v8a/`，主机档
-  `/tmp/mobi_apk_k90_v0510/`）——K90 同机活体亲测 `Active runtime: NPU_HEXAGON`
-  （_bench/g3_mobi_r1_watch.log 11:08 归档）。**换装缘由（墙根案，L290）**：原 WSL 自构件
-  （2026-12-24 `wsl_build_skel.sh v79` 时代）早于 L245 host 换装批两天＝host/skel 错配，
-  host 喊 `htp_iface_abi_version` RPC skel 无入口 → `wire ABI mismatch host=8 skel=0
-  (err=0x80000414)` pinned GPUOpenCL。skel 系 OEM 预签名预编译件（skel 路线原始设计＝
-  vendored 供体，L246 判例），本机无 Hexagon 编译器无法自构新版。
-- **SHA256**: `19555c05addb43dfbe8adc24ab4954da2c71ce951a0c9a5fe595a9da3e977607`
-  （1,872,696 B，ELF 32-bit QUALCOMM DSP6）。旧自构件备份
-  `/tmp/skel_v79_mine_backup_979ae395.so`（`979ae395ced836…`，1,876,424 B，abi RPC 缺）。
-- **配对纪律**: 本 skel 与产品 `libggml-hexagon.so`（L245 对家增强版底＋我方补丁）配对使用；
-  任何一方单独升级需重验 `wire ABI negotiated abi=8` 行（:3990 pairing 闸）。
+- **现行来源（2026-12-29 换装，产品路配对 v79）**: 本仓 A-line ggml-hexagon `htp/`
+  源码树 WSL 自构件（`wsl_build_skel.sh v79`，构建目录 /home/liang/hexagon-m1/skel-v79，
+  构建日志 `E:\DTXY\npu-restart\m1\build_skel_v79_r15.log`）。**换装缘由**：L290 时代
+  入库的对家供体件属 abi-7 时代（dc1dfa98 把 wire ABI 定为 7），当前 host
+  `HTP_IFACE_ABI_VERSION=8`（htp-ops.h:259）；main.c:839-841 ABI 闸拒启不配对件。
+  用户路由决策「产品路＋自构配对 v79」＝自构件为产品配对主体，供体降为配对验证参照。
+- **SHA256**: `4fdfb59d21685f9814782c6d6345cffc7f0a5b2a478eaacd9d09515eb6c3d061`
+  （2,253,704 B，ELF 32-bit QUALCOMM DSP6，htp_iface_abi_version=8）。Android 侧
+  `DSPRPC_CONTROL_UNSIGNED_MODULE` 无签名要求（ggml-hexagon/CMakeLists.txt:48），
+  jniLibs 直装即生效，无需 .cat 重签（.cat 签名仅 Windows 路径）。
+- **历史（L290-L291，2026-12-24 对家供体件）**: v0.5.10 APK 导出
+  `19555c05addb43dfbe8adc24ab4954da2c71ce951a0c9a5fe595a9da3e977607`（1,872,696 B），
+  K90 同机活体亲测 `Active runtime: NPU_HEXAGON`（_bench/g3_mobi_r1_watch.log 归档）。
+  2026-12-29 换装后供体留档参照件 `_bench/ref-donor-v79-abi7/libggml-htp-v79.so`
+  （git-ignored，不入仓）。更早自构件备份 `/tmp/skel_v79_mine_backup_979ae395.so`
+  （`979ae395ced836…`，1,876,424 B，abi RPC 缺）。
+- **配对纪律**: 本 skel 与产品 `libggml-hexagon.so` 配对使用；任何一方单独升级需重验
+  `wire ABI negotiated abi=8` 行（:3990 pairing 闸）。自构件与 host 同树构建，ABI 随
+  源码演进，天然配对。
 - **v79 = 哪台机器**: HTP 架构 v79 = Snapdragon 8 Elite（SM8750）一代，
   对应 k90（M332BF，`ro.soc.model=SM8750`，Android 17）。2026-12-24 k90 首跑
   hexagon 即因本目录只有 v73 而 `failed to open session`（fastrpc 报
