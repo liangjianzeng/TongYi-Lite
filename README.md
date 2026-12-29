@@ -629,7 +629,7 @@ adb logcat | grep -iE "TongYiLite|ggml_vulkan|OpenCL"    # 看 backend devices �
 
 **最新 release**（签名 `CN=TongYiLite`，Android 13+，arm64-v8a）：
 
-> v0.4.1+39 在制（2026-12-29 slotmap lookahead 修复＋自构 v79 skel abi8 配对）；APK 构建后入库补 SHA，当前可下载为下方 v0.4.0 包。  
+> v0.4.1+40 在制（2026-12-30 slotmap lookahead 修复＋自构 v79 skel abi8 配对＋release 测量钮 build）；APK 构建后入库补 SHA，当前可下载为下方 v0.4.0 包。  
 > [⬇️ 下载 `TongYi-Lite-v0.4.0.apk`](https://github.com/liangjianzeng/TongYi-Lite/raw/main/releases/TongYi-Lite-v0.4.0.apk)  
 > v0.4.0+37 · 75,331,495 B（`aapt2 dump badging` 实测 versionName `0.4.0` / versionCode `37`；2026-12-09：**llama.cpp fork 基线升级 v0.9.0 → v1.1.1**（P1 树级换基 + P2 三方合并 116 文件 + P4 API 漂移适配、clover-moe GDN repeat 块随上游删除）+ **Vulkan SPIRV-Headers 构建链修复** + **幽灵模型防御**（孤儿 defaultModelId 目录校验拦截）+ **About 引擎串修复**，见 [版本更新](#版本更新)）  
 > `SHA-256: 7c8028453bedfff38b763f6884cd048f6035dc3438ea8caf3833cd966917384a`

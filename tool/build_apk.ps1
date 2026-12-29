@@ -127,9 +127,15 @@ for ($mi = 0; $mi -lt $Modes.Count; $mi++) {
         Write-Host "== [fast] flutter assemble $m"
         $out = "build\flutter-assemble-$m"
         $platform = if ($m -eq "debug") { "debug_android_application" } else { "release_android_application" }
-        # -Measure 钮：flutter assemble 同样收 --dart-define（2026-12-29 L342 判例）
-        $measDef = if ($Measure) { @("--dart-define=TONGYI_MEASURE_CHANNEL=true") } else { @() }
-        & $Flutter assemble -o $out --define=BuildMode=$m --define=TargetPlatform=android-arm64 @measDef $platform
+        # -Measure 钮：flutter assemble 同样收 --dart-define（2026-12-29 L342 判例）。
+        # 判例2（2026-12-30）：@数组 splat 经 .bat 的 cmd 层会把 `=` 拆成独立 token
+        # （flutter.bat 靠 %* 透传，splat 构造的命令行已把元素拆散）——必须字面量引号
+        # token（--define=BuildMode=… 同型已证可行），勿回退 splat 形式。
+        if ($Measure) {
+            & $Flutter assemble -o $out --define=BuildMode=$m --define=TargetPlatform=android-arm64 "--dart-define=TONGYI_MEASURE_CHANNEL=true" $platform
+        } else {
+            & $Flutter assemble -o $out --define=BuildMode=$m --define=TargetPlatform=android-arm64 $platform
+        }
         if ($LASTEXITCODE) { throw "flutter assemble 失败" }
         $inter = "build\app\intermediates\flutter\$m"
         if ($m -eq "debug") {
@@ -153,9 +159,13 @@ for ($mi = 0; $mi -lt $Modes.Count; $mi++) {
             # 兜底循环永不重入 → 拿旧 APK 过签名验收报“完成”。改索引 for + $mi-- 重入同 mode。
             if ($LASTEXITCODE) { Warn "flutter build apk --debug 失败 → 自动转两步法（根因 3）"; $Fast = $true; $mi--; continue }
         } else {
-            if ($Measure) { Write-Host "== 测量钮：--dart-define=TONGYI_MEASURE_CHANNEL=true" -ForegroundColor Yellow }
-            $measDef = if ($Measure) { @("--dart-define=TONGYI_MEASURE_CHANNEL=true") } else { @() }
-            & $Flutter build apk --release --target-platform android-arm64 @measDef
+            # 判例2（2026-12-30）：splat 经 .bat 拆 `=`；字面量引号 token 透传完好。
+            if ($Measure) {
+                Write-Host "== 测量钮：--dart-define=TONGYI_MEASURE_CHANNEL=true" -ForegroundColor Yellow
+                & $Flutter build apk --release --target-platform android-arm64 "--dart-define=TONGYI_MEASURE_CHANNEL=true"
+            } else {
+                & $Flutter build apk --release --target-platform android-arm64
+            }
             if ($LASTEXITCODE) { throw "flutter build apk 失败" }
         }
     }
