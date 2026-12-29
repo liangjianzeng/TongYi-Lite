@@ -23,8 +23,11 @@ preflight() {
   # [L330 判例] busy 检查禁用「管线 && {...}」收尾函数：计数 0 时 grep -qv '^0$' rc=1
   # →函数返回非零→set -e 在 preflight 调用点静默杀脚本（L330 leg5 秒退案；外层 tee
   # 又掩 rc 看似 0）。改 if/fi＋显式 return 0。
+  # 设备端 grep -c 计数 0 时按 grep 语义 rc=1（＝不忙的正常态）——adb shell 原样透传
+  # 该 rc，pipefail 下会被误判「adb 调用失败」。设备端 `|| true` 吸收，宿主端保留
+  # 真 adb 失败检测（设备离线等）。
   local busy
-  if ! busy=$(adb -s "$K90" shell "rm -f /storage/emulated/0/TongYiLite/vk_flags.conf.test; ps -A | grep -cE 'llama|test-backend'" | tr -d '\r'); then
+  if ! busy=$(adb -s "$K90" shell "rm -f /storage/emulated/0/TongYiLite/vk_flags.conf.test; ps -A | grep -cE 'llama|test-backend' || true" | tr -d '\r'); then
     echo "busy 检查 adb 调用失败"; exit 2
   fi
   if [ "$busy" != "0" ]; then echo "busy: other load ($busy), wait"; exit 2; fi
