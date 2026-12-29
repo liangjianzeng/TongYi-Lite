@@ -12,7 +12,7 @@
   <rect x="24" y="130" width="852" height="86" rx="12" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5"/>
   <text x="44" y="160" fill="#3730a3" font-size="15" font-weight="700">核心洞察</text>
   <text x="44" y="184" fill="#312e81" font-size="14.5">对家 25 t/s ＝ base 12 × τ3.19 ÷ verify1.53 —— 赢在 verify 成本结构，不赢在 base。</text>
-  <text x="44" y="205" fill="#312e81" font-size="14.5">我方 GPU base 11.2–12.0 已打平；差在 verify 结构（GPU 5.4–6.3×，须压到 &lt;1.54×）→ 解法在「换一种 tile 结构的硅」。</text>
+  <text x="44" y="205" fill="#312e81" font-size="14.5">我方 GPU base clean-room 12.2（L329 烟测定版）已打平；差在 verify 结构（GPU 5.4–6.3×，须压到 &lt;1.54×）→ 解法在「换一种 tile 结构的硅」。</text>
 
   <!-- ============ 问题定义 ============ -->
   <text x="24" y="252" fill="#0f172a" font-size="19" font-weight="700">① 问题定义：GPU 线不慢，慢在结构</text>
@@ -161,12 +161,12 @@
   <rect x="312" y="1726" width="278" height="64" rx="8" fill="#ffffff" stroke="#cbd5e1"/>
   <text x="328" y="1750" fill="#d97706" font-size="13" font-weight="700">◐ 进行中 / 阻塞</text>
   <text x="328" y="1770" fill="#475569" font-size="11.5">线B 内核优化 46.6→&lt;40ms（主攻）</text>
-  <text x="328" y="1786" fill="#475569" font-size="11.5">NPU 点火：K90 A17 墙/skel 候工具</text>
+  <text x="328" y="1786" fill="#475569" font-size="11.5">NPU 点火：skel 案已破·候真编译门</text>
   <rect x="600" y="1726" width="276" height="64" rx="8" fill="#fef2f2" stroke="#f87171"/>
   <text x="616" y="1750" fill="#dc2626" font-size="13" font-weight="700">◎ 目标</text>
   <text x="616" y="1770" fill="#475569" font-size="11.5">双引擎 28–29 t/s 稳健超越</text>
   <text x="616" y="1786" fill="#475569" font-size="11.5">K90 同机口径终验最后</text>
 
   <!-- 页脚 -->
-  <text x="450" y="1804" text-anchor="middle" fill="#94a3b8" font-size="11">出处：docs/GPU+NPU方案_理论与设计_20261224.md（§0/§1/§2/§3）· 台账 L155–L218 · 姊妹篇 MobiInfer 硬件分工参考档</text>
+  <text x="450" y="1804" text-anchor="middle" fill="#94a3b8" font-size="11">出处：docs/GPU+NPU方案_理论与设计_20261224.md（§0/§1/§2/§3）· 台账 L155–L329（L329 烟测 12.2 定版）· 姊妹篇 MobiInfer 硬件分工参考档</text>
 </svg>
