@@ -76,6 +76,11 @@ run_arm() {  # $1=GEMM(0|1) $2=round
       break
     fi
   done
+  # [L330 判例] ack 窗超时显式输出——首跑静默 NO_ACK 是 15 分钟诊断延误主因
+  # （设备侧 load_timeout ack 落在脚本窗后，宿主侧零线索）。超时≠作废即走：
+  # 打印后照常冷却，判读时以本行＋设备侧 ack/error 为准。
+  adb -s "$K90" shell "test -f $ACK && cat $ACK" 2>/dev/null | grep -q "$nonce" || \
+    echo "arm=GEMM$gemm round=$rnd NO_ACK (ack窗200s超时——查设备侧 load/timeout 状态)"
   adb -s "$K90" shell "input keyevent KEYCODE_SLEEP" 2>/dev/null
   sleep 150  # 冷却
 }
