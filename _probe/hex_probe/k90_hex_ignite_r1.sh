@@ -5,9 +5,12 @@
 set -u
 ADB=${ADB:-adb}                       # 视在哪个 server：export ADB="adb -P 15037"
 DEV=${DEV:-<redacted-serial>}                  # 跑前 adb devices 实探核对
-BASE=/home/jianzengliang/MyWork/TongYi-Lite
-BIN=$BASE/TongYi-Lite/_probe/moe_probe/build-ndk-hex-r1/bin
-DONOR=$BASE/_probe/mobi_apk_so/lib/arm64-v8a
+# [20261229 主机参数化] DGX 默认值不变；他机（如 Windows Git Bash）跑前 export：
+#   export REPO=/e/DTXY/TongYi-Lite NDK64=<ndk>/toolchains/llvm/prebuilt/<host>/sysroot/usr/lib/aarch64-linux-android
+REPO=${REPO:-/home/jianzengliang/MyWork/TongYi-Lite/TongYi-Lite}
+BIN=$REPO/_probe/moe_probe/build-ndk-hex-r1/bin
+DONOR=${DONOR:-$REPO/_probe/mobi_apk_so/lib/arm64-v8a}
+NDK64=${NDK64:-/home/jianzengliang/android-sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android}
 D=/data/local/tmp/hex_line_k90
 
 echo "[G] 机检 stayon（非 0 归零并查来源）"
@@ -17,9 +20,9 @@ echo "[G] 布装"
 $ADB -s $DEV shell "mkdir -p $D"
 $ADB -s $DEV push "$BIN/libggml.so" "$BIN/libggml-base.so" "$BIN/libggml-cpu.so" \
   "$BIN/libggml-opencl.so" "$BIN/libggml-hexagon.so" \
-  "$BASE/TongYi-Lite/_probe/moe_probe/oclstub/libopencl_stub.so" \
-  "$BASE/TongYi-Lite/_probe/hex_probe/hex_probe1" \
-  /home/jianzengliang/android-sdk/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so \
+  "$REPO/_probe/moe_probe/oclstub/libopencl_stub.so" \
+  "$REPO/_probe/hex_probe/hex_probe1" \
+  "$NDK64/libc++_shared.so" \
   $D/ >/dev/null
 # K90 arch=现代（对家五代数全供体，opt_arch 由 capability 0x2 查询自决，URI 自动拼 libggml-htp-vNN.so）
 $ADB -s $DEV push "$DONOR/libggml-htp-v85.so" "$DONOR/libggml-htp-v81.so" "$DONOR/libggml-htp-v79.so" \
