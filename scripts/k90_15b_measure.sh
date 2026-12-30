@@ -22,6 +22,8 @@ A="adb -s $K90"
 
 # 0) 守卫安全配置（L308 教训：128/512 压死 adbd；512/1024 为下限）
 printf 'TONGYILITE_OOM_PRE_HEADROOM_MB=512\nTONGYILITE_OOM_POST_HEADROOM_MB=1024\n' > /tmp/vk_flags.conf
+# [r7 H5b 20261230] VK_EXTRA 可选追加一行（如 LLAMA_Q3K_PLANES_VERIFY=1）；未设＝与 r6 逐位同
+[ -n "${VK_EXTRA:-}" ] && printf '%s\n' "$VK_EXTRA" >> /tmp/vk_flags.conf
 $A push /tmp/vk_flags.conf /storage/emulated/0/TongYiLite/vk_flags.conf >/dev/null
 
 # 1) 内存预检（avail 必须 >9GB 才跑 6.4GB 权重；不足直接退出让人清后台）
