@@ -19,6 +19,8 @@
 // [tongyi P13 2026-12-26] iq3_xxs bit-plane repack：格式唯一定义处 + 宿主权威参考实现
 // + 字节守恒机检（docs/立项_iq3xxs_gpu_repack探针_20261226.md）
 #include "moe_iq3_xxs_repack.h"
+// [tongyi r7 H4 2026-12-30] offline q3_K plane registry（loader ↔ OpenCL 共享 POD）
+#include "ggml-q3k-planes.h"
 
 #ifdef GGML_OPENCL_USE_ADRENO_BIN_KERNELS
 #include "libdl.h"
@@ -18099,6 +18101,32 @@ static ggml_backend_opencl_context::ggml_cl_i3x_planes * tyl_i3x_ensure_planes(
         cl_mem raw, cl_ulong raw_off, cl_ulong raw_bytes,
         int K, int M, int E);
 
+// ---------------------------------------------------------------------------
+// [tongyi r7 H4 2026-12-30] Offline q3_K plane registry — storage + lookup.
+// Defined here because the only consumer of find() is the OpenCL
+// ggml_backend_opencl_buffer_set_tensor Q3_K 3D MoE path below; the model
+// loader (src/llama-model-loader.cpp) registers file spans at construction and
+// resolves them against the mmap at init_mappings() via the shared header.
+// Entries are keyed by base tensor name; the process-global registry is
+// cleared and rebuilt by every loader construction (marker-gated).
+// ---------------------------------------------------------------------------
+std::vector<q3k_planes_entry> & llama_q3k_planes_entries() {
+    static std::vector<q3k_planes_entry> s_entries;
+    return s_entries;
+}
+
+const q3k_planes_info * llama_q3k_planes_find(const char * name) {
+    if (name == nullptr) {
+        return nullptr;
+    }
+    for (const q3k_planes_entry & e : llama_q3k_planes_entries()) {
+        if (e.name == name) {
+            return &e.info;
+        }
+    }
+    return nullptr;
+}
+
 static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     // [P13 2026-12-26] 权重派生物失效：**只抬「本次写命中的那个分配」的写纪元**。
     // 不抬全局——否则无关激活写会把 repack 池打空 = 每 token 重排（R9 OOM 判例的反面刑场）。
@@ -20336,6 +20364,42 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         const size_t layer_pix      = (size_t)Mc * n_blk * 3;       // uint pixels (6 per rp)
         const size_t se_layer_half2 = n_blk * ((size_t)Mc / 2);     // half2 per layer
 
+        // [tongyi r7 H4 2026-12-30] Offline planes fill: when the loader registered
+        // pre-computed planes for this tensor (tools/q3k_digest.cpp marker
+        // tongyi.q3k_planes_embedded), upload them straight from the mmap'd file
+        // spans and skip the host decode below — the raw q3_K span is then never
+        // dereferenced and stays cold in the page cache. File spans are validated
+        // against the sizes computed above; any mismatch falls back to host decode
+        // (loud log, correct-but-slower). LLAMA_Q3K_PLANES_VERIFY=1 instead forces
+        // the host decode and read-back-compares it against the file spans (H5b).
+        const q3k_planes_info * planes_info = llama_q3k_planes_find(tensor->name);
+        static const bool q3k_planes_verify = [] {
+            const char * e = getenv("LLAMA_Q3K_PLANES_VERIFY");
+            return e && e[0] == '1';
+        }();
+        const bool planes_lengths_ok = planes_info != nullptr &&
+            planes_info->len_q   == (size_t)Ec * layer_pix      * sizeof(cl_uint)     &&
+            planes_info->len_se0 == (size_t)Ec * se_layer_half2 * 2 * sizeof(ggml_fp16_t) &&
+            planes_info->len_se1 == (size_t)Ec * se_layer_half2 * 2 * sizeof(ggml_fp16_t);
+        if (planes_info != nullptr && !planes_lengths_ok) {
+            fprintf(stderr, "[q3k-planes] %s: file span lengths mismatch (q %zu vs %zu, se0 %zu vs %zu, se1 %zu vs %zu) -> host decode\n",
+                    tensor->name,
+                    planes_info->len_q,   (size_t)Ec * layer_pix      * sizeof(cl_uint),
+                    planes_info->len_se0, (size_t)Ec * se_layer_half2 * 2 * sizeof(ggml_fp16_t),
+                    planes_info->len_se1, (size_t)Ec * se_layer_half2 * 2 * sizeof(ggml_fp16_t));
+        }
+        const bool planes_ptrs_ok = planes_info != nullptr &&
+            planes_info->ptr_q != nullptr && planes_info->ptr_se0 != nullptr &&
+            planes_info->ptr_se1 != nullptr;
+        if (planes_info != nullptr && planes_lengths_ok && !planes_ptrs_ok) {
+            // registered but unresolved => non-mmap load (init_mappings resolves
+            // ptr_* only under mmap); host decode stays correct.
+            fprintf(stderr, "[q3k-planes] %s: registered but unresolved (non-mmap load?) -> host decode\n",
+                    tensor->name);
+        }
+        const bool planes_fill = planes_lengths_ok && planes_ptrs_ok && !q3k_planes_verify &&
+            offset == 0 && size == ggml_nbytes(tensor);
+
         cl_int err;
         CL_CHECK((extra->q = clCreateBuffer(context, CL_MEM_READ_WRITE,
                     (size_t)Ec * layer_pix * sizeof(cl_uint), NULL, &err), err));
@@ -20343,6 +20407,28 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
                     (size_t)Ec * se_layer_half2 * 2 * sizeof(ggml_fp16_t), NULL, &err), err));
         CL_CHECK((extra->se1 = clCreateBuffer(context, CL_MEM_READ_WRITE,
                     (size_t)Ec * se_layer_half2 * 2 * sizeof(ggml_fp16_t), NULL, &err), err));
+
+        // [tongyi r7 H4] planes-file fill: three synchronous uploads straight from
+        // the mmap'd file spans (byte copies — the raw span is never touched).
+        if (planes_fill) {
+            if (moe_trace) {
+                fprintf(stderr, "[q3k-prep] %s PLANES-FILE K=%d M=%d E=%d q=%zu se0=%zu se1=%zu\n",
+                        tensor->name, Kc, Mc, Ec,
+                        planes_info->len_q, planes_info->len_se0, planes_info->len_se1);
+            }
+            tyl_wbw_before_write(queue, planes_info->len_q);   // [R-056] parity with the decode path
+            CL_CHECK(clEnqueueWriteBuffer(queue, extra->q, CL_TRUE, 0,
+                        planes_info->len_q, planes_info->ptr_q, 0, NULL, NULL));
+            tyl_wbw_before_write(queue, planes_info->len_se0);
+            CL_CHECK(clEnqueueWriteBuffer(queue, extra->se0, CL_TRUE, 0,
+                        planes_info->len_se0, planes_info->ptr_se0, 0, NULL, NULL));
+            tyl_wbw_before_write(queue, planes_info->len_se1);
+            CL_CHECK(clEnqueueWriteBuffer(queue, extra->se1, CL_TRUE, 0,
+                        planes_info->len_se1, planes_info->ptr_se1, 0, NULL, NULL));
+
+            tensor->extra = extra;
+            return;
+        }
 
         std::vector<cl_uint>     qplane((size_t)Ec * layer_pix, 0);
         std::vector<ggml_fp16_t> se0((size_t)Ec * se_layer_half2 * 2);
@@ -20421,6 +20507,30 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         tyl_wbw_before_write(queue, se1.size() * sizeof(ggml_fp16_t));   // [R-056]
         CL_CHECK(clEnqueueWriteBuffer(queue, extra->se1, CL_TRUE, 0,
                     se1.size() * sizeof(ggml_fp16_t), se1.data(), 0, NULL, NULL));
+
+        // [tongyi r7 H5b] LLAMA_Q3K_PLANES_VERIFY=1: the host decode above ran
+        // against the raw mmap span; read the uploaded planes back from the
+        // device and require bit-exact equality with the offline file spans.
+        // A DIFF log means the offline digest and the engine decode disagree —
+        // the upload still stands (generation continues), but the discrepancy
+        // must be chased before trusting the r7 memory profile.
+        if (q3k_planes_verify && planes_lengths_ok && planes_ptrs_ok) {
+            std::vector<cl_uint>     rb_q  (planes_info->len_q   / sizeof(cl_uint));
+            std::vector<ggml_fp16_t> rb_se0(planes_info->len_se0 / sizeof(ggml_fp16_t));
+            std::vector<ggml_fp16_t> rb_se1(planes_info->len_se1 / sizeof(ggml_fp16_t));
+            CL_CHECK(clEnqueueReadBuffer(queue, extra->q, CL_TRUE, 0,
+                        planes_info->len_q, rb_q.data(), 0, NULL, NULL));
+            CL_CHECK(clEnqueueReadBuffer(queue, extra->se0, CL_TRUE, 0,
+                        planes_info->len_se0, rb_se0.data(), 0, NULL, NULL));
+            CL_CHECK(clEnqueueReadBuffer(queue, extra->se1, CL_TRUE, 0,
+                        planes_info->len_se1, rb_se1.data(), 0, NULL, NULL));
+            const int ok_q   = memcmp(rb_q.data(),  planes_info->ptr_q,   planes_info->len_q)   == 0;
+            const int ok_se0 = memcmp(rb_se0.data(), planes_info->ptr_se0, planes_info->len_se0) == 0;
+            const int ok_se1 = memcmp(rb_se1.data(), planes_info->ptr_se1, planes_info->len_se1) == 0;
+            fprintf(stderr, "[q3k-planes-verify] %s K=%d M=%d E=%d q=%s se0=%s se1=%s\n",
+                    tensor->name, Kc, Mc, Ec,
+                    ok_q ? "OK" : "DIFF", ok_se0 ? "OK" : "DIFF", ok_se1 ? "OK" : "DIFF");
+        }
 
         if (dense2d) {
             // [R-284] planes complete => the GEMV may consume this tensor. Record

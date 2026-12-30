@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-opencl.h"   // [dspark] ggml_backend_opencl_buft_is_svm (bank gate)
 #include "gguf.h"
+#include "ggml-q3k-planes.h" // [tongyi r7 H4 2026-12-30] offline q3_K plane registry (loader <-> OpenCL)
 #include "llama-hparams.h"
 #include "llama.h"
 
@@ -20,6 +21,100 @@
 static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
+
+// ---------------------------------------------------------------------------
+// [tongyi r7 H4 2026-12-30] Offline q3_K planes registry glue (shared header
+// ggml/include/ggml-q3k-planes.h). Storage + find() live in ggml-opencl.cpp;
+// the weak fallback below keeps GGML_OPENCL=OFF builds linkable — there the
+// loader's register/resolve steps become no-ops and host decode remains the
+// only fill path (behavior identical to the un-embedded baseline).
+// ---------------------------------------------------------------------------
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((weak)) std::vector<q3k_planes_entry> & llama_q3k_planes_entries() {
+    static std::vector<q3k_planes_entry> s_entries;
+    return s_entries;
+}
+#endif
+
+// Plane-carrier suffixes written by tools/q3k_digest.cpp:
+//   <name>__plq / <name>__plse0 / <name>__plse1
+static int q3k_plane_suffix(const std::string & name) {
+    if (name.size() >= 5 && name.compare(name.size() - 5, 5, "__plq") == 0) {
+        return 0;
+    }
+    if (name.size() >= 7) {
+        const std::string tail = name.substr(name.size() - 7);
+        if (tail.compare(0, 6, "__plse") == 0 && (tail[6] == '0' || tail[6] == '1')) {
+            return tail[6] == '0' ? 1 : 2;
+        }
+    }
+    return -1;
+}
+
+// Build the offline-plane registry for a plane-embedded GGUF (marker set).
+// Each routed q3_K MoE tensor carries three plane tensors (<base>__plq etc.);
+// register base name -> {file-span offsets, lengths} so ggml-opencl set_tensor
+// can upload the planes straight from the mmap. Throws on structural corruption
+// (missing carrier / base failing the planes gate) — a silent skip would change
+// the memory profile without a trace.
+static void build_q3k_planes_registry(struct gguf_context * gguf_ctx, ggml_context * ctx,
+                                      const llama_file * file, uint16_t file_idx) {
+    auto & entries = llama_q3k_planes_entries();
+    entries.clear();
+
+    const size_t data_off = gguf_get_data_offset(gguf_ctx);
+
+    for (ggml_tensor * cur = ggml_get_first_tensor(ctx); cur != nullptr; cur = ggml_get_next_tensor(ctx, cur)) {
+        const std::string name = cur->name;
+        if (q3k_plane_suffix(name) != 0) {
+            continue;   // only "__plq" carriers anchor the lookup
+        }
+        const std::string base = name.substr(0, name.size() - 5);
+
+        ggml_tensor * base_t = ggml_get_tensor(ctx, base.c_str());
+        ggml_tensor * se0_t  = ggml_get_tensor(ctx, (base + "__plse0").c_str());
+        ggml_tensor * se1_t  = ggml_get_tensor(ctx, (base + "__plse1").c_str());
+        if (base_t == nullptr || se0_t == nullptr || se1_t == nullptr) {
+            throw std::runtime_error(format(
+                "q3k planes: incomplete carrier set for '%s' (base=%d se0=%d se1=%d)",
+                base.c_str(), base_t != nullptr, se0_t != nullptr, se1_t != nullptr));
+        }
+
+        // The base must satisfy the engine's 3D MoE planes gate (mirrors
+        // ggml-opencl set_tensor): Q3_K, E > 1, K % 256 == 0, M % 128 == 0.
+        if (base_t->type != GGML_TYPE_Q3_K || base_t->ne[2] <= 1 ||
+            base_t->ne[0] % 256 != 0 || base_t->ne[1] % 128 != 0) {
+            throw std::runtime_error(format(
+                "q3k planes: base '%s' (type=%d ne=[%d,%d,%d]) fails the planes gate",
+                base.c_str(), (int) base_t->type,
+                (int) base_t->ne[0], (int) base_t->ne[1], (int) base_t->ne[2]));
+        }
+
+        q3k_planes_info info = {};
+        const auto span = [&](ggml_tensor * t, const char * carrier_suffix, size_t & off, size_t & len) {
+            const std::string tname = base + carrier_suffix;
+            const int64_t tidx = gguf_find_tensor(gguf_ctx, tname.c_str());
+            if (tidx < 0) {
+                throw std::runtime_error(format("q3k planes: tensor '%s' missing from GGUF", tname.c_str()));
+            }
+            off = data_off + gguf_get_tensor_offset(gguf_ctx, tidx);
+            len = ggml_nbytes(t);
+            if (off + len > file->size()) {
+                throw std::runtime_error(format("q3k planes: '%s' span [%zu,%zu) exceeds file size %zu",
+                    tname.c_str(), off, off + len, file->size()));
+            }
+        };
+        span(cur,       "__plq",   info.off_q,   info.len_q);
+        span(se0_t,     "__plse0", info.off_se0, info.len_se0);
+        span(se1_t,     "__plse1", info.off_se1, info.len_se1);
+        // ptr_* stay null here; init_mappings() resolves them against the mapping.
+
+        entries.push_back(q3k_planes_entry { base, file_idx, info });
+    }
+
+    LLAMA_LOG_INFO("%s: registered %zu offline q3_K plane span set(s) (raw q3_K spans stay cold; planes upload from file)\n",
+            __func__, entries.size());
+}
 
 const char * llama_file_version_name(llama_fver version) {
     switch (version) {
@@ -583,6 +678,16 @@ llama_model_loader::llama_model_loader(
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
+        // [tongyi r7 H4 2026-12-30] Plane-embedded GGUF detection (marker written
+        // by tools/q3k_digest.cpp). The registry is process-global: clear it on
+        // every construction so a model switch can never leave stale (dangling)
+        // entries behind, then re-register below when the marker is set.
+        uint32_t q3k_planes_marker = 0;
+        const bool q3k_planes_embedded =
+            get_key("tongyi.q3k_planes_embedded", q3k_planes_marker, false) &&
+            q3k_planes_marker == 1;
+        llama_q3k_planes_entries().clear();
+
         files.emplace_back(new llama_file(fname.c_str(), "rb", use_direct_io));
         contexts.emplace_back(ctx);
 
@@ -595,9 +700,20 @@ llama_model_loader::llama_model_loader(
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
             }
+            if (q3k_planes_embedded && q3k_plane_suffix(tensor_name) >= 0) {
+                // plane carrier tensors are not model weights: they stay out of
+                // weights_map / n_bytes / n_elements so progress, size and BPW
+                // reporting remain identical to the un-embedded baseline; the
+                // registry below carries their file spans instead.
+                continue;
+            }
             n_elements += ggml_nelements(cur);
             n_bytes    += ggml_nbytes(cur);
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+        }
+
+        if (q3k_planes_embedded) {
+            build_q3k_planes_registry(metadata, ctx, files.back().get(), 0);
         }
         auto paths = splits;
         uint16_t n_split = 0;
@@ -784,6 +900,14 @@ llama_model_loader::llama_model_loader(
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
 
+        // [tongyi r7 H4 2026-12-30] symmetric with the fname path above: marker
+        // read, registry clear, carrier skip, registry build.
+        uint32_t q3k_planes_marker = 0;
+        const bool q3k_planes_embedded =
+            get_key("tongyi.q3k_planes_embedded", q3k_planes_marker, false) &&
+            q3k_planes_marker == 1;
+        llama_q3k_planes_entries().clear();
+
         files.emplace_back(new llama_file(file));
         contexts.emplace_back(ctx);
 
@@ -794,9 +918,16 @@ llama_model_loader::llama_model_loader(
             if (weights_map.find(tensor_name) != weights_map.end()) {
                 throw std::runtime_error(format("invalid model: tensor '%s' is duplicated", ggml_get_name(cur)));
             }
+            if (q3k_planes_embedded && q3k_plane_suffix(tensor_name) >= 0) {
+                continue;   // plane carrier: registered below, not a model weight
+            }
             n_elements += ggml_nelements(cur);
             n_bytes    += ggml_nbytes(cur);
             weights_map.emplace(tensor_name, llama_tensor_weight(files.back().get(), 0, metadata, cur));
+        }
+
+        if (q3k_planes_embedded) {
+            build_q3k_planes_registry(metadata, ctx, files.back().get(), 0);
         }
     } else {
         get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name, false);
@@ -1799,6 +1930,19 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
                 mlock_mmaps->emplace_back(std::move(mlock_mmap));
             }
             mappings.emplace_back(std::move(mapping));
+        }
+    }
+
+    // [tongyi r7 H4] Resolve the offline q3_K plane spans against the file
+    // mappings (the constructor registered file-relative offsets only). A
+    // non-mmap load leaves ptr_* null and ggml-opencl set_tensor falls back to
+    // host decode (logged per tensor there).
+    if (use_mmap && !llama_q3k_planes_entries().empty()) {
+        for (auto & e : llama_q3k_planes_entries()) {
+            const void * base = mappings.at(e.file_idx)->addr();
+            e.info.ptr_q   = (const uint8_t *) base + e.info.off_q;
+            e.info.ptr_se0 = (const uint8_t *) base + e.info.off_se0;
+            e.info.ptr_se1 = (const uint8_t *) base + e.info.off_se1;
         }
     }
 

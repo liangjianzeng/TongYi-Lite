@@ -403,6 +403,162 @@ static int64_t oom_headroom_bytes(const char *name, int64_t default_mb) {
     return (int64_t)mb << 20;
 }
 
+// [tongyi r7 H4c 2026-12-30] Pre-load OOM estimate correction for plane-embedded
+// GGUFs. tools/q3k_digest.cpp embeds the batched-MoE q3_K planes as carrier
+// tensors and flags the file with KV marker tongyi.q3k_planes_embedded == 1;
+// the engine then uploads the planes straight from the mmap and never
+// dereferences the raw q3_K span, which stays cold in the page cache. The plain
+// weights_est = st_size proxy would over-count that cold span, so walk the GGUF
+// header (KV section + tensor records; layout mirrored from
+// tools/q3k_digest.cpp gguf_header_scan) and return the raw q3_K bytes to
+// subtract. Returns 0 for unmarked files — their estimate stays bit-identical
+// to the r6 baseline. Any parse anomaly also yields 0 (conservative direction:
+// the pre-check simply stays stricter).
+static bool gguf_kv_skip(const uint8_t * & p, const uint8_t * end, uint32_t type, int depth) {
+    if (depth > 4) {
+        return false;
+    }
+    switch (type) {
+        case GGUF_TYPE_UINT8: case GGUF_TYPE_INT8: case GGUF_TYPE_BOOL: {
+            if ((size_t)(end - p) < 1) return false;
+            p += 1;
+            return true;
+        }
+        case GGUF_TYPE_UINT16: case GGUF_TYPE_INT16: {
+            if ((size_t)(end - p) < 2) return false;
+            p += 2;
+            return true;
+        }
+        case GGUF_TYPE_UINT32: case GGUF_TYPE_INT32: case GGUF_TYPE_FLOAT32: {
+            if ((size_t)(end - p) < 4) return false;
+            p += 4;
+            return true;
+        }
+        case GGUF_TYPE_UINT64: case GGUF_TYPE_INT64: case GGUF_TYPE_FLOAT64: {
+            if ((size_t)(end - p) < 8) return false;
+            p += 8;
+            return true;
+        }
+        case GGUF_TYPE_STRING: {
+            uint64_t n = 0;
+            memcpy(&n, p, 8);
+            p += 8;
+            if ((size_t)(end - p) < n) return false;
+            p += n;
+            return true;
+        }
+        case GGUF_TYPE_ARRAY: {
+            uint32_t elem = 0;
+            uint64_t cnt = 0;
+            memcpy(&elem, p, 4);
+            memcpy(&cnt, p + 4, 8);
+            p += 12;
+            if (cnt > 10000000) return false;
+            for (uint64_t i = 0; i < cnt; ++i) {
+                if (!gguf_kv_skip(p, end, elem, depth + 1)) return false;
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+static int64_t gguf_q3k_cold_raw_bytes(const char * path, int64_t file_size) {
+    if (path == nullptr || file_size <= 0) {
+        return 0;
+    }
+    // The header (KV section + tensor records) is a few MB at most; the digest
+    // tool itself caps header parsing at 64 MB. Mirror that cap.
+    static const int64_t kHeaderCap = 64ll * 1024 * 1024;
+    const size_t cap = (size_t) std::min<int64_t>(file_size, kHeaderCap);
+    std::vector<uint8_t> buf;
+    {
+        FILE * f = fopen(path, "rb");
+        if (f == nullptr) {
+            return 0;
+        }
+        buf.resize(cap);
+        const size_t got = fread(buf.data(), 1, cap, f);
+        fclose(f);
+        buf.resize(got);
+    }
+    if (buf.size() < 24 || memcmp(buf.data(), "GGUF", 4) != 0) {
+        return 0;
+    }
+    const uint8_t * p   = buf.data();
+    const uint8_t * end = p + buf.size();
+    auto take = [&](void * dst, size_t n) -> bool {
+        if ((size_t)(end - p) < n) return false;
+        memcpy(dst, p, n);
+        p += n;
+        return true;
+    };
+    auto take_str = [&](std::string & s) -> bool {
+        uint64_t n = 0;
+        if (!take(&n, 8) || (size_t)(end - p) < n) return false;
+        s.assign((const char *) p, (size_t) n);
+        p += n;
+        return true;
+    };
+
+    p += 4; // magic
+    uint32_t version = 0;
+    if (!take(&version, 4)) return 0;
+    if (version < 2 || version > 3) return 0;
+    uint64_t n_tensors = 0, n_kv = 0;
+    if (version == 2) {
+        uint32_t a = 0, b = 0;
+        if (!take(&a, 4) || !take(&b, 4)) return 0;
+        n_tensors = a;
+        n_kv      = b;
+    } else {
+        if (!take(&n_tensors, 8) || !take(&n_kv, 8)) return 0;
+    }
+    if (n_tensors > 1000000 || n_kv > 100000) return 0;
+
+    bool embedded = false;
+    for (uint64_t i = 0; i < n_kv; ++i) {
+        std::string key;
+        uint32_t type = 0;
+        if (!take_str(key) || !take(&type, 4)) return 0;
+        if (key == "tongyi.q3k_planes_embedded" && type == GGUF_TYPE_UINT32) {
+            uint32_t v = 0;
+            if (!take(&v, 4)) return 0;
+            embedded = (v == 1);
+            if (embedded) break;
+        } else if (!gguf_kv_skip(p, end, type, 0)) {
+            return 0;
+        }
+    }
+    if (!embedded) {
+        return 0;
+    }
+
+    int64_t cold = 0;
+    for (uint64_t i = 0; i < n_tensors; ++i) {
+        std::string name;
+        uint32_t n_dims = 0, type = 0;
+        uint64_t dims[4] = { 0, 0, 0, 0 };
+        uint64_t off = 0;
+        if (!take_str(name) || !take(&n_dims, 4)) return 0;
+        if (n_dims > 4) return 0;
+        for (uint32_t d = 0; d < n_dims; ++d) {
+            if (!take(&dims[d], 8)) return 0;
+        }
+        if (!take(&type, 4) || !take(&off, 8)) return 0;
+        // Conversion gate — mirrors ggml-opencl set_tensor 3D MoE planes and
+        // tools/q3k_digest.cpp q3k_gate_reason (Q3_K, 3 dims, E > 1,
+        // K % 256 == 0, M % 128 == 0). Raw bytes = ggml_row_size(Q3_K) per row.
+        if (type == GGML_TYPE_Q3_K && n_dims == 3 && dims[2] > 1 &&
+            dims[0] % 256 == 0 && dims[1] % 128 == 0) {
+            const uint64_t row = ((dims[0] + 255) / 256) * 110;
+            cold += (int64_t)(row * dims[1] * dims[2]);
+        }
+    }
+    return cold;
+}
+
 // [TongYi-Lite 2026-11-08 reload 竞态修复①] 在飞 decode 计数。
 // 病根：load() 的 prefill-warmup（本文件 llama_decode 调用点）与 generate/completion 的
 // decode 全都不持 mtx，而 unload() 只看 is_running 就直接 llama_free(context)。于是第二次
@@ -1103,6 +1259,14 @@ struct InferenceEngine {
                 // dense 常驻；slot 窗口按 bank×单槽全层驻留字节（Dart 从 manifest
                 // Σ bytes_per_expert 算得，缺省回退 MiniCPM 常量）+ 256MB 运行时缓冲。
                 int64_t weights_est = (int64_t)pst.st_size;
+                // [tongyi r7 H4c] plane-embedded GGUF: subtract the raw q3_K span
+                // that stays cold in the page cache (the engine uploads the offline
+                // planes instead of host-decoding the raw blocks). Unmarked files
+                // get cold == 0 => estimate bit-identical to the r6 baseline.
+                const int64_t cold_raw = gguf_q3k_cold_raw_bytes(model_path, pst.st_size);
+                if (cold_raw > 0 && cold_raw < weights_est) {
+                    weights_est -= cold_raw;
+                }
                 if (split_moe) {
                     const int64_t slot_bytes = moe_slot_bytes > 0 ? moe_slot_bytes : 1351680;
                     if (moe_resident_bytes > 0) {
@@ -1122,11 +1286,22 @@ struct InferenceEngine {
                     }
                 }
                 const int64_t pre_headroom = oom_headroom_bytes("TONGYILITE_OOM_PRE_HEADROOM_MB", 1024);
-                char cmsg[256];
-                snprintf(cmsg, sizeof(cmsg),
-                         "oom-guard 预检：可用 %.2f GB，权重估算 %.2f GB，预检余量 %.0f MB，旁路=%s",
-                         avail_pre / 1073741824.0, weights_est / 1073741824.0,
-                         pre_headroom / 1048576.0, oom_guard_disabled() ? "开" : "关");
+                char cmsg[384];
+                if (cold_raw > 0) {
+                    // [tongyi r7 H4c] show the cold-span correction so the guard's
+                    // inputs and math stay visible to the user (same discipline as
+                    // the un-adjusted line).
+                    snprintf(cmsg, sizeof(cmsg),
+                             "oom-guard 预检：可用 %.2f GB，权重估算 %.2f GB（文件 %.2f GB − 冷 raw %.2f GB），预检余量 %.0f MB，旁路=%s",
+                             avail_pre / 1073741824.0, weights_est / 1073741824.0,
+                             (double) pst.st_size / 1073741824.0, cold_raw / 1073741824.0,
+                             pre_headroom / 1048576.0, oom_guard_disabled() ? "开" : "关");
+                } else {
+                    snprintf(cmsg, sizeof(cmsg),
+                             "oom-guard 预检：可用 %.2f GB，权重估算 %.2f GB，预检余量 %.0f MB，旁路=%s",
+                             avail_pre / 1073741824.0, weights_est / 1073741824.0,
+                             pre_headroom / 1048576.0, oom_guard_disabled() ? "开" : "关");
+                }
                 LOGI("[oom-guard] %s", cmsg);
                 reportLoadingLog(cmsg);
                 if (!oom_guard_disabled() && avail_pre > 0 && avail_pre - weights_est < pre_headroom) {
