@@ -433,12 +433,28 @@ llama_model_minicpm5_moe::graph::graph(const llm_graph_params & params) :
 
         // MoE or dense FFN
         if ((uint32_t) il >= hparams.n_layer_dense_lead) {
+            // [minicpm5-dec-window-fix 2026-12-31] MoE-SSD 阶段选张量（对齐
+            // qwen35moe.cpp build_layer_ffn :715-718 与 lfm-base.cpp :112-114）：
+            // decode 用每层独立的窗口张量（base 上的 .dec 视图，ne[2]=c+K），
+            // prefill 用共享视图（ne[2]=prefill_cap）。两者 ne[2] 不同、在 base 上
+            // 偏移不同，必须由 moe_decode_phase 决定，不能共用。
+            //
+            // 此前 minicpm5 恒传 prefill 张量：窗口模式下运行侧（llama-moe-slot
+            // dec_bindings）把专家写进 .dec 段（base offset=prefill_cap），图侧
+            // matmul 却仍读 prefill 段（offset 0）→ 读错区，decode 首步起输出错乱
+            // （#0 来自 prefill 路故正确，#1 起分叉；mi13 m2w/m2q 实锤，各窗口配置
+            // 错 token 互异因 slot id 随 DW/PF 而变）。decode_window 未开时 .dec 为
+            // null，恒走 prefill，baseline 行为逐字节不变。
+            const auto & L = model.layers[il];
+            ggml_tensor * p_up   = moe_decode_phase && L.ffn_up_exps_dec   ? L.ffn_up_exps_dec   : L.ffn_up_exps;
+            ggml_tensor * p_gate = moe_decode_phase && L.ffn_gate_exps_dec ? L.ffn_gate_exps_dec : L.ffn_gate_exps;
+            ggml_tensor * p_down = moe_decode_phase && L.ffn_down_exps_dec ? L.ffn_down_exps_dec : L.ffn_down_exps;
             ggml_tensor * moe_out = build_moe_ffn(cur,
-                    model.layers[il].ffn_gate_inp,
-                    model.layers[il].ffn_up_exps,
-                    model.layers[il].ffn_gate_exps,
-                    model.layers[il].ffn_down_exps,
-                    model.layers[il].ffn_exp_probs_b,
+                    L.ffn_gate_inp,
+                    p_up,
+                    p_gate,
+                    p_down,
+                    L.ffn_exp_probs_b,
                     n_expert, n_expert_used,
                     LLM_FFN_SILU,
                     hparams.expert_weights_norm,
