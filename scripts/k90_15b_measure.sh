@@ -31,7 +31,11 @@ $A shell "test -f $MODELS/$MODEL_ID.gguf" 2>/dev/null || { echo "模型文件缺
 
 for r in $(seq 1 "$ROUNDS"); do
   NONCE="${TAG}_r${r}_$(date +%s)"
-  $A shell "am force-stop $APK; rm -f $CMD $ACK; input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
+  # [teardown 静默窗移植 20261230] w2fix run1 r2 判例：force-stop 后 2s 即点火，
+  #   7.7GB 页释放与加载 ramp 重叠 → LowMemDetector level 4(ai) → +117s SIGKILL。
+  #   隔 12s 再 WAKEUP/点火；测量窗不变（load_ms 自 loadModel 起算），不触口径。
+  #   LCO 轮2 同险（轮1 6.4GB app teardown）。轮1 干净首发，12s 仅为对齐纪律。
+  $A shell "am force-stop $APK; rm -f $CMD $ACK; sleep 12; input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
   # launch 验证（冻结案 20261229：不验证就 push，冻结轮白跑 300s）
   LOK=0
   for _ in 1 2 3; do
