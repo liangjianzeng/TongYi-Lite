@@ -81,8 +81,13 @@ for r in $(seq 1 "$ROUNDS"); do
       WF=$($A shell "dumpsys power | grep -m1 mWakefulness" 2>/dev/null | tr -d '\r' || true)
       case "$WF" in *Dozing*|*Off*) echo "round=$r mid-round re-wake ($WF)"; \
         $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard" 2>/dev/null || true ;; esac
+      # [r6 X2 教训 20261230] ③race 修复：原 pid 已死（lmkd 杀）⇒ cmd 被死实例
+      # 消费，re-front 新实例仅启动时扫 cmd → cmdless 空转（r6 两轮判例）。
+      # pid 死⇒先重推 cmd（同 nonce）再 monkey；pid 活⇒不重推（防生成中双发）。
       F=$($A shell "dumpsys window | grep -m1 mCurrentFocus" 2>/dev/null | tr -d '\r' || true)
       case "$F" in *"$APK"*) ;; *) echo "round=$r mid-round re-front ($F)"; \
+        P=$($A shell "pidof $APK" 2>/dev/null | tr -d '\r' || true); \
+        if [ -z "$P" ]; then echo "round=$r pid-dead -> re-push cmd"; $A push /tmp/k15b.json "$CMD" >/dev/null 2>&1 || true; fi; \
         $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; monkey -p $APK -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1 || true ;; esac
     fi
   done
