@@ -70,10 +70,15 @@ for r in $(seq 1 "$ROUNDS"); do
       DONE=1; break
     fi
     # 轮内屏幕守卫：每 ~60s 查一次，Dozing 即复醒（防 mid-round 超时冻结）
+    # [20261230 增] 轮内后台守卫：焦点离开 app＝Greeze 冻结风险（r2 判例：用户开微信→
+    #   app 退后台被冻 adj200→cmd 已消费但 load 挂起→无 ack，L354③），检出即 re-front。
     if [ $((i % 12)) -eq 0 ]; then
       WF=$($A shell "dumpsys power | grep -m1 mWakefulness" 2>/dev/null | tr -d '\r' || true)
       case "$WF" in *Dozing*|*Off*) echo "round=$r mid-round re-wake ($WF)"; \
         $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard" 2>/dev/null || true ;; esac
+      F=$($A shell "dumpsys window | grep -m1 mCurrentFocus" 2>/dev/null | tr -d '\r' || true)
+      case "$F" in *"$APK"*) ;; *) echo "round=$r mid-round re-front ($F)"; \
+        $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; monkey -p $APK -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1 || true ;; esac
     fi
   done
   if [ "$DONE" != 1 ]; then
@@ -83,7 +88,11 @@ for r in $(seq 1 "$ROUNDS"); do
   # 内容判据（防假绿，禁 tok-md5）
   $A shell "head -c 700 $ACK" 2>/dev/null | grep -q "responsePreview" && \
     echo "  preview: $($A shell "head -c 700 $ACK" 2>/dev/null | grep -o '"responsePreview":"[^"]*' | cut -c20-80)"
-  $A shell "input keyevent KEYCODE_SLEEP" 2>/dev/null
+  # [20261230 K90 FP锁修正] 轮间 SLEEP→息屏复锁（FP 主锁，dismiss-keyguard no-op）→
+  #   下轮启动于锁屏后（r2 判例：launch-verify 3 试皆败 focus=NotificationShade，L354②）。
+  #   轮间保持亮屏（stay_on=7 护航，GLOBAL 键），仅末轮后 SLEEP；屏幕纪律不变：
+  #   即用即睡、末轮即睡，不彻夜待命。
+  if [ "$r" -ge "$ROUNDS" ]; then $A shell "input keyevent KEYCODE_SLEEP" 2>/dev/null; fi
   [ "$r" -lt "$ROUNDS" ] && { echo "cooldown 150s"; sleep 150; }
 done
 echo "== 判读：ok=true＋decode t/s 三行取中位＝今日 15B K90 GPU 数（对照 12-24 旧值 11.2-12.0；同机同模可比）"
