@@ -264,6 +264,8 @@ static void run_bench(ggml_backend_dev_t ocl, ggml_type qt,
 static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type qt,
                       int K, int N, int E, int n_used, const char * label, bool broadcast = true,
                       int n_tok = 1) {
+    // [LCO-q3K 2026-12-30] MOE_PROBE_Q3K_ONLY=1 = q3_K 3D batched real-shape single-group fast run
+    if (getenv("MOE_PROBE_Q3K_ONLY") && qt != GGML_TYPE_Q3_K) { return; }
     // [tongyi R11 2026-12-18] MOE_PROBE_Q6K_ONLY=1 = 只跑 Q6_K 形（quant 重判例的
     // 单组快跑引信，R11 注释欠账补齐；K30 烟测/K90 收网共用）。
     if (getenv("MOE_PROBE_Q6K_ONLY") && qt != GGML_TYPE_Q6_K) { return; }
@@ -418,6 +420,10 @@ static void run_shape(ggml_backend_dev_t ocl, ggml_backend_dev_t cpu, ggml_type 
                 } else if (qt == GGML_TYPE_Q5_K) {
                     // [tongyi 2026-12-17] R3 全GPU：CPU 参考 dequantize_row_q5_K（ggml-quants.c:1796 同源）
                     dequantize_row_q5_K((const block_q5_K *)(qdata.data() + (size_t)e * slice_b),
+                                        tmp.data(), (size_t)K * N);
+                } else if (qt == GGML_TYPE_Q3_K) {
+                    // [LCO-q3K 2026-12-30] CPU reference dequantize_row_q3_K (ggml-quants, same as dense leg)
+                    dequantize_row_q3_K((const block_q3_K *)(qdata.data() + (size_t)e * slice_b),
                                         tmp.data(), (size_t)K * N);
                 } else {
                     die("unsupported type");
@@ -1657,6 +1663,17 @@ int main() {
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMV-down-tok1", true, 1);
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 2048, 512, 160, 8, "Q6K-GEMV-updir-tok1", true, 1);
         run_shape(ocl, cpu, GGML_TYPE_Q6_K, 512, 2048, 160, 8, "Q6K-GEMV-down-tok8", true, 8);
+    }
+    // [LCO-q3K 2026-12-30] q3_K 3D batched real shapes — first probe of the q3_K batched
+    // gate chain (open debt: full-GPU route :68 q3_K batched gating pending on 830).
+    // MiniCPM5-MoE real shapes: gate/up K=2048 N=512, down K=512 N=2048, E=160,
+    // topk=16 (gguf expert_used_count). n_tok=1 = decode (app LCO first-decode, gemv
+    // arm); tok16 = batch arm coverage. MOE_PROBE_Q3K_ONLY=1 single-group fast run.
+    if (getenv("MOE_PROBE_Q3K_ONLY")) {
+        rng_state = 4242;
+        run_shape(ocl, cpu, GGML_TYPE_Q3_K, 2048, 512, 160, 16, "Q3K-gateup-tok1", true, 1);
+        run_shape(ocl, cpu, GGML_TYPE_Q3_K, 512, 2048, 160, 16, "Q3K-down-tok1", true, 1);
+        run_shape(ocl, cpu, GGML_TYPE_Q3_K, 2048, 512, 160, 16, "Q3K-gateup-tok16", true, 16);
     }
     // [tongyi R12 2026-12-18] iq3_s gemm 臂金标（down×3 = blk.2/3/4 真形状，≈4% 权重；
     // gemv 臂 R1 在册不重复）。出生即坏案破案核（pragma 头，8dbb6f84）。组入口 LCG

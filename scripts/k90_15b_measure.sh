@@ -2,6 +2,8 @@
 # K90 15B 实机 t/s（用户令＝唯一要交的数；L308 事故后安全版）
 # 用法：先人工确认 K90 可用（微信退干净/看屏），然后 K90=<adb目标> ./k90_15b_measure.sh [X3|X1]
 # 可选 env：MODEL_ID=<models/ 下文件名去 .gguf> TAG=<ack标签>（LCO 复测用；默认 IQ3_XXS/k15b）
+#   SMARTMOE=<0|1>：非空时 cmd 追加 "smartMoe" 键（measure_cmd.dart:253-265 覆盖持久化
+#   设置并 forceReload）——20261230 重打包件腿用 SMARTMOE=0 钉明整包形态＋强制重载新文件
 # 纪律：守卫余量禁 <512（L308 判例）；腿前 mem 预检；X3/冷却 150s/temp0/MT64/CTX2048；WAKEUP 即用即 SLEEP
 # 20261229 冻结案加固：①launch 验证（wakefulness+前台焦点，3 重试）②轮内屏幕守卫（每 ~60s 查 Dozing 即复醒）
 #   ③NO_ACK 现场保全（wakefulness/focus/app_pid/cgroup.freeze/尾日志）④MODEL_ID/TAG 可覆盖
@@ -54,7 +56,9 @@ for r in $(seq 1 "$ROUNDS"); do
   # 首真用＝换带锚点，X3 重锚）/ maxTokens0（事实无上限，92-93tok 自然带为锚）/
   # newSession:true（R2' 判例灭历史滚动，今日 r1 实测 prompt 829ms clean-room）/
   # n_threads 摘除（解析器不认该键，线程数随 app 配置）。
-  printf '{"modelId":"%s","prompt":"请用三句话介绍量子计算的基本原理。","tag":"%s","timeoutMs":280000,"backend":"opencl","nonce":"%s","contextSize":4096,"temp":0,"maxTokens":0,"newSession":true}' "$MODEL_ID" "$TAG" "$NONCE" > /tmp/k15b.json
+  SMARTMOE_JSON=""
+  [ -n "${SMARTMOE:-}" ] && SMARTMOE_JSON=",\"smartMoe\":\"$SMARTMOE\""
+  printf '{"modelId":"%s","prompt":"请用三句话介绍量子计算的基本原理。","tag":"%s","timeoutMs":280000,"backend":"opencl","nonce":"%s","contextSize":4096,"temp":0,"maxTokens":0,"newSession":true%s}' "$MODEL_ID" "$TAG" "$NONCE" "$SMARTMOE_JSON" > /tmp/k15b.json
   $A push /tmp/k15b.json "$CMD" >/dev/null
   echo "round=$r nonce=$NONCE pushed, waiting ack..."
   DONE=0

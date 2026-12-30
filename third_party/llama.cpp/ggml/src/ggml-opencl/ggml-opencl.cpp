@@ -18252,7 +18252,16 @@ static void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         return;
     }
 
-    if (tensor->type == GGML_TYPE_Q3_K) {
+    // [tongyi 2026-12-30] 2D 门（镜像 iq3_s:18345 / iq4_xs:20428 / iq3_xxs 门）：仅 2D
+    // 权重做 SoA——3D MoE 专家权重必须落到下方 batched planes 准备块（:20175，q/se0/se1），
+    // 否则 batched gate2（planes_q3_k）无 planes 可消费。修复前：本支（上游 v0.9.0 SoA
+    // 代码，无形状门）在 SOA_Q 下对一切 q3_K 张量无条件遮蔽 planes 块（编译器 DCE 之——
+    // shipped .so DWARF 行号缺口 20175-20429 实锤），3D MoE q3_K 拿到 qs/hm/sc/d SoA
+    // extra 而 q/se0/se1 恒 NULL ⇒ GATE-FAIL[planes_q3_k] ⇒ GGML_ABORT（K90 LCO X2
+    // SIGABRT + probe q3k_err2:508-509 route ADMITTED→GATE-FAIL 链）。batched-only 契约：
+    // 准入/派发同门（路由表 mmid_q3_k_batched 行，set_tensor/support 失配走 GGML_ABORT
+    // 不静默）。2D 行为逐字节不变（门恒过）。
+    if (tensor->type == GGML_TYPE_Q3_K && tensor->ne[2] == 1 && tensor->ne[3] == 1) {
         GGML_ASSERT(offset == 0 && size == ggml_nbytes(tensor));
         ggml_tensor_extra_cl * extra_orig = (ggml_tensor_extra_cl *)tensor->extra;
         GGML_ASSERT(extra_orig && "Tensors in OpenCL backend should have been allocated and initialized");

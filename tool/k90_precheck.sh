@@ -12,7 +12,7 @@ ADB="${ADB:-adb}"
 APK=com.dgxspark.tongyilite
 MDIR=/storage/emulated/0/TongYiLite
 IQ3_SIZE_EXPECT=6847722784
-LCO_SIZE_EXPECT=6819610624
+LCO_SIZE_EXPECT=6819614720
 RED=0
 ok()   { echo "  GREEN  $*"; }
 warn() { echo "  YELLOW $*"; }
@@ -65,7 +65,7 @@ if [ "${SKIP_LCO_CHECK:-0}" = "1" ]; then
   warn "LCO 尺寸检查按 SKIP_LCO_CHECK=1 跳过"
 else
   sz_lco=$("$ADB" -s "$K90" shell "stat -c %s $MDIR/models/minicpm5-15b-a2.5b-q3gud-std.gguf 2>/dev/null" | tr -d '\r')
-  if [ "$sz_lco" = "$LCO_SIZE_EXPECT" ]; then ok "LCO 尺寸对（$sz_lco B，sha eaf2ebe8 已验）"; else
+  if [ "$sz_lco" = "$LCO_SIZE_EXPECT" ]; then ok "LCO 尺寸对（$sz_lco B，sha 1c1092d0 重打包件已验；原包备份 .eaf2ebe8.orig）"; else
     red "LCO 尺寸红（实=$sz_lco 期望=$LCO_SIZE_EXPECT；L319 失踪案同款——app 模型管理清理嫌疑）"
   fi
 fi
