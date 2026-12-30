@@ -37,7 +37,12 @@ for r in $(seq 1 "$ROUNDS"); do
   #   7.7GB 页释放与加载 ramp 重叠 → LowMemDetector level 4(ai) → +117s SIGKILL。
   #   隔 12s 再 WAKEUP/点火；测量窗不变（load_ms 自 loadModel 起算），不触口径。
   #   LCO 轮2 同险（轮1 6.4GB app teardown）。轮1 干净首发，12s 仅为对齐纪律。
-  $A shell "am force-stop $APK; rm -f $CMD $ACK; sleep 12; input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
+  $A shell "am force-stop $APK; rm -f $CMD $ACK; sleep 12" 2>/dev/null
+  # [r5 暖态协议 20261230] prewarm 页缓存：force-stop 静默窗后、点火前把模型文件读进
+  #   page cache，使 mmap load 走缓存。判例 L312/313 暖态 load 17.3s＜杀窗 19-26s
+  #   （r1-r4 冷载 19-26s 死、仅 66-69% 载入，L356）。不改 decode t/s 口径（仅载入提速）。
+  $A shell "cat $MODELS/$MODEL_ID.gguf > /dev/null" 2>/dev/null
+  $A shell "input keyevent KEYCODE_WAKEUP; sleep 1; wm dismiss-keyguard; monkey -p $APK -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" 2>/dev/null
   # launch 验证（冻结案 20261229：不验证就 push，冻结轮白跑 300s）
   LOK=0
   for _ in 1 2 3; do
