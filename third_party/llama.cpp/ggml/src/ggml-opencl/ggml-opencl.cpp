@@ -13072,6 +13072,56 @@ static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const g
     return false;
 }
 
+// [TongYi-Lite L1 PoC 2026-12-31] OpenCL 事件机制（device + backend iface）。
+// 契约参照 CUDA：ggml-cuda.cu:3594-3598 record=流上打点、:3600-3604 wait=异步流等待、
+// :4720-4749 事件对象生命周期。cl_event 首次 record 时懒创建；重记录 = 先 release 旧句柄
+// 再重新 enqueue marker（队列在命令完成前保留事件数据 —— 本文件 sync_with_other_backends
+// :13114-13124 与 STEP_SYNC :13089-13094 的 release-while-referenced 即此模式）。
+static ggml_backend_event_t ggml_backend_opencl_device_event_new(ggml_backend_dev_t dev) {
+    return new ggml_backend_event {
+        /* .device  = */ dev,
+        /* .context = */ nullptr,
+    };
+}
+
+static void ggml_backend_opencl_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_UNUSED(dev);
+    if (event->context != nullptr) {
+        CL_CHECK(clReleaseEvent((cl_event)event->context));
+    }
+    delete event;
+}
+
+static void ggml_backend_opencl_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
+    GGML_UNUSED(dev);
+    if (event->context == nullptr) {
+        // 尚未 record：视为已完成（CUDA 契约：未 record 的事件 synchronize 立即返回）。
+        return;
+    }
+    cl_event evt = (cl_event)event->context;
+    CL_CHECK(clWaitForEvents(1, &evt));
+}
+
+static void ggml_backend_opencl_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
+    auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
+    cl_event * pe = static_cast<cl_event *>(event->context);
+    if (*pe != nullptr) {
+        CL_CHECK(clReleaseEvent(*pe));
+        *pe = nullptr;
+    }
+    CL_CHECK(clEnqueueMarkerWithWaitList(backend_ctx->queue, 0, nullptr, pe));
+}
+
+static void ggml_backend_opencl_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+    auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
+    if (event->context == nullptr) {
+        // 尚未 record：无等待对象。
+        return;
+    }
+    cl_event evt = (cl_event)event->context;
+    CL_CHECK(clEnqueueWaitForEvents(backend_ctx->queue, 1, &evt));
+}
+
 // [TongYi-Lite 2026-10-27 L0/P2 · R-044] 岛边界普查计数器（SA-5 L0；
 // GGML_OPENCL_ISLAND_STATS=1 门控，默认关=零行为扰动；单线程 e2e 前提下不加锁）。
 static void tyl_idle_dtor() __attribute__((destructor));
@@ -17117,8 +17167,8 @@ static ggml_backend_i ggml_backend_opencl_i = {
     /* .graph_plan_update       = */ NULL,
     /* .graph_plan_compute      = */ NULL,
     /* .graph_compute           = */ ggml_backend_opencl_graph_compute,
-    /* .event_record            = */ NULL,
-    /* .event_wait              = */ NULL,
+    /* .event_record            = */ ggml_backend_opencl_event_record,   // [L1 PoC 2026-12-31]
+    /* .event_wait              = */ ggml_backend_opencl_event_wait,     // [L1 PoC 2026-12-31]
     /* .graph_optimize          = */ NULL,
 };
 
@@ -25385,7 +25435,7 @@ static void ggml_backend_opencl_device_get_props(ggml_backend_dev_t dev, struct 
         /* .async                 = */ false,
         /* .host_buffer           = */ false,
         /* .buffer_from_host_ptr  = */ false,
-        /* .events                = */ false,
+        /* .events                = */ true,   // [L1 PoC 2026-12-31] 事件机制已实现；async 保持 false ⇒ pipeline_parallel 门（需 async&&events）仍关，n_copies==1 单副本路径经 GGML_SCHED_CREATE_EVENTS 单独 A/B
         /* .mmap_support          = */ false,
         /* .fast_async_host_input = */ false,
     };
@@ -25468,9 +25518,9 @@ struct ggml_backend_device_i ggml_backend_opencl_device_i = {
     /* .supports_op          = */ ggml_backend_opencl_device_supports_op,
     /* .supports_buft        = */ ggml_backend_opencl_device_supports_buft,
     /* .offload_op           = */ ggml_backend_opencl_device_offload_op,
-    /* .event_new            = */ NULL,
-    /* .event_free           = */ NULL,
-    /* .event_synchronize    = */ NULL,
+    /* .event_new            = */ ggml_backend_opencl_device_event_new,          // [L1 PoC 2026-12-31]
+    /* .event_free           = */ ggml_backend_opencl_device_event_free,         // [L1 PoC 2026-12-31]
+    /* .event_synchronize    = */ ggml_backend_opencl_device_event_synchronize,  // [L1 PoC 2026-12-31]
 };
 }
 

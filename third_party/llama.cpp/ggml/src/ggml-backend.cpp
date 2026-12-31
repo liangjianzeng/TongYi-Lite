@@ -2800,7 +2800,15 @@ ggml_backend_sched_t ggml_backend_sched_new(
         ggml_backend_dev_get_props(ggml_backend_get_device(backends[b]), &props);
         sched->fast_async_host_input[b] = props.caps.fast_async_host_input && backends[b]->iface.set_tensor_async != NULL && !ggml_backend_is_meta(backends[b]);
 
-        if (sched->n_copies > 1) {
+        // [TongYi-Lite L1 PoC 2026-12-31] GGML_SCHED_CREATE_EVENTS=1：n_copies==1 也创建事件。
+        // decfix 窗口路径 moe_cache_size==0 但 pipeline_parallel 仍关（caps.async=false），
+        // 事件机制 A/B 需要独立于并行度的创建路径。n_copies==1 时事件等待 ≡ 排空
+        // （单队列 FIFO，record 点 = 队列尾），预期墙时中性 —— 见设计评估 §6.2。
+        static const bool sched_create_events = [] {
+            const char * e = getenv("GGML_SCHED_CREATE_EVENTS");
+            return e && e[0] == '1';
+        }();
+        if (sched->n_copies > 1 || sched_create_events) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
