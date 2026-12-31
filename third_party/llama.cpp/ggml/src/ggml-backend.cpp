@@ -1993,7 +1993,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // [dspark] probe: log every cross-backend src registration
                     static const bool p5_dbg = [] { const char * e = getenv("GGML_CL_OFFS_DEBUG"); return e && e[0] == '1'; }();
                     static int p5_cnt = 0;
-                    if (p5_dbg && p5_cnt < 120) {
+                    if (p5_dbg && p5_cnt < 4000) {
                         ++p5_cnt;
                         fprintf(stderr, "[offs-p5] i_split=%d node=%s op=%s src=%s already=%d\n",
                                 i_split, node->name, ggml_op_name(node->op), src->name,
@@ -2364,7 +2364,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // [dspark] GGML_CL_OFFS_DEBUG=1: trace small input copies (scheduling probe)
     static const bool inp_dbg = [] { const char * e = getenv("GGML_CL_OFFS_DEBUG"); return e && e[0] == '1'; }();
     static int inp_dbg_cnt = 0;
-    if (inp_dbg && inp_dbg_cnt < 200 && input && ggml_nbytes(input) <= 4096) {
+    if (inp_dbg && inp_dbg_cnt < 2000 && input && ggml_nbytes(input) <= 4096) {
         ++inp_dbg_cnt;
         fprintf(stderr, "[offs-in] input=%s cpy=%s ptr=%p flag_input=%d cur_copy=%d nbytes=%zu\n",
                 input->name, input_cpy ? input_cpy->name : "-", (void*)input_cpy,
@@ -2438,12 +2438,19 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }();
         static const char * cpyp_name = getenv("GGML_SCHED_CPY_NAME");
         static int cpyp_cnt = 0;
-        if (cpyp_en && cpyp_cnt < 400 && ggml_backend_buffer_is_host(input_cpy->buffer) &&
+        if (cpyp_en && cpyp_cnt < 4000 && ggml_backend_buffer_is_host(input_cpy->buffer) &&
                 (!cpyp_name || strstr(input->name, cpyp_name))) {
             ++cpyp_cnt;
+            // [L2 recon fix 2026-12-31] 16B 探测读对 nbytes<16 的张量越界：mi13 l2recon 腿
+            // 第 9 图 ffn_moe_topk-27 nbytes=0（另 out_ids nbytes=0 因 dst 非 host 未触发）
+            // 撞 :557 "tensor read out of bounds" = SIGABRT（backtrace copy_input→tensor_get）。
+            // 探测宽度收缩为 min(16, nbytes)；0 字节时跳过 memcpy/get，只留名字/尺寸账。
+            const size_t probe_sz = ggml_nbytes(input) < sizeof(float[4]) ? ggml_nbytes(input) : sizeof(float[4]);
             float d[4] = {0}, s[4] = {0};
-            memcpy(d, input_cpy->data, sizeof(d));
-            ggml_backend_tensor_get(input, s, 0, sizeof(s));
+            if (probe_sz > 0) {
+                memcpy(d, input_cpy->data, probe_sz);
+                ggml_backend_tensor_get(input, s, 0, probe_sz);
+            }
             fprintf(stderr, "[cpyp] in=%s cpy=%s nb=%zu dst4=%.4g,%.4g,%.4g,%.4g src4=%.4g,%.4g,%.4g,%.4g dptr=%p sptr=%p\n",
                     input->name, input_cpy->name, ggml_nbytes(input),
                     d[0], d[1], d[2], d[3], s[0], s[1], s[2], s[3],
