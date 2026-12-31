@@ -364,6 +364,33 @@ static ADRENO_GPU_GEN get_adreno_gpu_gen(const char *device_name) {
     return ADRENO_GPU_GEN::ADRENO_UNKNOWN;
 }
 
+// [round43 Fix1 2026-12-31；R44 更正 2026-12-31] 第三代际判据：编译器指纹映射。
+// [R44 根因翻案] 原注称 mi13 CL_DEVICE_VERSION="OpenCL 3.0 QUALCOMM build: 0676.76.1
+// Compiler E031.41.03.64"（无数字）——实为 CL_DRIVER_VERSION（"OpenCL driver:" 日志行
+// :11799-11803；E031 = AdrenoGLES "Shader Compiler Version" 同源，探针 15:10:30.415）。
+// 探针实证（15:10:30.761 "device:" 行）CL_DEVICE_VERSION="OpenCL 3.0 Adreno(TM) 740"
+// ——含 "740"，get_adreno_gpu_gen 首扫描（:344）即中 → gen=A7X 从来如此，本 fallback
+// 在 mi13 从未达（[gen-fp] 行零证据）。保留供真双扫描 miss 的他机：E031 主版本与
+// Adreno 代际相关：37=6xx（K40=E031.37.12.07=Adreno 650 实证）、41=7xx（740 实证）、
+// 47=8xx（830，:2880 注释判例）。开关 = tongyi::gen_fp_on()（GGML_OPENCL_GEN_FP=0 刹车）。
+static ADRENO_GPU_GEN get_adreno_gpu_gen_from_compiler_fingerprint(const char *driver_version) {
+    if (driver_version == nullptr) {
+        return ADRENO_GPU_GEN::ADRENO_UNKNOWN;
+    }
+    const char *e = strstr(driver_version, "E031.");
+    if (e == nullptr) {
+        return ADRENO_GPU_GEN::ADRENO_UNKNOWN;
+    }
+    // "E031.41.03.64"：e+5 指向主版本号数字（与 get_adreno_cl_compiler_version 的
+    // major_offset=5 同源同义）
+    switch (atoi(e + 5)) {
+        case 37: return ADRENO_GPU_GEN::A6X;
+        case 41: return ADRENO_GPU_GEN::A7X;
+        case 47: return ADRENO_GPU_GEN::A8X;
+        default: return ADRENO_GPU_GEN::ADRENO_UNKNOWN;
+    }
+}
+
 static ggml_cl_compiler_version get_adreno_cl_compiler_version(const char *driver_version) {
     std::string driver_ver_str(driver_version);
     ADRENO_CL_COMPILER_TYPE type = ADRENO_CL_COMPILER_TYPE::E031;
@@ -2842,6 +2869,33 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
     return p;
 }
 
+// [round43 Fix2 2026-12-31] E031.41 族闸豁免白名单：5 个已过 pragma 毒物审计的
+// batched MoE 核（仅 cl_khr_fp16 + cl_qcom_reqd_sub_group_size + image1d_buffer，
+// 无 wavepair/dp4a 私有 pragma）。每文件独立 program（:8555/:8572/:8590/:8723/
+// :8741 一文件一 build），按 kernel 名匹配（read_file 不写 "// File:" 头）。
+// 排除项及理由：q4_k（NMSE 腐坏 1.5-2.6 known-bad + dense 兄弟核同 program）、
+// moe_sort/moe_q3k_pack（q3_K 专用，本模型零 Q3_K 张量）、moe_i3x_pack（gemm-only
+// 依赖且全 env-gated）、gemm_* 族（cl_qcom_subgroup_uniform_load 毒）。
+// 开关 = tongyi::moe_ungate_e031_41_on()（GGML_OPENCL_MOE_UNGATE_E031_41=0 刹车）。
+static bool adreno_e031_41_moe_ungate_src(const char *program_buffer) {
+    if (program_buffer == nullptr) {
+        return false;
+    }
+    static const char *const kWhitelist[] = {
+        "kernel_mul_mat_id_iq3_xxs_f32_batched",
+        "kernel_mul_mat_id_iq3_xxs_f32_tiled",
+        "kernel_mul_mat_id_iq4_xs_f32_batched",
+        "kernel_mul_mat_id_iq3_s_f32_batched",
+        "kernel_mul_mat_id_q5_k_f32_batched",
+    };
+    for (const char *marker : kWhitelist) {
+        if (strstr(program_buffer, marker) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // [k40fix 2026-11-07] ADRENO wavepair/dp4a 族专用软构建：编译失败不 abort（旧 fatal=true
 // 在 E031.37.12.07 老编译器上一加载模型即 exit(1)——app 崩溃 A 同款；legF 铁证 fork 0.3.7
 // 同崩于 wavepair 族 err=-11）。失败返 nullptr + WARN，族内 kernel 保持 null；派发端由
@@ -2881,11 +2935,25 @@ static cl_program build_program_from_source_adreno(ggml_backend_opencl_context *
         (backend_ctx->adreno_cl_compiler_version.major == 37 ||
          backend_ctx->adreno_cl_compiler_version.major == 41) &&
         tongyi::known_bad_lookup(tongyi::RCOMP_E031, "mul_mat_adreno_wavepair")) {
-        static std::atomic<int> gate_logs{0};
-        if (gate_logs.fetch_add(1) < 2) {
-            GGML_LOG_WARN("ggml_opencl: [adreno-soft] E031.37 known-bad compiler (MinLinkCLRuntime SIGSEGV on-device) -> family program NOT handed to driver, kernel stays null (dispatch gated, OFF-golden equivalent)\n");
+        // [round43 Fix2 2026-12-31] E031.41 白名单豁免：族闸的事实源是 wavepair/dp4a
+        // 族 SIGSEGV，但整族拒编把 5 个已过毒物审计的 batched MoE 核也 null 掉 →
+        // gen 修好（Fix1）后派发端 batched-only GGML_ABORT 契约（无回落）会在首个
+        // MoE 解码步立崩。major==41 且命中白名单 kernel 名时放行进正常编译；
+        // E031.37 不受豁免（K40 四腿金标 = 整族拒编姿势实证正确）。
+        if (backend_ctx->adreno_cl_compiler_version.major == 41 &&
+            tongyi::moe_ungate_e031_41_on() &&
+            adreno_e031_41_moe_ungate_src(program_buffer)) {
+            static std::atomic<int> ungate_logs{0};
+            if (ungate_logs.fetch_add(1) < 8) {
+                GGML_LOG_INFO("ggml_opencl: [adreno-soft] E031.41 MoE whitelist exemption -> program handed to driver (audited-clean batched MoE kernels; family gate bypassed)\n");
+            }
+        } else {
+            static std::atomic<int> gate_logs{0};
+            if (gate_logs.fetch_add(1) < 2) {
+                GGML_LOG_WARN("ggml_opencl: [adreno-soft] E031.37 known-bad compiler (MinLinkCLRuntime SIGSEGV on-device) -> family program NOT handed to driver, kernel stays null (dispatch gated, OFF-golden equivalent)\n");
+            }
+            return nullptr;
         }
-        return nullptr;
     }
     cl_program p = build_program_from_source(backend_ctx, program_buffer, compile_opts, /*fatal=*/false);
     if (p == nullptr) {
@@ -11592,6 +11660,19 @@ static bool ggml_opencl_is_device_supported(ggml_backend_dev_t dev) {
         if (dev_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN) {
             dev_ctx->adreno_gen = get_adreno_gpu_gen(dev_ctx->device_name.c_str());
         }
+        // [round43 Fix1 2026-12-31；R44 更正] 第三 fallback：编译器指纹。
+        // [R44 翻案] mi13 双扫描实中：CL_DEVICE_VERSION="OpenCL 3.0 Adreno(TM) 740"
+        // （:344 "740" 中 → A7X），本 fallback 在 mi13 从未达（[gen-fp] 零行即证）。
+        // 原注"双扫描 miss"系 CL_DRIVER_VERSION（E031 串）与 CL_DEVICE_VERSION 混淆。
+        // 保留供他机：E031.41→A7X；命中打 [gen-fp] INFO；刹车 = GGML_OPENCL_GEN_FP=0。
+        if (dev_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN && tongyi::gen_fp_on()) {
+            dev_ctx->adreno_gen = get_adreno_gpu_gen_from_compiler_fingerprint(dev_ctx->device_version.c_str());
+            if (dev_ctx->adreno_gen != ADRENO_GPU_GEN::ADRENO_UNKNOWN) {
+                static const char *const kGenNames[] = { "UNKNOWN", "A6X", "A7X", "A8X", "X1E", "X2E" };
+                GGML_LOG_INFO("ggml_opencl: [gen-fp] name/version scans missed -> compiler fingerprint gen=%s (basis: '%s')\n",
+                              kGenNames[(int) dev_ctx->adreno_gen], dev_ctx->device_version.c_str());
+            }
+        }
     } else if (strstr(dev_ctx->device_name.c_str(), "Intel")) {
         dev_ctx->gpu_family = GPU_FAMILY::INTEL;
     } else {
@@ -16874,7 +16955,41 @@ static bool ggml_opencl_supports_op_inner(ggml_backend_dev_t dev, const struct g
             rq.is_view = false;   // 准入语义不看 view（legacy 同）
             rq.view_slot_aligned = false;
             rq.align_bytes = backend_ctx ? backend_ctx->alignment : 0;
-            return tongyi::resolve_admission(rq, tongyi_route_context(backend_ctx)).admitted();
+            // [tongyi R44 2026-12-31] 一次性准入诊断（签名去重）：前 16 个不同
+            // (type,K,M,E,refuse_gate) 决策打全查询字段。动机：r43 三臂 route[]=0、
+            // 放置从未达 OpenCL；SCHED_DEBUG=2 的 cause 串（1.wgt/1.off/2.sup/3.best）
+            // 能判放置路径但判不了 supports_op 拒因。本钩子一腿钉死：准入判定 +
+            // 窗口视图运行时 M/K/E + name。WARN 级。
+            struct AdmDiagSig { int type; int K; int M; int E; char gate[24]; };
+            static AdmDiagSig adm_sigs[16];
+            static int adm_nsigs = 0;
+            const tongyi::RouteResult adm_rr = tongyi::resolve_admission(rq, tongyi_route_context(backend_ctx));
+            const char * adm_gate = adm_rr.refuse_gate ? adm_rr.refuse_gate : "-";
+            bool adm_dup = false;
+            for (int i = 0; i < adm_nsigs; i++) {
+                if (adm_sigs[i].type == (int) rq.type && adm_sigs[i].K == rq.K &&
+                    adm_sigs[i].M == rq.M && adm_sigs[i].E == rq.E &&
+                    strcmp(adm_sigs[i].gate, adm_gate) == 0) {
+                    adm_dup = true;
+                    break;
+                }
+            }
+            if (!adm_dup && adm_nsigs < 16) {
+                strncpy(adm_sigs[adm_nsigs].gate, adm_gate, sizeof(adm_sigs[adm_nsigs].gate) - 1);
+                adm_sigs[adm_nsigs].gate[sizeof(adm_sigs[adm_nsigs].gate) - 1] = '\0';
+                adm_sigs[adm_nsigs].type = (int) rq.type;
+                adm_sigs[adm_nsigs].K = rq.K;
+                adm_sigs[adm_nsigs].M = rq.M;
+                adm_sigs[adm_nsigs].E = rq.E;
+                adm_nsigs++;
+                GGML_LOG_WARN("ggml_opencl: [adm-diag] name='%s' type=%d K=%d M=%d E=%d ntok=%d contig0=%d contig1=%d src1f32=%d src2i32=%d -> admitted=%d refuse='%s' detail='%s'\n",
+                    rq.name ? rq.name : "?", (int) rq.type, rq.K, rq.M, rq.E, rq.n_tok,
+                    rq.contiguous0 ? 1 : 0, rq.contiguous1 ? 1 : 0,
+                    rq.src1_f32 ? 1 : 0, rq.src2_i32 ? 1 : 0,
+                    adm_rr.admitted() ? 1 : 0, adm_gate,
+                    adm_rr.refuse_detail ? adm_rr.refuse_detail : "-");
+            }
+            return adm_rr.admitted();
         }
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -25590,6 +25705,15 @@ static bool ggml_backend_opencl_device_offload_op(ggml_backend_dev_t dev, const 
         const char * e = getenv("GGML_OPENCL_OFFLOAD_MMID");
         return e && e[0] == '1';
     }();
+    // [tongyi R44 2026-12-31] 一次性 env 拾取诊断：首达即打（任何算子），钉死 conf
+    // 注入是否到达静态 getenv lambda。注意本钩子在 supports_op && 短路之后，故本行
+    // 出现 = supports_op 至少一次为 true。r43 根因两度翻案，留探针防三度。
+    static bool offload_diag_logged = false;
+    if (!offload_diag_logged) {
+        offload_diag_logged = true;
+        GGML_LOG_WARN("ggml_opencl: [offload-diag] GGML_OPENCL_OFFLOAD_MMID pickup: enabled=%d\n",
+            enabled ? 1 : 0);
+    }
     if (!enabled) {
         return false;
     }

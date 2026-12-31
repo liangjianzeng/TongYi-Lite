@@ -186,6 +186,37 @@ inline int iq3s_gemm_min_tok() {
     return v;
 }
 
+// [round43 Fix1 2026-12-31] 编译器指纹定代际开关（默认开；刹车 = GGML_OPENCL_GEN_FP=0）。
+// 缘起：mi13 CL_DEVICE_NAME="QUALCOMM Adreno(TM)"（无型号数字）、CL_DEVICE_VERSION 无
+// "740" → get_adreno_gpu_gen 双 strstr 扫描全 miss → ADRENO_UNKNOWN →
+// moe_admission_gate 全型 gen_unknown 拒 → MUL_MAT_ID 全 CPU（L373 真机实锤）。
+// 指纹映射 E031.37=A6X（K40/650 实证）/ 41=A7X（740 实证）/ 47=A8X（830 注释判例）；
+// 仅双名称扫描 miss 后作第三 fallback 生效，命中打 [gen-fp] INFO。
+inline bool gen_fp_on() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_OPENCL_GEN_FP");
+        return !e || e[0] != '0';
+    }();
+    return v;
+}
+
+// [round43 Fix2 2026-12-31] E031.41 族闸 MoE 白名单豁免开关（默认开；刹车 =
+// GGML_OPENCL_MOE_UNGATE_E031_41=0 = 回整族拒编旧姿势）。缘起：族闸（major==37||41 ×
+// wavepair known-bad）整族拒编，把 5 个已过 pragma 毒物审计的 batched MoE 核
+// （gemv_moe_iq3_xxs_batched/tiled、gemv_noshuffle_iq4_xs_plane_f32、
+// gemv_moe_iq3_s_batched、gemv_moe_q5_k_batched —— 干净，仅 cl_khr_fp16 +
+// cl_qcom_reqd_sub_group_size + image1d_buffer）一并 null → gen 修好后派发端
+// batched-only GGML_ABORT 契约（无回落）会在首个 MoE 解码步立崩。白名单按 kernel 名
+// 匹配（read_file 不写 "// File:" 头，文件名不可靠）；E031.37 不受豁免（K40 SIGSEGV
+// 判例在 37 上最重，四腿金标在册）。
+inline bool moe_ungate_e031_41_on() {
+    static const bool v = [] {
+        const char * e = getenv("GGML_OPENCL_MOE_UNGATE_E031_41");
+        return !e || e[0] != '0';
+    }();
+    return v;
+}
+
 struct RouteQuery {
     RouteOp op;
     RType   type;
