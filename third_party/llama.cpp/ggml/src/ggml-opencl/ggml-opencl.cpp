@@ -13104,12 +13104,19 @@ static void ggml_backend_opencl_device_event_synchronize(ggml_backend_dev_t dev,
 
 static void ggml_backend_opencl_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
-    cl_event * pe = static_cast<cl_event *>(event->context);
-    if (*pe != nullptr) {
-        CL_CHECK(clReleaseEvent(*pe));
-        *pe = nullptr;
+    // [L1 PoC fix 2026-12-31] 值契约统一：context 即 cl_event 句柄（懒 = nullptr，
+    // 与 event_new/synchronize/wait/free 一致）。原实现误把 context 当 cl_event*
+    // 存储解引用（*pe），首记录懒事件时 pe=nullptr → SIGSEGV fault addr 0x0
+    // （mi13 arm b tombstone #00 = 本函数 :13108，11:41:52 实锤）。
+    // 重记录 = 先 release 旧句柄再 enqueue 新 marker：在途 wait/barrier 命令仍持
+    // 旧句柄的队列引用（spec：in-flight 命令保留事件对象），release 仅减我方引用。
+    cl_event old = static_cast<cl_event>(event->context);
+    if (old != nullptr) {
+        CL_CHECK(clReleaseEvent(old));
     }
-    CL_CHECK(clEnqueueMarkerWithWaitList(backend_ctx->queue, 0, nullptr, pe));
+    cl_event evt = nullptr;
+    CL_CHECK(clEnqueueMarkerWithWaitList(backend_ctx->queue, 0, nullptr, &evt));
+    event->context = static_cast<void *>(evt);
 }
 
 static void ggml_backend_opencl_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
