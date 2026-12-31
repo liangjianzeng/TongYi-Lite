@@ -2877,6 +2877,26 @@ static cl_program build_program_from_source(ggml_backend_opencl_context * backen
 // moe_sort/moe_q3k_pack（q3_K 专用，本模型零 Q3_K 张量）、moe_i3x_pack（gemm-only
 // 依赖且全 env-gated）、gemm_* 族（cl_qcom_subgroup_uniform_load 毒）。
 // 开关 = tongyi::moe_ungate_e031_41_on()（GGML_OPENCL_MOE_UNGATE_E031_41=0 刹车）。
+//
+// [round45 2026-12-31] +2 grid 副作用程序（第三闸修复）。r44 腿判卷：放置闸已开
+// （split dump 234 MUL_MAT_ID 全 b=0）但两臂 SIGABRT——链 = GATE-FAIL[grid_iq3xxs]
+// （:39159 "grid image missing"）→ batched-only GGML_ABORT 契约（:48415）立崩。
+// 根因：grid image（iq3_xxs 256×UINT32 / iq3_s 512×UINT32，:7549-7568 /
+// :7459-7477 clCreateImage）只在 gemv_noshuffle_iq3_xxs/s 块内产生，该块走
+// build_program_from_source_adreno ⇒ E031.41 族闸 null（:7540 静默 break）。
+// 豁免审计（五项全闭）：① pragma 净——gemv_noshuffle_iq3_xxs_f32.cl /
+// gemv_noshuffle_iq3_s_f32.cl 仅 cl_khr_fp16 + image1d_buffer，iq3_xxs_grid.cl /
+// iq3_s_grid.cl 纯数据表，合 :2872-2878 豁免条件（无 wavepair/dp4a/uniform_load）；
+// ② 标记唯一——每标记在其源文件恰 1 次（:15/:16），iq3_xxs_f32 与 iq3_s_f32
+// 互不为子串，kernels/ 全目录 grep 无旁支命中；③ 判例——mul_mv/mul_mm 块同组
+// grid_src 走非闸 build_program_from_source，mi13 r43/r44 构建成功（硬 CL_CHECK
+// 未 abort）；④ gemv 核 mi13 从不派发（专家张量全走 batched 路；r43 完成无 abort
+// 证无 dense iq3_xxs/iq3_s 派发），只取 grid 副作用，数值面零接触；⑤ 程序缓存
+// 驱动版本键（cl-program-cache.cpp:223-237），stale 驱动条目不命中。
+// 风险面：E031.41 codegen 对 grid export 的 __constant 读（batched 核刻意用
+// read_imageui 避之）——r45 锚点判卷（#0..#6 + #40=35 EOS）；止损 = 回退本豁免
+// 转 host 侧 grid 上传。E031.37（K40）不受影响：豁免要求 major==41（:2943），
+// 且 K90（E031.47）不进族闸。
 static bool adreno_e031_41_moe_ungate_src(const char *program_buffer) {
     if (program_buffer == nullptr) {
         return false;
@@ -2887,6 +2907,9 @@ static bool adreno_e031_41_moe_ungate_src(const char *program_buffer) {
         "kernel_mul_mat_id_iq4_xs_f32_batched",
         "kernel_mul_mat_id_iq3_s_f32_batched",
         "kernel_mul_mat_id_q5_k_f32_batched",
+        // [round45] grid image 副作用程序（审计见上）：
+        "kernel_gemv_noshuffle_iq3_xxs_f32",
+        "kernel_gemv_noshuffle_iq3_s_f32",
     };
     for (const char *marker : kWhitelist) {
         if (strstr(program_buffer, marker) != nullptr) {
