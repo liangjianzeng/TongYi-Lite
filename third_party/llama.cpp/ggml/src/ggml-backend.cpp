@@ -1098,6 +1098,42 @@ void ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event)
     backend->iface.event_wait(backend, event);
 }
 
+// [TongYi-Lite L2-R 2026-12-31] async D2H readback registry (GGML_L2_ASYNC=1 gate).
+// Pushed by ggml-cpu.cpp cpy_tensor_async after it initiates a device->host read via
+// the source backend's get_tensor_async and records a completion marker on the source
+// queue. Drained by ggml_backend_sched_compute_splits at the host_read_pending point.
+// Single-threaded scheduler contract (no lock): all pushes/drains happen inside
+// compute_splits on the calling thread. Leaked entries on an early-return error path
+// are bounded (one per in-flight copy of the aborted graph) and freed on the next
+// drain — acceptable for a gated PoC.
+struct ggml_l2_pending_event {
+    ggml_backend_t backend;
+    ggml_backend_event_t event;
+};
+static std::vector<ggml_l2_pending_event> g_l2_pending_events;
+
+void ggml_backend_l2_track_event(ggml_backend_t backend, ggml_backend_event_t event) {
+    ggml_l2_pending_event entry;
+    entry.backend = backend;
+    entry.event = event;
+    g_l2_pending_events.push_back(entry);
+}
+
+void ggml_backend_l2_drain_events(ggml_backend_t fallback_backend) {
+    if (g_l2_pending_events.empty()) {
+        // legacy behavior: no L2-tracked copies; synchronize the split backend
+        ggml_backend_synchronize(fallback_backend);
+        return;
+    }
+    // host-side wait per completion marker, then release. event_synchronize dispatches
+    // to the device iface (OpenCL: clWaitForEvents on the marker = read finished).
+    for (size_t i = 0; i < g_l2_pending_events.size(); ++i) {
+        ggml_backend_event_synchronize(g_l2_pending_events[i].event);
+        ggml_backend_event_free(g_l2_pending_events[i].event);
+    }
+    g_l2_pending_events.clear();
+}
+
 static void ggml_backend_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(backend);
     if (backend->iface.graph_optimize != NULL) {
@@ -2456,6 +2492,18 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
                     d[0], d[1], d[2], d[3], s[0], s[1], s[2], s[3],
                     input_cpy->data, input->data);
         }
+    } else {
+        // [TongYi-Lite L2-R 2026-12-31] async copy dispatched (GGML_L2_ASYNC=1 gate:
+        // ggml-cpu.cpp cpy_tensor_async initiates a CL_FALSE device->host read and
+        // registers a completion marker event). The host must not consume input_cpy
+        // until the marker completes: report pending so compute_splits drains the
+        // registry at the host_read_pending point before SUBMIT. Upstream returns
+        // false even on async success — its multi-copy design waits via events[slot]
+        // on a LATER copy; with the single-slot / events==NULL clean-arm topology that
+        // wait never exists, so host_read_pending must fire here. Gate off => the
+        // cpy_tensor_async slot is NULL (CPU iface) => this else is unreachable =>
+        // bit-identical clean arm.
+        return true;
     }
     return false;
 }
@@ -2565,9 +2613,13 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
             // [dspark 2026-12-24 方向4 P1] SPLIT_SYNC：host_read_pending 排空（GPU 等待侧）
+            // [TongYi-Lite L2-R 2026-12-31] host_read_pending now also fires for L2 async
+            // D2H reads: drain waits the registered completion markers (host-side).
+            // Registry empty (gate off, or fast_async_host_input producer) => legacy
+            // split-backend synchronize preserved inside ggml_backend_l2_drain_events.
             const bool hp_on_h    = ggml_hostphase_on();
             const int64_t hp_t0_h = hp_on_h ? ggml_time_us() : 0;
-            GGML_SYNC_CENSUS_WRAP(GGML_SC_HOST_READ_PEND, ggml_backend_synchronize(split_backend));
+            GGML_SYNC_CENSUS_WRAP(GGML_SC_HOST_READ_PEND, ggml_backend_l2_drain_events(split_backend));
             if (hp_on_h) ggml_hostphase_note(GGML_HP_SPLIT_SYNC, ggml_time_us() - hp_t0_h);
         }
         // after the copies above, which may read host memory reused by the copies of the next split

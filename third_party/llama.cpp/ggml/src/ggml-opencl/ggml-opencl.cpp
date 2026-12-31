@@ -13057,12 +13057,43 @@ static void ggml_backend_opencl_set_tensor_async(ggml_backend_t backend, ggml_te
     GGML_UNUSED(size);
 }
 
+// [TongYi-Lite L2-R 2026-12-31] real device->host readback: CL_FALSE enqueue, completion
+// tracked by the caller via a marker event recorded after this call (in-order queue =>
+// the marker completes when the read completes). The generic path mirrors the buffer
+// get_tensor tail (:24636-24643): extra->data_device @ extra->offset + view_offs + offset.
+// sync_with_other_backends (blocking path :22536) is deliberately skipped: single OpenCL
+// device on this topology, and the caller guarantees the producing work is already
+// enqueued on THIS queue (same in-order stream). Types outside the plain-read whitelist
+// (quantized SoA/plane layouts, BF16 f16-encoding) keep the blocking byte semantics via
+// ggml_backend_tensor_get — the L2 win targets the decode readback set (rope/norm F32,
+// KV cache F16: OpenCL forces type_k=F16 at ctx creation, jni :1850-1854).
+static bool ggml_opencl_type_plain_readback(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static void ggml_backend_opencl_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-    GGML_UNUSED(backend);
-    GGML_UNUSED(tensor);
-    GGML_UNUSED(data);
-    GGML_UNUSED(offset);
-    GGML_UNUSED(size);
+    if (!ggml_opencl_type_plain_readback(tensor->type) || size == 0) {
+        // blocking fallback: identical byte semantics to the sync copy path
+        ggml_backend_tensor_get(tensor, data, offset, size);
+        return;
+    }
+
+    ggml_backend_opencl_device_context * dev_ctx =
+        (ggml_backend_opencl_device_context *) backend->device->context;
+    ggml_backend_opencl_context * backend_ctx = dev_ctx->backend_ctx;
+    cl_command_queue queue = backend_ctx->queue;
+
+    GGML_ASSERT(tensor->extra);
+    ggml_tensor_extra_cl * extra = (ggml_tensor_extra_cl *) tensor->extra;
+
+    CL_CHECK(clEnqueueReadBuffer(queue, extra->data_device, CL_FALSE,
+        extra->offset + tensor->view_offs + offset, size, data, 0, NULL, NULL));
 }
 
 static bool ggml_backend_opencl_cpy_tensor_async(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst) {
@@ -17169,7 +17200,7 @@ static ggml_backend_i ggml_backend_opencl_i = {
     /* .get_name                = */ ggml_backend_opencl_name,
     /* .free                    = */ ggml_backend_opencl_free,
     /* .set_tensor_async        = */ NULL,  /* ggml_backend_opencl_set_tensor_async */
-    /* .get_tensor_async        = */ NULL,  /* ggml_backend_opencl_get_tensor_async */
+    /* .get_tensor_async        = */ ggml_backend_opencl_get_tensor_async,   // [L2-R 2026-12-31]
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
     /* .cpy_tensor_async        = */ NULL,  /* ggml_backend_opencl_cpy_tensor_async */

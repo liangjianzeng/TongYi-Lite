@@ -194,6 +194,64 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     return ggml_graph_compute(cgraph, &cplan);
 }
 
+// [TongYi-Lite L2-R 2026-12-31] device->host input readback via async copy
+// (GGML_L2_ASYNC=1 gate, default off => bit-identical clean arm).
+// The scheduler dispatches split input copies through the DST-side iface
+// (ggml-backend.cpp copy_input :2420); for GPU->CPU splits that is this CPU iface,
+// whose NULL cpy_tensor_async used to force a blocking CL_TRUE copy with a full
+// queue drain per readback (~114/step on mi13; S09 p50 198ms/step aggregate,
+// L370 run-2 census). Here: enqueue the source backend's get_tensor_async
+// (CL_FALSE read into the host dst), record a marker event on the source's
+// in-order queue (completes after the read), register it, and return true =>
+// copy_input reports host_read_pending => compute_splits drains the registry
+// (host-side clWaitForEvents per marker) before the CPU split consumes input_cpy.
+// Safety: the drain precedes SUBMIT and any later host-memory reuse; the producing
+// GPU work is already enqueued on the same in-order queue ahead of the read.
+static bool ggml_backend_cpu_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    static const bool l2_async = [] {
+        const char * e = getenv("GGML_L2_ASYNC");
+        return e != NULL && e[0] == '1';
+    }();
+    if (!l2_async) {
+        return false;
+    }
+
+    // device->host only: the source backend must provide an async tensor read and
+    // the destination must be host memory. Everything else (H2D, host->host,
+    // device->device) falls through to the blocking copy in copy_input.
+    if (backend_src->iface.get_tensor_async == NULL || backend_src->iface.event_record == NULL) {
+        return false;
+    }
+    ggml_backend_buffer_t dst_buf = dst->view_src ? dst->view_src->buffer : dst->buffer;
+    if (!ggml_backend_buffer_is_host(dst_buf)) {
+        return false;
+    }
+
+    const size_t nbytes = ggml_nbytes(src);
+    if (nbytes == 0) {
+        // nothing to read (e.g. ffn_moe_topk-27, L2 recon run-1 tombstone); the
+        // blocking path handles it as a no-op
+        return false;
+    }
+    GGML_ASSERT(ggml_are_same_layout(src, dst));
+
+    // enqueue the async read into the host destination buffer
+    backend_src->iface.get_tensor_async(backend_src, src, dst->data, 0, nbytes);
+
+    // completion marker after the read on the source's in-order queue; the drain
+    // waits host-side via event_synchronize (OpenCL device iface, L1 PoC funcs)
+    ggml_backend_event_t event = ggml_backend_event_new(backend_src->device);
+    if (event == NULL) {
+        // no event API on the source device: block on the full source queue here
+        // so the data is complete before the caller consumes input_cpy
+        ggml_backend_synchronize(backend_src);
+        return true;
+    }
+    ggml_backend_event_record(event, backend_src);
+    ggml_backend_l2_track_event(backend_src, event);
+    return true;
+}
+
 static const struct ggml_backend_i ggml_backend_cpu_i = {
     /* .get_name                = */ ggml_backend_cpu_get_name,
     /* .free                    = */ ggml_backend_cpu_free,
@@ -201,7 +259,7 @@ static const struct ggml_backend_i ggml_backend_cpu_i = {
     /* .get_tensor_async        = */ NULL,
     /* .set_tensor_2d_async     = */ NULL,
     /* .get_tensor_2d_async     = */ NULL,
-    /* .cpy_tensor_async        = */ NULL,
+    /* .cpy_tensor_async        = */ ggml_backend_cpu_cpy_tensor_async,   // [L2-R 2026-12-31] GGML_L2_ASYNC=1 gated
     /* .synchronize             = */ NULL,
     /* .graph_plan_create       = */ ggml_backend_cpu_graph_plan_create,
     /* .graph_plan_free         = */ ggml_backend_cpu_graph_plan_free,

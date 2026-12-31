@@ -189,6 +189,18 @@ extern "C" {
     };
 
     //
+    // [TongYi-Lite L2-R 2026-12-31] async D2H readback registry (GGML_L2_ASYNC=1 gate)
+    //
+    // The CPU backend's cpy_tensor_async initiates a device->host read through the
+    // SOURCE backend's get_tensor_async (CL_FALSE enqueue), records a marker event on
+    // the source's in-order queue (completes after the read) and pushes {backend, event}
+    // here. ggml_backend_sched_compute_splits drains at the host_read_pending point:
+    // host-side wait per event (event_synchronize) + free. Registry empty => the drain
+    // keeps the legacy behavior (synchronize of the split backend).
+    GGML_API void ggml_backend_l2_track_event(ggml_backend_t backend, ggml_backend_event_t event);
+    GGML_API void ggml_backend_l2_drain_events(ggml_backend_t fallback_backend);
+
+    //
     // Backend device
     //
 
