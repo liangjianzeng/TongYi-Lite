@@ -13119,7 +13119,12 @@ static void ggml_backend_opencl_event_wait(ggml_backend_t backend, ggml_backend_
         return;
     }
     cl_event evt = (cl_event)event->context;
-    CL_CHECK(clEnqueueWaitForEvents(backend_ctx->queue, 1, &evt));
+    // [L1 PoC] CUDA event_wait = 异步流等待（cudaStreamWaitEvent）。OpenCL 对应 = 带
+    // wait-list 入队。独立 clEnqueueWaitForEvents 是 1.1-deprecated 入口（cl.h:1934-1937）
+    // 且 opencl-stub 转发表未含（驱动缺符号时 CL_FORWARD 静默 return 0 = 假成功）；
+    // clEnqueueBarrierWithWaitList 为 stub 已转发（opencl_stub.c:188）、驱动必有之 1.2+
+    // 入口，in-order 队列上 wait-list+barrier 与纯等待等价（marker 事件已代表前序工作）。
+    CL_CHECK(clEnqueueBarrierWithWaitList(backend_ctx->queue, 1, &evt, nullptr));
 }
 
 // [TongYi-Lite 2026-10-27 L0/P2 · R-044] 岛边界普查计数器（SA-5 L0；
